@@ -35,6 +35,7 @@ from app.backtest.matrix import (
     build_market_data_matrix,
     build_market_matrix,
     build_market_matrix_from_signals,
+    normalize_share_asof_mode,
     slice_market_data_matrix,
     slice_signal_matrix,
 )
@@ -166,8 +167,10 @@ class StrategyDependencyResolver:
         overrides: dict | None = None,
         minute_fill: bool = False,
         asset_type: str = "stock",
+        share_asof_mode: str = "display_compat",
     ) -> ResolvedFeaturePlan:
         overrides = overrides or {}
+        share_asof_mode = normalize_share_asof_mode(share_asof_mode)
         basic_filter = _basic_filter_for_asset(basic_filter, asset_type)
         if strategy.execution_backend == "matrix_native":
             return self._resolve_matrix_native(
@@ -175,6 +178,14 @@ class StrategyDependencyResolver:
                 params=params,
                 basic_filter=basic_filter,
                 overrides=overrides,
+                share_asof_mode=share_asof_mode,
+            )
+        if share_asof_mode == "strict_pit":
+            raise ValueError(
+                "share_asof_mode=strict_pit 仅支持矩阵(parquet)回测入口; "
+                f"{strategy.meta.get('id', '<unknown>')} 使用 "
+                f"{strategy.execution_backend} 路径，无法提供逐日公告日可见的 PIT 股本/换手率"
+                "（拒绝静默回退 display_compat）"
             )
 
         required_features = set(strategy.required_features)
@@ -191,7 +202,9 @@ class StrategyDependencyResolver:
         if order_by and order_by != "score":
             required_features.add(str(order_by))
 
-        required_features.update(_basic_filter_dependencies(basic_filter))
+        required_features.update(
+            _basic_filter_dependencies(basic_filter, share_asof_mode=share_asof_mode)
+        )
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
         bias_fields = MA_BIAS_FACTORS.intersection(required_features)
@@ -270,6 +283,7 @@ class StrategyDependencyResolver:
         params: dict,
         basic_filter: dict,
         overrides: dict,
+        share_asof_mode: str = "display_compat",
     ) -> ResolvedFeaturePlan:
         if strategy.matrix_strategy is None:
             raise ValueError(
@@ -291,7 +305,9 @@ class StrategyDependencyResolver:
                 for name in parameter_fields(params)
             }
             required_features.update(scoring_dependencies(parameter_scoring))
-        required_features.update(_basic_filter_dependencies(basic_filter))
+        required_features.update(
+            _basic_filter_dependencies(basic_filter, share_asof_mode=share_asof_mode)
+        )
         scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
         required_features.update(scoring_dependencies(scoring))
         order_by = strategy.meta.get("order_by")
@@ -338,8 +354,10 @@ def build_matrix_cache_profile(
     requested_plan: ResolvedFeaturePlan | None = None,
     requested_forward_bars: int = 0,
     max_disk_bytes: int = 512 * 1024 * 1024,
+    share_asof_mode: str = "display_compat",
 ) -> MatrixCacheProfile:
     """Merge registered matrix dependencies into one strategy-agnostic cache profile."""
+    share_asof_mode = normalize_share_asof_mode(share_asof_mode)
     resolver = StrategyDependencyResolver()
     plans: list[ResolvedFeaturePlan] = []
     if requested_plan is not None:
@@ -380,6 +398,7 @@ def build_matrix_cache_profile(
             overrides={},
             minute_fill=False,
             asset_type=asset_type,
+            share_asof_mode=share_asof_mode,
         ))
         forward_bars = max(forward_bars, int(strategy.max_hold_days or 0))
 
@@ -397,6 +416,7 @@ def build_matrix_cache_profile(
             "fields": sorted(fields),
             "warmup_bars": merged.warmup_bars,
             "forward_bars": forward_bars,
+            "share_asof_mode": share_asof_mode,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -528,9 +548,14 @@ def _filter_dependencies(strategy: StrategyDef, params: dict) -> tuple[set[str],
         return set(strategy.required_features) | set(MA_BIAS_FACTORS), bool(strategy.required_features)
 
 
-def _basic_filter_dependencies(config: dict) -> set[str]:
+def _basic_filter_dependencies(
+    config: dict,
+    *,
+    share_asof_mode: str = "display_compat",
+) -> set[str]:
     if not config or not config.get("enabled", True):
         return set()
+    strict_pit = normalize_share_asof_mode(share_asof_mode) == "strict_pit"
     dependencies = {"symbol", "close"}
     if any(config.get(key) is not None for key in ("amount_min", "amount_max")):
         dependencies.add("amount")
@@ -538,8 +563,13 @@ def _basic_filter_dependencies(config: dict) -> set[str]:
         dependencies.add("turnover_rate")
     if any(config.get(key) is not None for key in ("market_cap_min", "market_cap_max")):
         dependencies.add("total_shares")
+        if strict_pit:
+            # strict_pit 市值按不复权 raw_close × PIT 总股本计算，缺 raw_close 不得回退复权 close。
+            dependencies.add("raw_close")
     if any(config.get(key) is not None for key in ("float_cap_min", "float_cap_max")):
         dependencies.add("float_shares")
+        if strict_pit:
+            dependencies.add("raw_close")
     # exclude_st 在矩阵路径按 st_history 的 [start_date, end_date) 判断,
     # 不把 instruments 的当前 name 当作依赖。name 仍由 instrument_columns
     # 固定加载, 供区间表缺失时回退, 以及实盘 _basic_filter_expr。
@@ -677,6 +707,8 @@ class StrategyBacktestConfig:
     overlay_children: list[dict] | None = None
     merge_mode: Literal["union", "intersect"] = "intersect"
     min_confirm: int = 0
+    # 股本/换手率 PIT 口径: display_compat (默认兼容) / strict_pit (公告日逐日可见).
+    share_asof_mode: str = "display_compat"
 
     def __post_init__(self) -> None:
         if self.entry_fill is None:
@@ -689,6 +721,7 @@ class StrategyBacktestConfig:
             allowed = "、".join(BENCHMARK_NAMES)
             raise ValueError(f"基准指数仅支持 {allowed}")
         self.benchmark_symbol = symbol
+        self.share_asof_mode = normalize_share_asof_mode(self.share_asof_mode)
         if self.overlay_children:
             # 走叠加路径时忽略请求里的 strategy_id, 统一换成占位 id: 否则前端传的 id
             # 和合成 id 会形成两个真源, 日志/归因里分不清哪个是真的。
@@ -862,6 +895,7 @@ class StrategyBacktestService:
             config.asset_type,
             config.holding_days,
             config.minute_fill,
+            config.share_asof_mode,
             json.dumps(config.overrides or {}, sort_keys=True, ensure_ascii=False, default=str),
             json.dumps(config.regime_filter or {}, sort_keys=True, ensure_ascii=False, default=str),
         )
@@ -874,6 +908,7 @@ class StrategyBacktestService:
         basic_filter: dict,
         overrides: dict,
         asset_type: str = "stock",
+        share_asof_mode: str = "display_compat",
     ) -> tuple[ResolvedFeaturePlan, list[tuple[StrategyDef, dict, dict]]]:
         """解析 composite 回测的特征计划: 所有子策略 feature_plan 的并集。
 
@@ -923,6 +958,7 @@ class StrategyBacktestService:
                 exit_signals=[],
                 overrides=child_override,
                 asset_type=asset_type,
+                share_asof_mode=share_asof_mode,
             )
             plans.append(child_plan)
             # pipeline 用 composite 统一的 basic_filter; scoring 用子策略自己的
@@ -1044,6 +1080,7 @@ class StrategyBacktestService:
                 overrides=overrides,
                 minute_fill=config.minute_fill,
                 asset_type=config.asset_type,
+                share_asof_mode=first.share_asof_mode,
             ))
         feature_plan = _merge_resolved_feature_plans(plans)
 
@@ -1055,6 +1092,7 @@ class StrategyBacktestService:
             requested_plan=feature_plan,
             requested_forward_bars=full_horizon_days,
             max_disk_bytes=settings.backtest_matrix_cache_max_mb * 1024 * 1024,
+            share_asof_mode=first.share_asof_mode,
         )
         warmup_days = max(120, int(max(feature_plan.warmup_bars, 1) * 1.6))
         load_start = first.start - timedelta(days=warmup_days)
@@ -1080,6 +1118,7 @@ class StrategyBacktestService:
                 cache_profile=cache_profile,
                 coverage_start=coverage_start,
                 coverage_end=coverage_end,
+                share_asof_mode=first.share_asof_mode,
             )
             direct_load_ms = round((time.perf_counter() - started) * 1000, 1)
         else:
@@ -1246,6 +1285,15 @@ class StrategyBacktestService:
         overlay_conditions = StrategyEngine._effective_overlay(overrides)
         if overlay_conditions and s.execution_backend in ("composite", "minute_filter"):
             return _err(f"叠加条件不支持 {s.execution_backend} 策略")
+        if config.share_asof_mode == "strict_pit" and s.execution_backend not in (
+            "matrix_native",
+            "composite",
+        ):
+            return _err(
+                "share_asof_mode=strict_pit 仅支持矩阵(parquet)回测入口；"
+                f"{s.meta.get('id', config.strategy_id)} 的 {s.execution_backend} 路径无法"
+                "提供逐日公告日可见的 PIT 股本/换手率（拒绝静默回退 display_compat）"
+            )
         if config.exit_fill == "signal_next_minute":
             if not config.minute_fill:
                 return _err("触发后下一分钟成交需要先开启分钟成交")
@@ -1322,6 +1370,7 @@ class StrategyBacktestService:
                     basic_filter=basic_filter,
                     overrides=overrides,
                     asset_type=config.asset_type,
+                    share_asof_mode=config.share_asof_mode,
                 )
             else:
                 composite_children_resolved = None
@@ -1334,6 +1383,7 @@ class StrategyBacktestService:
                     overrides=overrides,
                     minute_fill=config.minute_fill,
                     asset_type=config.asset_type,
+                    share_asof_mode=config.share_asof_mode,
                 )
         except ValueError as e:
             return _err(str(e))
@@ -1393,6 +1443,7 @@ class StrategyBacktestService:
                 requested_plan=feature_plan,
                 requested_forward_bars=profile_forward,
                 max_disk_bytes=settings.backtest_matrix_cache_max_mb * 1024 * 1024,
+                share_asof_mode=config.share_asof_mode,
             )
             cache_warmup_days = max(
                 120,
@@ -1414,6 +1465,7 @@ class StrategyBacktestService:
                     cache_profile=cache_profile,
                     coverage_start=coverage_start,
                     coverage_end=coverage_end,
+                    share_asof_mode=config.share_asof_mode,
                 )
             except (ValueError, OSError) as e:
                 return _err(f"回测矩阵准备失败: {e}")
@@ -2852,6 +2904,7 @@ class StrategyBacktestService:
             "regime_filter": c.regime_filter,
             "volume_limit": c.volume_limit,
             "benchmark_symbol": c.benchmark_symbol,
+            "share_asof_mode": c.share_asof_mode,
         }
 
     @staticmethod

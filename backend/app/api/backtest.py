@@ -561,6 +561,8 @@ class StrategyBacktestRequest(BaseModel):
     overlay_children: list[OverlayChild] | None = None
     merge_mode: Literal["union", "intersect"] = "intersect"
     min_confirm: int = Field(0, ge=0, le=MAX_MIN_CONFIRM)
+    # 股本/换手率 PIT 口径: display_compat (默认兼容) / strict_pit (矩阵入口逐日严格).
+    share_asof_mode: Literal["display_compat", "strict_pit"] = "display_compat"
 
     @field_validator("params", "overrides", "regime_filter", mode="before")
     @classmethod
@@ -643,6 +645,7 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         overlay_children=_overlay_children_payload(req.overlay_children),
         merge_mode=req.merge_mode,
         min_confirm=_checked_min_confirm(req.min_confirm, req.overlay_children),
+        share_asof_mode=req.share_asof_mode,
     )
     task = make_worker_task("backtest", settings.data_dir, cfg)
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
@@ -722,12 +725,14 @@ def _make_job_key(
     overlay_children: str | None = None,
     merge_mode: str = "intersect",
     min_confirm: int = 0,
+    share_asof_mode: str = "display_compat",
 ) -> str:
     raw = (
         f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}"
         f"|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}"
         f"|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{regime_filter}"
         f"|{volume_limit}|{benchmark_symbol}|{overlay_children}|{merge_mode}|{min_confirm}"
+        f"|{share_asof_mode}"
     )
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
@@ -829,6 +834,15 @@ def _checked_min_confirm_query(value: int | None, children: list[dict] | None) -
     return confirm
 
 
+def _checked_share_asof_mode(value: str | None) -> str:
+    from app.backtest.matrix import normalize_share_asof_mode
+
+    try:
+        return normalize_share_asof_mode(value or "display_compat")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/strategy/stream")
 async def strategy_stream(
     request: Request,
@@ -862,6 +876,7 @@ async def strategy_stream(
     overlay_children: str | None = None,
     merge_mode: str = "intersect",
     min_confirm: int = 0,
+    share_asof_mode: str = "display_compat",
 ):
     """SSE 流式策略回测: 实时推送进度, 完成后推送结果, 支持重连 (刷新/切页后恢复)。
 
@@ -895,6 +910,7 @@ async def strategy_stream(
     overlay_payload = _parse_overlay_children_query(overlay_children)
     merge_mode = _checked_merge_mode(merge_mode)
     min_confirm = _checked_min_confirm_query(min_confirm, overlay_payload)
+    share_asof_mode = _checked_share_asof_mode(share_asof_mode)
     _guard_minute_strategy_backtest(request, strategy_id, start_date, asset_type)
 
     # 服务端范围保护
@@ -920,6 +936,7 @@ async def strategy_stream(
         overlay_children=overlay_children,
         merge_mode=merge_mode,
         min_confirm=min_confirm,
+        share_asof_mode=share_asof_mode,
     )
 
     _cleanup_stale_jobs()
@@ -986,6 +1003,7 @@ async def strategy_stream(
                 overlay_children=overlay_payload,
                 merge_mode=merge_mode,
                 min_confirm=min_confirm,
+                share_asof_mode=share_asof_mode,
             )
 
             def _run_backtest():
@@ -1106,6 +1124,7 @@ async def strategy_cancel(request: Request):
         overlay_children=_get("overlay_children") or None,
         merge_mode=_get("merge_mode", "intersect"),
         min_confirm=int(_get("min_confirm", "0") or 0),
+        share_asof_mode=_checked_share_asof_mode(_get("share_asof_mode") or None),
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:
@@ -1124,7 +1143,7 @@ async def strategy_cancel(request: Request):
 _OPT_BT_FIELDS = [
     "matching", "fees_pct", "commission_pct", "stamp_tax_pct", "slippage_bps",
     "max_positions", "max_exposure_pct", "initial_capital", "position_sizing",
-    "mode", "holding_days",
+    "mode", "holding_days", "share_asof_mode",
 ]
 
 
@@ -1151,6 +1170,7 @@ def _make_opt_job_key(
 def _opt_backtest_kwargs(
     matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
     max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+    share_asof_mode: str = "display_compat",
 ) -> dict:
     return {
         "matching": matching,
@@ -1164,6 +1184,7 @@ def _opt_backtest_kwargs(
         "position_sizing": position_sizing,
         "mode": mode,
         "holding_days": int(holding_days),
+        "share_asof_mode": share_asof_mode,
     }
 
 
@@ -1194,6 +1215,7 @@ async def optimize_stream(
     position_sizing: str = "equal",
     mode: str = "position",
     holding_days: int = 5,
+    share_asof_mode: str = "display_compat",
 ):
     """SSE 流式参数优化: 并行跑各参数组回测, 按 objective 排序。
 
@@ -1223,6 +1245,7 @@ async def optimize_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        share_asof_mode=_checked_share_asof_mode(share_asof_mode),
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     job_key = _make_opt_job_key(
@@ -1421,6 +1444,7 @@ async def walkforward_stream(
     position_sizing: str = "equal",
     mode: str = "position",
     holding_days: int = 5,
+    share_asof_mode: str = "display_compat",
 ):
     """SSE 流式 walk-forward: 每折训练区间网格优化 -> 测试区间 OOS 回测。
 
@@ -1443,6 +1467,7 @@ async def walkforward_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        share_asof_mode=_checked_share_asof_mode(share_asof_mode),
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     windows = f"{train_days}/{test_days}/{step_days}"

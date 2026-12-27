@@ -45,26 +45,46 @@ def apply_historical_float_shares(
     shares: pl.DataFrame | None,
     *,
     today: date,
+    strict: bool = False,
 ) -> pl.DataFrame:
     """为行情行解析有效流通股本。
 
     当日保留 rows.float_shares；历史日期使用公告日不晚于交易日的最新股本，
     找不到历史记录时继续使用 rows.float_shares。
+    strict=True (strict_pit) 时: 缺表/缺列/缺公告日显式报错, 历史日期只使用
+    公告日可见的 PIT 股本 (首条公告前保持 null), 绝不回退当前快照值;
+    当日 (today) 仍使用 rows.float_shares 作为盘中实时快照。
     """
     required = {"symbol", "date", "float_shares"}
+    if rows.is_empty():
+        return rows
+    if not required <= set(rows.columns):
+        if strict:
+            missing = sorted(required - set(rows.columns))
+            raise ValueError(
+                "strict_pit 财务股本需要行情行包含 symbol/date/float_shares 列, "
+                f"缺少列: {', '.join(missing)}"
+            )
+        return rows
     if (
-        rows.is_empty()
-        or not required <= set(rows.columns)
-        or shares is None
+        shares is None
         or shares.is_empty()
         or not {"symbol", "period_end", "float_shares"} <= set(shares.columns)
     ):
+        if strict:
+            raise ValueError(
+                "strict_pit 缺少可用的财务股本历史表 (financials/shares) 或 float_shares 列"
+            )
         return rows
 
     # 严格按公告日生效 (CONTRIBUTING §3.4): 缺失 announce_date 不可回退到 period_end，
     # 否则年报 12-31 会在次年 3-4 月公告前提前生效造成未来函数。
     # 有效日取 max(period_end, announce_date)，避免提前预披露导致的送转前股本跳变。
     if "announce_date" not in shares.columns:
+        if strict:
+            raise ValueError(
+                "strict_pit 要求财务股本表包含 announce_date (公告日), 不可回退到 period_end"
+            )
         _warn_missing_announce_date_once()
         return rows
     from app.services.financial_versions import report_day
@@ -125,6 +145,8 @@ def apply_historical_float_shares(
         .sort(["symbol", "_share_available_date"])
     )
     if history.is_empty():
+        if strict:
+            raise ValueError("strict_pit 财务股本历史没有可用的公告日记录")
         return rows
 
     resolved = (
@@ -147,7 +169,9 @@ def apply_historical_float_shares(
             pl.when(pl.col("_share_trade_date") == pl.lit(today))
             .then(pl.col("float_shares"))
             .otherwise(
-                pl.coalesce("_historical_float_shares", "float_shares")
+                pl.col("_historical_float_shares")
+                if strict
+                else pl.coalesce("_historical_float_shares", "float_shares")
             )
             .alias("float_shares")
         )

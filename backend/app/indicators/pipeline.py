@@ -876,6 +876,7 @@ def compute_limit_signals(
     needed: set[str] | None = None,
     historical_shares: pl.DataFrame | None = None,
     st_history: pl.DataFrame | None = None,
+    share_asof_mode: str = "display_compat",
 ) -> pl.DataFrame:
     """计算涨跌停相关信号。
 
@@ -890,6 +891,12 @@ def compute_limit_signals(
     """
     if df.is_empty():
         return df
+    share_asof_mode = (
+        "display_compat" if share_asof_mode is None else str(share_asof_mode)
+    )
+    if share_asof_mode not in ("display_compat", "strict_pit"):
+        raise ValueError(f"share_asof_mode 仅支持 display_compat/strict_pit: {share_asof_mode!r}")
+    strict_shares = share_asof_mode == "strict_pit"
 
     want = set(LIMIT_SIGNAL_OUTPUTS) if needed is None else set(needed) & set(LIMIT_SIGNAL_OUTPUTS)
     if not want:
@@ -934,7 +941,12 @@ def compute_limit_signals(
         df = attach_is_st_column(df, instruments, st_history)
 
     if "turnover_rate" in want:
-        df = apply_historical_float_shares(df, historical_shares, today=cn_today())
+        df = apply_historical_float_shares(
+            df,
+            historical_shares,
+            today=cn_today(),
+            strict=strict_shares,
+        )
 
     # 计算换手率(%) = volume(手) * 10000 / float_shares(股)
     if "turnover_rate" in want and "float_shares" in df.columns and "volume" in df.columns:
@@ -944,7 +956,8 @@ def compute_limit_signals(
               .otherwise(None)
         )
         # 股本缺失算不出时保留已落盘的换手率 (同为百分数口径), 不把有效值冲成空 (#622)
-        if "turnover_rate" in df.columns:
+        # strict_pit: 禁止 coalesce 信任无来源的旧 enriched 换手率缓存列。
+        if "turnover_rate" in df.columns and not strict_shares:
             computed = pl.coalesce(computed, pl.col("turnover_rate").cast(pl.Float64, strict=False))
         df = df.with_columns(computed.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:

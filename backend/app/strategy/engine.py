@@ -1315,7 +1315,12 @@ class StrategyEngine:
         strategy: StrategyDef,
         overrides: dict | None = None,
         params: dict | None = None,
+        *,
+        share_asof_mode: str = "display_compat",
     ) -> set[str]:
+        from app.backtest.matrix import normalize_share_asof_mode
+
+        strict = normalize_share_asof_mode(share_asof_mode) == "strict_pit"
         fields = set(strategy.matrix_strategy.required_fields())
         # 参数评分字段 (如挖掘策略的因子组合) 需展开为实际数据依赖,
         # 与 backtest._resolve_matrix_native 保持同一语义, 否则虚拟因子
@@ -1345,6 +1350,9 @@ class StrategyEngine:
                 or basic_filter.get(f"{prefix}_max") is not None
             ):
                 fields.add(field_name)
+                if strict and prefix in ("market_cap", "float_cap"):
+                    # strict_pit 市值只能用不复权价 raw_close × 当时可见 PIT 股本。
+                    fields.add("raw_close")
         scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
         fields.update(scoring_dependencies(scoring))
         order_by = strategy.meta.get("order_by")
@@ -1666,38 +1674,103 @@ class StrategyEngine:
     # ================================================================
 
     @staticmethod
-    def _basic_filter_expr(df: pl.DataFrame, bf: dict) -> pl.Expr | None:
+    def _basic_filter_expr(
+        df: pl.DataFrame,
+        bf: dict,
+        *,
+        share_asof_mode: str = "display_compat",
+    ) -> pl.Expr | None:
         """构建基础过滤表达式。回测可复用为买入候选 mask，不删除行情行。"""
+        from app.backtest.matrix import normalize_share_asof_mode
+
+        strict = normalize_share_asof_mode(share_asof_mode) == "strict_pit"
         exprs: list[pl.Expr] = []
+
+        def _strict_bound(column: str, prefix: str, *, price_shares: bool = False) -> None:
+            """严格模式逐格有效性: 缺列/非有限值一律不得放行, 不回退复权 close。"""
+            required = ("raw_close", column) if price_shares else (column,)
+            for name in required:
+                if name not in df.columns:
+                    raise ValueError(
+                        f"strict_pit 基础过滤缺少列 {name}（不静默回退 display_compat）"
+                    )
+            if price_shares:
+                price = pl.col("raw_close").cast(pl.Float64)
+                shares = pl.col(column).cast(pl.Float64)
+                values = price * shares
+                valid = price.is_finite() & shares.is_finite() & price.is_finite()
+            else:
+                values = pl.col(column).cast(pl.Float64)
+                valid = values.is_finite()
+            minimum = bf.get(f"{prefix}_min")
+            maximum = bf.get(f"{prefix}_max")
+            if minimum is not None:
+                exprs.append(valid & (values >= float(minimum)))
+            if maximum is not None:
+                exprs.append(valid & (values <= float(maximum)))
+
+        if strict:
+            if bf.get("market_cap_min") is not None or bf.get("market_cap_max") is not None:
+                _strict_bound("total_shares", "market_cap", price_shares=True)
+            if bf.get("float_cap_min") is not None or bf.get("float_cap_max") is not None:
+                _strict_bound("float_shares", "float_cap", price_shares=True)
+            if bf.get("amount_min") is not None or bf.get("amount_max") is not None:
+                _strict_bound("amount", "amount")
+            if bf.get("turnover_min") is not None or bf.get("turnover_max") is not None:
+                _strict_bound("turnover_rate", "turnover")
         if bf.get("price_min") is not None:
             exprs.append(pl.col("close") >= bf["price_min"])
         if bf.get("price_max") is not None:
             exprs.append(pl.col("close") <= bf["price_max"])
-        if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
+        if (
+            not strict
+            and bf.get("market_cap_min") is not None
+            and "total_shares" in df.columns
+        ):
             exprs.append(
                 pl.col("close") * pl.col("total_shares") >= bf["market_cap_min"]
             )
-        if bf.get("market_cap_max") is not None and "total_shares" in df.columns:
+        if (
+            not strict
+            and bf.get("market_cap_max") is not None
+            and "total_shares" in df.columns
+        ):
             exprs.append(
                 pl.col("close") * pl.col("total_shares") <= bf["market_cap_max"]
             )
         # 流通市值
-        if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
+        if (
+            not strict
+            and bf.get("float_cap_min") is not None
+            and "float_shares" in df.columns
+        ):
             exprs.append(
                 pl.col("close") * pl.col("float_shares") >= bf["float_cap_min"]
             )
-        if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
+        if (
+            not strict
+            and bf.get("float_cap_max") is not None
+            and "float_shares" in df.columns
+        ):
             exprs.append(
                 pl.col("close") * pl.col("float_shares") <= bf["float_cap_max"]
             )
-        if bf.get("amount_min") is not None:
+        if not strict and bf.get("amount_min") is not None:
             exprs.append(pl.col("amount") >= bf["amount_min"])
-        if bf.get("amount_max") is not None:
+        if not strict and bf.get("amount_max") is not None:
             exprs.append(pl.col("amount") <= bf["amount_max"])
         # 换手率
-        if bf.get("turnover_min") is not None and "turnover_rate" in df.columns:
+        if (
+            not strict
+            and bf.get("turnover_min") is not None
+            and "turnover_rate" in df.columns
+        ):
             exprs.append(pl.col("turnover_rate") >= bf["turnover_min"])
-        if bf.get("turnover_max") is not None and "turnover_rate" in df.columns:
+        if (
+            not strict
+            and bf.get("turnover_max") is not None
+            and "turnover_rate" in df.columns
+        ):
             exprs.append(pl.col("turnover_rate") <= bf["turnover_max"])
         if bf.get("exclude_st") and "name" in df.columns:
             exprs.append(~pl.col("name").str.contains("(?i)ST|\\*ST|退"))

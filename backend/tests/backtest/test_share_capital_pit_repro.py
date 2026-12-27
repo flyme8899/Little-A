@@ -352,7 +352,8 @@ def test_repro_f_cache_fingerprint_misses_float_shares_share_file(tmp_path: Path
     )
     assert first.cache_status == "built"
     # 改动 financials/shares 的 float_shares 后重载：基线指纹只查 total_shares，
-    # 仅选流通股本时缓存键不变，直接命中旧缓存。
+    # 仅选流通股本时缓存键不变，直接命中旧缓存（1A 复现）。1C 修复后
+    # float_shares 也纳入股本文件指纹，必须失效重建。
     _write_shares(tmp_path, {
         "symbol": ["000001.SZ"],
         "period_end": [date(2023, 12, 31)],
@@ -368,4 +369,4 @@ def test_repro_f_cache_fingerprint_misses_float_shares_share_file(tmp_path: Path
         instruments=instruments,
         cache_root=cache_root,
     )
-    assert second.cache_status == "exact"
+    assert second.cache_status == "built"
