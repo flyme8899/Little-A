@@ -10,6 +10,11 @@ import { Review } from './Review'
 import { StockPicker } from './StockPicker'
 
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
+vi.mock('@/lib/reviewStore', async importOriginal => ({
+  ...await importOriginal<typeof import('@/lib/reviewStore')>(),
+  startReviewGeneration: vi.fn(),
+  isReviewGenerating: () => false,
+}))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 vi.mock('@/components/picker/SourceDropdown', () => ({
   SourceDropdown: ({ label, onToggle }: { label: string; onToggle: (id: string) => void }) =>
@@ -150,13 +155,22 @@ it.each(['冷静', ''])('历史报告只用归档情绪 [%s]', async label => {
   }] } as Awaited<ReturnType<typeof api.reviewReportsList>>)
   await mount(<Review />)
   await waitForText('2026-12-28 · 情绪 亢奋')
+  expect(host.textContent).toContain('亢奋')
+  expect(host.textContent).toContain('情绪温度')
   const date = [...host.querySelectorAll('span')].find(s => s.textContent === '2024-05-10')!
   await act(async () => date.click())
   await click('刷新')
   await waitForText('历史正文')
   expect(api.overviewMarket).toHaveBeenCalledWith(undefined)
+  expect(host.textContent).not.toContain('亢奋')
+  expect(host.textContent).not.toContain('情绪温度')
   expect(host.textContent).not.toContain('2024-05-10 · 情绪 亢奋')
   expect(host.textContent).toContain('2024-05-10 · ' + (label ? '情绪 冷静 0' : '历史情绪未知'))
+  await click('生成复盘')
+  await waitForText('情绪温度')
+  expect(host.textContent).toContain('2026-12-28 · 情绪 亢奋')
+  expect(host.textContent).toContain('亢奋')
+  expect(host.textContent).toContain('情绪温度')
 })
 
 it('监控首次请求中不显示空态', async () => {

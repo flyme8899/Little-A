@@ -75,13 +75,14 @@ const shanghai = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 const todayKey = () => shanghai.format(new Date())
 
 function analysisDay(value: string) {
-  // 上游返回带偏移的 ISO 时间，旧记录无偏移时按北京时间解释。
-  const match = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.exec(value)
+  // 上游返回带偏移的 ISO 时间，旧记录无偏移时按北京时间解释；兼容首尾空白、小写 z 与无冒号偏移。
+  const s = value.trim()
+  const match = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(z|Z|[+-]\d{2}:?\d{2})?)?$/.exec(s)
   if (!match) return null
   const day = new Date(match[1])
   if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== match[1]) return null
   if (!match[2]) return match[1]
-  const instant = Date.parse(value.replace(' ', 'T'))
+  const instant = Date.parse(s.replace(' ', 'T'))
   return Number.isFinite(instant) ? shanghai.format(instant) : null
 }
 
@@ -164,8 +165,10 @@ export function DashboardPanel({
       .map(card => (card.id != null && readIds.includes(card.id) ? { ...card, read: true } : card))
   }
   const cards = visibleCards(loaded.rows)
+  const decisionsTotal = reachable ? historyPage(decisions.data).total : 0
   const todayCards = visibleCards(reachable ? historyPage(decisions.data).rows : loaded.rows)
     .filter(card => analysisDay(card.createdAt) === today)
+  const todayTruncated = todayCards.length === TODAY_LIMIT && decisionsTotal > TODAY_LIMIT
   const remotePool = Array.isArray(watch.data?.stock_codes)
     ? watch.data.stock_codes.filter((code): code is string => typeof code === 'string' && code.trim() !== '')
     : []
@@ -217,6 +220,7 @@ export function DashboardPanel({
         todayRows={todayCards.map(withName)}
         todayLoading={reachable && decisions.isPending}
         todayError={reachable && decisions.isError}
+        todayTruncated={todayTruncated}
         historyLoading={reachable && history.isPending}
         total={reachable ? loaded.total : cards.length}
         page={page}
@@ -287,6 +291,7 @@ export function DashboardBoard({
   todayRows = [],
   todayLoading,
   todayError,
+  todayTruncated = false,
   historyLoading,
   total,
   page,
@@ -308,6 +313,7 @@ export function DashboardBoard({
   todayRows?: DashboardCard[]
   todayLoading?: boolean
   todayError?: boolean
+  todayTruncated?: boolean
   historyLoading?: boolean
   rows: DashboardCard[]
   total: number
@@ -389,9 +395,9 @@ export function DashboardBoard({
   return (
     <div className="space-y-3">
       <div data-decision-counts className="flex divide-x divide-border overflow-hidden rounded-lg border border-border bg-surface">
-        <Stat label="买入" value={counts.buy} tone="text-bull" />
-        <Stat label="观望" value={counts.hold} tone="text-warning" />
-        <Stat label="卖出" value={counts.sell} tone="text-bear" />
+        <Stat label="买入" value={todayLoading || todayError ? '—' : counts.buy} tone="text-bull" />
+        <Stat label="观望" value={todayLoading || todayError ? '—' : counts.hold} tone="text-warning" />
+        <Stat label="卖出" value={todayLoading || todayError ? '—' : counts.sell} tone="text-bear" />
       </div>
       <section className="rounded-lg border border-border bg-surface">
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-3">
@@ -491,6 +497,9 @@ export function DashboardBoard({
             <div role="alert">今日决策加载失败 <button type="button" className={ghostBtn} onClick={onRetry}>重试</button></div>
           ) : !reachable && !sample ? '决策服务未连接'
             : todayRows.length ? cardGrid(todayRows, false) : '今日暂无决策'}
+          {!todayLoading && !todayError && todayTruncated && (
+            <p className="mt-2">今日分析超过 {TODAY_LIMIT} 条，仅展示最近 {TODAY_LIMIT} 条</p>
+          )}
         </div>
       </section>
       <section className="rounded-lg border border-border bg-surface">
@@ -604,7 +613,7 @@ export function DashboardBoard({
   )
 }
 
-function Stat({ label, value, tone }: { label: string; value: number; tone: string }) {
+function Stat({ label, value, tone }: { label: string; value: number | string; tone: string }) {
   return (
     <div className="flex min-w-0 flex-1 items-baseline justify-center gap-1.5 px-2 py-2">
       <span className="truncate text-[11px] text-muted">{label}</span>

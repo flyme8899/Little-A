@@ -324,8 +324,8 @@ export function Review() {
             </div>
           ) : (
             <>
-              {/* ===== 市场摘要条(轻量上下文,非重复看板)===== */}
-              <MarketSummaryBar data={data} />
+              {/* ===== 市场摘要条(仅今日态展示,历史归档不混入今日行情)===== */}
+              {!viewing && <MarketSummaryBar data={data} />}
 
 
               {/* ===== 龙虎榜 (fuyao 专有, 资金动向上下文; 复盘日联动) ===== */}
