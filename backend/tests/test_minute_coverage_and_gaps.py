@@ -212,14 +212,15 @@ def test_coverage_manifest_invalidates_when_partition_changes(tmp_path: Path) ->
     assert stale["unknown_days"] == 1
 
 
-def test_session_bars_does_not_mask_midday_hole_and_expected_bars_intraday() -> None:
-    """早午盘独立计数：两端都存在不能抵消中间空洞；盘中 expected 按北京时刻折算。"""
+def test_whole_day_convention_does_not_mask_midday_hole_and_expected_bars_intraday() -> None:
+    """整日一致口径：两端都存在不能抵消中间空洞；盘中 expected 按北京时刻折算。"""
     day = date(2026, 12, 18)
     ts = _full_day_timestamps(day)
-    # 去掉上午中间 20 根，同时多加一根 11:30（模拟端点冗余）
-    holed = ts[:30] + ts[50:120] + [datetime(2026, 12, 18, 11, 30)] + ts[120:]
+    # 去掉上午中间 20 根（bar_start 日内空洞），端点冗余不得抵消中间空洞
+    holed = [*ts[:30], *ts[50:]]
     df = _make_minute_df("600001.SH", day, timestamps=holed)
     groups = minute_gaps.minute_groups(df, day, minute_gaps.FULL_DAY_BARS)
+    assert groups["convention"][0] == "bar_start"
     assert int(groups["covered"][0]) == 220
 
     assert minute_gaps.expected_bars_for(day, day, (9, 25)) == 0
@@ -228,6 +229,25 @@ def test_session_bars_does_not_mask_midday_hole_and_expected_bars_intraday() -> 
     assert minute_gaps.expected_bars_for(day, day, (14, 0)) == 180
     assert minute_gaps.expected_bars_for(day, day, (15, 5)) == 240
     assert minute_gaps.expected_bars_for(day, date(2026, 12, 19), (9, 0)) == 240
+
+
+def test_endpoint_swap_and_cross_session_mix_never_false_full() -> None:
+    """端点防漏检：早午盘混判与删 11:30 补 09:30 均不得再误判为覆盖 240。"""
+    day = date(2026, 12, 18)
+    close_ts = _full_day_timestamps(day, close_stamped=True)
+    mixed = sorted(_full_day_timestamps(day, close_stamped=False)[:120] + close_ts[120:])
+    assert len(mixed) == 240
+    groups = minute_gaps.minute_groups(_make_minute_df("600001.SH", day, timestamps=mixed), day, 240)
+    assert int(groups["covered"][0]) == 0
+    assert groups["convention"][0] == "unknown"
+
+    # 同类漏洞的端点表变体：删 11:30 补 09:30（bar_end 缺尾补竞价），当前 covered 虚高
+    swapped = sorted([*close_ts[:-1], datetime(day.year, day.month, day.day, 9, 30)])
+    swapped_groups = minute_gaps.minute_groups(
+        _make_minute_df("600001.SH", day, timestamps=swapped), day, 240
+    )
+    assert swapped_groups["convention"][0] == "unknown"
+    assert int(swapped_groups["covered"][0]) == 0
 
 
 def test_gap_scan_persistence_backfill_and_idempotent_cleanup(tmp_path: Path) -> None:
@@ -459,3 +479,238 @@ def test_minute_post_endpoints_reject_non_object_json_with_400(
                 client.post(path, content=b"{not-json", headers={"Content-Type": "application/json"}).status_code
                 == 400
             )
+
+
+# --------------------------------------------------------------------------- #
+# Item 97 PR-2 / Item 99 B3-Main2：整日一致口径与端点防漏检对抗回归
+# --------------------------------------------------------------------------- #
+
+
+def _endpoint_table(day: date, *, convention: str | None = None) -> list[datetime]:
+    return _full_day_timestamps(day, close_stamped=(convention == "bar_end"))
+
+
+def _declare_convention(part: Path, convention: str, *, auction_explicit: bool = False) -> None:
+    minute_coverage.declare_bar_convention(
+        part,
+        bar_convention=convention,
+        source=minute_coverage.CONVENTION_SOURCE_DECLARED,
+        auction_explicit=auction_explicit,
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "declared", "auction_explicit", "expected_conv", "expected_covered", "expected_level"),
+    [
+        ("1_full_bar_end", "bar_end", False, "bar_end", 240, "full"),
+        ("2_bar_end_del1130_add0930", "bar_end", False, "unknown", 0, "unknown"),
+        ("3_no_meta_del1130_add0930", None, False, "unknown", 0, "unknown"),
+        ("4_del1050_add0930", None, False, "unknown", 0, "unknown"),
+        ("5_full_bar_start", "bar_start", False, "bar_start", 240, "full"),
+        ("6_cross_session_mix", None, False, "unknown", 0, "unknown"),
+        ("7_both_0930_and_1130_no_auction", None, False, "unknown", 0, "unknown"),
+    ],
+)
+def test_endpoint_table_adversarial_cases(
+    tmp_path: Path,
+    label: str,
+    declared: str | None,
+    auction_explicit: bool,
+    expected_conv: str,
+    expected_covered: int,
+    expected_level: str,
+) -> None:
+    """4 类端点表、跨午盘混拼与双端点并存：严禁任何变体误判 full。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    bar_end = _endpoint_table(day, convention="bar_end")
+    bar_start = _endpoint_table(day, convention="bar_start")
+    auction = datetime(day.year, day.month, day.day, 9, 30)
+    variants = {
+        "1_full_bar_end": bar_end,
+        "2_bar_end_del1130_add0930": sorted([*bar_end[:-1], auction]),
+        "3_no_meta_del1130_add0930": sorted([*bar_end[:-1], auction]),
+        "4_del1050_add0930": sorted([*bar_end[1:-1], auction, datetime(day.year, day.month, day.day, 10, 50)]),
+        "5_full_bar_start": bar_start,
+        "6_cross_session_mix": sorted([*bar_start[:120], *bar_end[120:]]),
+        "7_both_0930_and_1130_no_auction": sorted([*bar_end, auction]),
+    }
+    ts = variants[label]
+    df = _make_minute_df(symbol, day, timestamps=ts)
+    groups = minute_gaps.minute_groups(
+        df, day, 240, declared=declared, auction_explicit=auction_explicit
+    )
+    assert groups["convention"][0] == expected_conv, label
+    assert int(groups["covered"][0]) == expected_covered, label
+    assert minute_gaps.day_bar_convention(df, day, declared=declared) == expected_conv, label
+
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, df)
+    if declared is not None:
+        _declare_convention(part, declared, auction_explicit=auction_explicit)
+    result = minute_coverage.refresh_partition_manifest(part)
+    assert result is not None
+    assert result["level"] == expected_level, label
+    assert result["bar_convention"] == expected_conv, label
+    assert result["convention_source"] in (
+        minute_coverage.CONVENTION_SOURCE_DECLARED,
+        minute_coverage.CONVENTION_SOURCE_INFERRED,
+        minute_coverage.CONVENTION_SOURCE_UNKNOWN,
+    )
+    assert set(result["checks"]) == {"row_count_sufficient", "window_complete", "market_data_delivered"}
+    if expected_level == "full":
+        assert result["checks"]["row_count_sufficient"] is True
+        assert result["checks"]["window_complete"] is True
+        assert result["checks"]["market_data_delivered"] is True
+    else:
+        assert result["checks"]["window_complete"] is False
+    if declared == "bar_end" and not auction_explicit:
+        assert result["auction_explicit"] is False
+
+
+def test_unknown_partition_never_triggers_auto_full_backfill(tmp_path: Path) -> None:
+    """unknown 分区仅标记待核查：scan 与 repair 自动入口一律不触发全量补拉。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    bar_end = _endpoint_table(day, convention="bar_end")
+    swapped = sorted([*bar_end[:-1], datetime(day.year, day.month, day.day, 9, 30)])
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=swapped))
+    _declare_convention(part, "bar_end")
+
+    scan = minute_gaps.scan_minute_gaps(
+        tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0)
+    )
+    assert scan["status"] == "ok"
+    assert scan["unknown_dates"] == [day.isoformat()]
+    assert scan["auto_repair_allowed"] is True
+    assert scan["gaps"] == []
+    cov = minute_coverage.summary(tmp_path / "kline_minute")
+    assert cov["unknown_days"] == 1
+    assert cov["full_days"] == 0
+
+    called: list[object] = []
+    repo = KlineRepository(DataStore(tmp_path))
+
+    def _forbidden_sync(*args, **kwargs):
+        called.append((args, kwargs))
+        return 999999
+
+    repair = minute_gaps.repair_minute_gaps(
+        repo,
+        None,
+        asset_type="stock",
+        dates=[day.isoformat()],
+        now=datetime(2026, 12, 21, 16, 0),
+        sync_fn=_forbidden_sync,
+    )
+    assert called == []
+    assert repair["skipped_unknown_dates"] == [day.isoformat()]
+    assert repair["auto_repair_allowed"] is False
+    assert repair["rows_written"] == 0
+
+    # HTTP 补拉端点同样拦截，返回 unknown 而非 ok
+    from app.api import auth as auth_api
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "admin-session")
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    try:
+        app = FastAPI()
+        app.include_router(data_api.router)
+        app.state.repo = repo
+        app.state.capabilities = SimpleNamespace(has=lambda cap: False)
+        with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+            client.cookies.set(auth_api.COOKIE_NAME, "admin-session")
+            resp = client.post("/api/data/minute/gaps/repair", json={"asset_type": "stock", "dates": [day.isoformat()]})
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "unknown"
+            assert resp.json()["auto_repair_allowed"] is False
+    finally:
+        monkeypatch.undo()
+
+
+def test_manifest_version_invalidates_v2_full_and_hot_path_zero_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧版 v2 full 清单随版本升级自然失效；热路径严格零 Parquet 扫描。"""
+    import json
+
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    stamp = minute_coverage.signature(part)
+    (part.parent / "minute-coverage.json").write_text(
+        json.dumps(
+            {
+                "stamp": [stamp[0], stamp[1], None, 2],
+                "symbols": [symbol],
+                "result": {"date": day.isoformat(), "rows": 240, "level": "full"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert minute_coverage._MANIFEST_VERSION >= 3
+    assert stamp[-1] == minute_coverage._MANIFEST_VERSION
+
+    def _forbid_parquet(*args, **kwargs):
+        raise AssertionError("热路径严禁扫描 Parquet")
+
+    monkeypatch.setattr(pl, "read_parquet", _forbid_parquet)
+    monkeypatch.setattr(pl, "scan_parquet", _forbid_parquet)
+    agg = minute_coverage.summary(tmp_path / "kline_minute")
+    assert agg["full_days"] == 0
+    assert agg["unknown_days"] == 1
+    assert agg["checked_days"] == 0
+    assert agg["manifest_version"] == minute_coverage._MANIFEST_VERSION
+
+
+def test_open_terminal_ui_negative_cases_time_set_drives_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenTerminalUI 负例：交易日/标的固定，仅篡改底层分钟时间集合，覆盖状态准确响应。"""
+    day = date(2026, 12, 18)
+    symbol = "000001.SZ"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(
+        tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True))
+    )
+    assert minute_coverage.refresh_partition_manifest(part)["level"] == "full"
+    invalidate_data_cache(None)
+    app = FastAPI()
+    app.include_router(data_api.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    expected_url = f"/api/data/minute/coverage?symbol={symbol}&date={day.isoformat()}"
+
+    def _forbid_parquet(*args, **kwargs):
+        raise AssertionError("热路径严禁扫描 Parquet")
+
+    with TestClient(app) as client:
+        assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
+        with monkeypatch.context() as ctx:
+            ctx.setattr(pl, "read_parquet", _forbid_parquet)
+            ctx.setattr(pl, "scan_parquet", _forbid_parquet)
+            assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
+        # 仅篡改时间集合：删 11:30 补 09:30（bar_end 声明下不得再 full）
+        swapped = sorted([*_full_day_timestamps(day, close_stamped=True)[:-1], datetime(day.year, day.month, day.day, 9, 30)])
+        _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=swapped))
+        invalidate_data_cache(None)
+        assert minute_coverage.refresh_partition_manifest(part)["level"] == "unknown"
+        with monkeypatch.context() as ctx:
+            ctx.setattr(pl, "read_parquet", _forbid_parquet)
+            ctx.setattr(pl, "scan_parquet", _forbid_parquet)
+            assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 0
+            assert client.get(expected_url).json()["by_asset"]["stock"]["unknown_days"] == 1
+        # 恢复完整 bar_start 时间集合：准确恢复 full
+        _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day)))
+        invalidate_data_cache(None)
+        assert minute_coverage.refresh_partition_manifest(part)["level"] == "full"
+        with monkeypatch.context() as ctx:
+            ctx.setattr(pl, "read_parquet", _forbid_parquet)
+            ctx.setattr(pl, "scan_parquet", _forbid_parquet)
+            assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1

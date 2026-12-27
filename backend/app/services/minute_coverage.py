@@ -4,7 +4,9 @@
 - 为股票（`kline_minute`）与 ETF（`kline_etf_minute`）各自维护分区级轻量清单
   `date=YYYY-MM-DD/minute-coverage.json`；
 - 清单校验签名 `[minute_stamp, daily_stamp, _MANIFEST_VERSION]`，任何分钟或对应日线
-  分区更新后自动失效，绝不复用陈旧「完整」结论；
+  分区更新、或清单版本升级后自动失效，绝不复用陈旧「完整」结论；
+- 整日统一端点口径 `bar_convention ∈ {bar_end, bar_start, unknown}`；歧义分区严格判
+  `unknown` 且自动补拉入口遇 `unknown` 一律不触发全量补拉（防老库补拉风暴）；
 - `summary()` 与 `asset_coverage_summary()` 在热路径上仅执行 `os.stat` + 小 JSON 读取，
   绝不扫描全量分钟 Parquet。
 """
@@ -22,9 +24,14 @@ import polars as pl
 
 from app.services.fs_utils import atomic_write_text
 from app.services.minute_gaps import (
+    BAR_CONVENTIONS,
+    CONVENTION_SOURCE_DECLARED,
+    CONVENTION_SOURCE_INFERRED,
+    CONVENTION_SOURCE_UNKNOWN,
     FULL_DAY_BARS,
     MINUTE_ASSETS,
     _daily_active_symbols,
+    _minute_of_day,
     _read_minute_activity,
     asset_type_for_minute_dir,
     daily_dir_for,
@@ -34,9 +41,11 @@ from app.services.minute_gaps import (
 
 logger = logging.getLogger(__name__)
 
-# 清单版本：校验逻辑变更时递增，自动使旧版缓存失效
-_MANIFEST_VERSION = 2
+# 清单版本：整日一致口径与端点防漏检规则升级，旧版 full 结论自动失效
+_MANIFEST_VERSION = 3
 _MANIFEST_NAME = "minute-coverage.json"
+_CONVENTION_META_NAME = "minute-convention.json"
+_AUCTION_MINUTE = 9 * 60 + 30
 
 
 def _manifest(part: Path) -> Path:
@@ -52,9 +61,65 @@ def _stamp(path: Path) -> list[int] | None:
 
 
 def signature(part: Path) -> list[Any]:
-    """返回分区覆盖清单的有效性签名：同时绑定分钟分区与同日同资产日线分区。"""
+    """返回分区覆盖清单的有效性签名：绑定分钟分区、日线分区、口径声明与清单版本。"""
     daily = daily_dir_for(part.parent.parent) / part.parent.name / "part.parquet"
-    return [_stamp(part), _stamp(daily), _MANIFEST_VERSION]
+    return [_stamp(part), _stamp(daily), _stamp(part.parent / _CONVENTION_META_NAME), _MANIFEST_VERSION]
+
+
+def read_bar_convention(part: Path) -> tuple[str | None, str | None, bool]:
+    """读取数据源入口/清单对整日端点口径的显式声明。
+
+    返回 `(bar_convention, convention_source, auction_explicit)`：
+    - 仅在声明文件明确给出合法口径时返回 declared；
+    - `auction_explicit=True` 表示数据源明示 09:30 为竞价行，需单独记列；
+    - 无声明文件返回 `(None, None, False)`，由整日时间戳唯一形态推断或判 unknown。
+    """
+    meta = part.parent / _CONVENTION_META_NAME
+    try:
+        payload = json.loads(meta.read_bytes())
+    except (OSError, ValueError, TypeError):
+        return None, None, False
+    if not isinstance(payload, dict):
+        return None, None, False
+    convention = payload.get("bar_convention")
+    source = payload.get("convention_source")
+    auction = payload.get("auction_explicit")
+    if convention not in ("bar_end", "bar_start", "unknown"):
+        return None, None, False
+    if source not in (CONVENTION_SOURCE_DECLARED, CONVENTION_SOURCE_INFERRED, CONVENTION_SOURCE_UNKNOWN):
+        source = CONVENTION_SOURCE_DECLARED if convention != "unknown" else CONVENTION_SOURCE_UNKNOWN
+    return convention, source, bool(auction)
+
+
+def declare_bar_convention(
+    part: Path,
+    *,
+    bar_convention: str,
+    source: str = CONVENTION_SOURCE_DECLARED,
+    auction_explicit: bool = False,
+) -> Path:
+    """数据源入口显式声明整日端点口径（原子写小 JSON，热路径仅需 stat）。"""
+    if bar_convention not in BAR_CONVENTIONS:
+        raise ValueError(f"非法 bar_convention: {bar_convention}")
+    if source != CONVENTION_SOURCE_DECLARED:
+        raise ValueError("显式声明仅允许 convention_source='declared'")
+    meta = part.parent / _CONVENTION_META_NAME
+    payload = {
+        "bar_convention": bar_convention,
+        "convention_source": source,
+        "auction_explicit": bool(auction_explicit),
+    }
+    atomic_write_text(meta, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return meta
+
+
+def declared_convention_for_frame(part: Path) -> tuple[str, bool]:
+    """供缺口扫描读取入口声明：返回 `(declared_label, auction_explicit)`。"""
+    declared, source, auction = read_bar_convention(part)
+    if source == CONVENTION_SOURCE_DECLARED and declared in ("bar_end", "bar_start"):
+        return declared, auction
+    # bar_end 声明但数据源未明示竞价时，若实际含 09:30 则降级 unknown，严禁并入 240 根
+    return declared if declared == "unknown" else "", auction
 
 
 def inspect_day(
@@ -73,11 +138,45 @@ def inspect_day(
     day = part.parent.name.removeprefix("date=")
     if frame is None:
         frame = _read_minute_activity(part, None)
+    declared_conv, declared_source, auction_explicit = read_bar_convention(part)
+    declared_label = declared_conv if declared_source == CONVENTION_SOURCE_DECLARED else None
+    groups_recomputed = False
     if checked is None:
         groups = minute_groups(frame, date.fromisoformat(day), FULL_DAY_BARS)
         active = _daily_active_symbols(daily_dir_for(part.parent.parent), day)
     else:
         groups, active = checked
+    if declared_label in ("bar_end", "bar_start") and not frame.is_empty():
+        groups = minute_groups(
+            frame,
+            date.fromisoformat(day),
+            FULL_DAY_BARS,
+            declared=declared_label,
+            auction_explicit=auction_explicit,
+        )
+        groups_recomputed = True
+
+    conventions = (
+        sorted(set(groups["convention"].to_list())) if not groups.is_empty() and "convention" in groups.columns else []
+    )
+    mixed_convention = len(conventions) > 1 or "unknown" in conventions
+    if declared_label in ("bar_end", "bar_start") and not (
+        declared_label == "bar_end" and not auction_explicit and any(conventions)
+        and conventions[0] == "unknown"
+    ):
+        bar_convention = declared_label
+        convention_source = CONVENTION_SOURCE_DECLARED
+    elif mixed_convention or declared_label == "unknown" or (
+        declared_label == "bar_end" and not auction_explicit and "unknown" in conventions
+    ):
+        bar_convention = "unknown"
+        convention_source = CONVENTION_SOURCE_UNKNOWN
+    elif conventions and conventions[0] in ("bar_end", "bar_start"):
+        bar_convention = conventions[0]
+        convention_source = CONVENTION_SOURCE_INFERRED
+    else:
+        bar_convention = "unknown"
+        convention_source = CONVENTION_SOURCE_UNKNOWN
 
     complete = (
         set(groups.filter(pl.col("covered") == FULL_DAY_BARS)["symbol"].to_list())
@@ -91,7 +190,13 @@ def inspect_day(
         else set()
     )
     unverified = observed - (active or set())
-    if (observed | (active or set())) - complete:
+    if bar_convention == "unknown" or mixed_convention or (groups_recomputed and not groups.is_empty() and (groups["convention"] == "unknown").any()):
+        level = "unknown"
+        if declared_label == "bar_end" and list(conventions) == ["bar_end"]:
+            # 声明 bar_end 但数据含 09:30 竞价且未明示竞价：整日口径降级为 unknown
+            bar_convention = "unknown"
+            convention_source = CONVENTION_SOURCE_UNKNOWN
+    elif (observed | (active or set())) - complete:
         level = "partial"
     elif not active or unverified:
         level = "unknown"
@@ -106,6 +211,25 @@ def inspect_day(
         "expected_symbols": len(active) if active else None,
         "unverified_symbols": len(unverified),
         "level": level,
+        "bar_convention": bar_convention,
+        "convention_source": convention_source,
+        "auction_explicit": bool(auction_explicit),
+        "auction_rows": (
+            int(
+                frame.filter(
+                    _minute_of_day(pl.col("datetime")) == _AUCTION_MINUTE
+                ).height
+            )
+            if "datetime" in frame.columns
+            else 0
+        ),
+        "checks": {
+            "row_count_sufficient": bool(symbols) and frame.height >= FULL_DAY_BARS * len(symbols),
+            "window_complete": bool(symbols) and len(complete) == len(symbols) and not mixed_convention,
+            "market_data_delivered": bool(observed) and (
+                active is None or bool(observed & set(active))
+            ),
+        },
     }
     if stamp[0] is not None and stamp == signature(part):
         try:
@@ -202,6 +326,7 @@ def summary(folder: Path, days: list[str] | None = None) -> dict[str, Any]:
         "latest_full": full[-1] if full else None,
         "partial_dates": partial_dates,
         "unknown_dates": unknown_dates,
+        "manifest_version": _MANIFEST_VERSION,
     }
 
 

@@ -2212,6 +2212,16 @@ def sync_and_persist_minute(
 
             for d in sorted(touched_days):
                 part = minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                # 数据源入口口径声明：TickFlow 股票分钟为 bar_end（09:31..11:30 + 13:01..15:00），
+                # 09:30 若存在为竞价行须单独记列；未声明竞价前严禁把 09:30 并入 240 根。
+                declared, _, _auction_explicit = minute_coverage.read_bar_convention(part)
+                if declared is None and minute_coverage.signature(part)[0] is not None:
+                    minute_coverage.declare_bar_convention(
+                        part,
+                        bar_convention="bar_end",
+                        source=minute_coverage.CONVENTION_SOURCE_DECLARED,
+                        auction_explicit=False,
+                    )
                 minute_coverage.refresh_partition_manifest(part)
         except Exception as e:  # noqa: BLE001
             logger.debug("refresh minute coverage manifest skipped: %s", e)

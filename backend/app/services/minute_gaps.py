@@ -2,8 +2,11 @@
 
 纯 MIT 净室实现：
 - 按资产分流（stock -> kline_minute / kline_daily；etf -> kline_etf_minute / kline_etf_daily）。
-- 完整交易日标准为 240 根（上午 120 + 下午 120），兼容开盘标记法与收盘标记法，
-  上下午独立计数避免两端抵消中间空洞。
+- 完整交易日标准为 240 根（上午 120 + 下午 120），整日统一采用单一端点口径
+  bar_end（09:31..11:30 + 13:01..15:00）或 bar_start（09:30..11:29 + 13:00..14:59），
+  严禁早午盘各自切换口径导致端点漏检与跨午盘混拼。
+- 口径不明且端点存在歧义时严格判 unknown，禁止自动触发全量补拉；只有无元数据但整日
+  严格落入上述两种唯一形态时才允许推断（convention_source="inferred_unambiguous"）。
 - 当日按北京时间已开盘分钟数折算 expected，避免盘中误报。
 - 整日零成交且同资产日线确认无成交的停牌残留不误报为缺口；日线缺失或不可读时
   保守保留缺口判定。
@@ -31,6 +34,18 @@ logger = logging.getLogger(__name__)
 FULL_DAY_BARS = 240
 # 单次扫描最多返回的缺口行数，防止全市场清单撑爆响应
 MAX_GAP_ROWS = 2000
+# 整日统一时间点集合（分钟数 = hour * 60 + minute）
+BAR_END_MINUTES = sorted(
+    frozenset(range(9 * 60 + 31, 11 * 60 + 31)) | frozenset(range(13 * 60 + 1, 15 * 60 + 1))
+)
+BAR_START_MINUTES = sorted(
+    frozenset(range(9 * 60 + 30, 11 * 60 + 30)) | frozenset(range(13 * 60, 15 * 60))
+)
+OPEN_AUCTION_MINUTE = 9 * 60 + 30
+BAR_CONVENTIONS = ("bar_end", "bar_start", "unknown")
+CONVENTION_SOURCE_DECLARED = "declared"
+CONVENTION_SOURCE_INFERRED = "inferred_unambiguous"
+CONVENTION_SOURCE_UNKNOWN = "unknown"
 
 MINUTE_ASSETS: tuple[str, ...] = ("stock", "etf")
 _ASSET_DIRS: dict[str, tuple[str, str]] = {
@@ -144,22 +159,128 @@ def _read_minute_activity(part: Path, symbols: list[str] | None) -> pl.DataFrame
 
 
 def _session_bars(expected: int) -> pl.Expr:
-    """兼容开盘/收盘标记法，早午盘各自核对。"""
-    stamp = pl.col("datetime")
-    minute = stamp.dt.hour().cast(pl.Int32) * 60 + stamp.dt.minute()
+    """兼容旧调用：继承分组已判定的整日 convention 列，按指定窗口统计有效覆盖根数。"""
+    minute = _minute_of_day(pl.col("datetime"))
+    return (
+        pl.when(pl.col("convention") == "bar_end")
+        .then(minute.filter(minute.is_in(BAR_END_MINUTES)).n_unique())
+        .when(pl.col("convention") == "bar_start")
+        .then(minute.filter(minute.is_in(BAR_START_MINUTES)).n_unique())
+        .otherwise(pl.lit(0, dtype=pl.UInt32))
+        .cast(pl.UInt32)
+    )
 
-    def _count(start: int, length: int) -> pl.Expr:
-        if length <= 0:
-            return pl.lit(0, dtype=pl.UInt32)
-        return pl.max_horizontal(
-            minute.filter(minute.is_between(start + shift, start + shift + length - 1)).n_unique()
-            for shift in (0, 1)
+
+def _minute_of_day(stamp: pl.Expr) -> pl.Expr:
+    """安全计算当日分钟数：dt.hour() 为 Int8，必须先升 Int64 再乘 60，否则 9*60 溢出。"""
+    return (
+        stamp.dt.hour().cast(pl.Int64) * 60 + stamp.dt.minute().cast(pl.Int64)
+    ).cast(pl.Int32)
+
+
+def _day_convention_expr(
+    minute: pl.Expr,
+    declared: pl.Expr | None = None,
+    auction_explicit: pl.Expr | None = None,
+    *,
+    enforce_bar_end_no_auction: bool = False,
+) -> pl.Expr:
+    """逐标的推断整日统一口径（bar_end / bar_start / unknown）。
+
+    - 显式 bar_end：严格只认 BAR_END_MINUTES；09:30 竞价只有数据源明示竞价时才单独记列。
+    - 显式 bar_start：严格只认 BAR_START_MINUTES；09:30 是合法首根。
+    - 无声明：整日严格唯一落入 BAR_END_MINUTES 或 BAR_START_MINUTES 才推断；
+      双端点并存 / 跨午盘混拼 / 删 11:30 补 09:30 等端点歧义一律 unknown。
+    """
+    bar_end_set = BAR_END_MINUTES
+    bar_start_set = BAR_START_MINUTES
+    all_in_end = minute.filter(~minute.is_in(bar_end_set)).n_unique() == 0
+    all_in_start = minute.filter(~minute.is_in(bar_start_set)).n_unique() == 0
+    outside = minute.filter(~minute.is_in(bar_end_set) & ~minute.is_in(bar_start_set))
+    if declared is None:
+        declared = pl.lit("")
+    if auction_explicit is None:
+        auction_explicit = pl.lit(False)
+    has_0930 = minute.filter(minute == OPEN_AUCTION_MINUTE).n_unique() > 0
+    has_1130 = minute.filter(minute == 11 * 60 + 30).n_unique() > 0
+    has_1500 = minute.filter(minute == 15 * 60).n_unique() > 0
+    outside_empty = outside.n_unique() == 0
+    # 无元数据时：必须整日严格单端点集合（零越界、零对侧端点）才可推断；
+    # 双端点并存 / 删 11:30 补 09:30 / 跨午盘混拼一律 unknown。
+    bar_end_only = outside_empty & all_in_end & ~has_0930
+    bar_start_only = outside_empty & all_in_start & ~has_1130 & ~has_1500
+    bar_end_branch = pl.lit("bar_end")
+    if enforce_bar_end_no_auction:
+        # 未明示竞价时 09:30 不得并入 bar_end 的 240 根；出现 09:30 即拒判 bar_end。
+        bar_end_branch = (
+            pl.when(minute.filter(minute == OPEN_AUCTION_MINUTE).n_unique() == 0)
+            .then(pl.lit("bar_end"))
+            .otherwise(pl.lit("unknown"))
         )
+    return (
+        pl.when(declared == "bar_end")
+        .then(bar_end_branch)
+        .when(declared == "bar_start")
+        .then(pl.lit("bar_start"))
+        .when(bar_end_only & ~auction_explicit)
+        .then(pl.lit("bar_end"))
+        .when(bar_start_only & ~auction_explicit)
+        .then(pl.lit("bar_start"))
+        .otherwise(pl.lit("unknown"))
+    )
 
-    return _count(570, min(expected, 120)) + _count(780, expected - 120)
+
+def _convention_covered_expr(minute: pl.Expr, convention: pl.Expr, expected: int) -> pl.Expr:
+    """按整日口径计算指定交易窗口内的有效覆盖根数（unknown 按零覆盖 fail-closed）。"""
+    if expected <= 0:
+        return pl.lit(0, dtype=pl.UInt32)
+    bar_end_set = BAR_END_MINUTES
+    bar_start_set = BAR_START_MINUTES
+    return (
+        pl.when(convention == "bar_end")
+        .then(minute.filter(minute.is_in(bar_end_set)).n_unique())
+        .when(convention == "bar_start")
+        .then(minute.filter(minute.is_in(bar_start_set)).n_unique())
+        .otherwise(pl.lit(0, dtype=pl.UInt32))
+        .cast(pl.UInt32)
+    )
 
 
-def minute_groups(df: pl.DataFrame, day: _date, expected: int) -> pl.DataFrame:
+def day_bar_convention(df: pl.DataFrame, day: _date, *, declared: str | None = None) -> str:
+    """单标的整日时间戳的端点口径判定；返回 bar_end / bar_start / unknown。"""
+    if declared not in (None, "", "bar_end", "bar_start", "unknown"):
+        raise ValueError(f"非法 bar_convention: {declared}")
+    if declared == "unknown" or df.is_empty():
+        return "unknown"
+    stamp = pl.col("datetime")
+    minute = _minute_of_day(stamp)
+    frame = (
+        df.filter(pl.col("symbol").is_not_null(), stamp.dt.date() == day, stamp == stamp.dt.truncate("1m"))
+        .select(minute.alias("minute"))
+        .with_columns(
+            _day_convention_expr(
+                pl.col("minute"),
+                pl.lit(declared or ""),
+                enforce_bar_end_no_auction=True,
+            ).alias("convention")
+        )
+    )
+    if frame.is_empty():
+        return "unknown"
+    value = frame["convention"][0]
+    return value if value in BAR_CONVENTIONS else "unknown"
+
+
+def minute_groups(
+    df: pl.DataFrame,
+    day: _date,
+    expected: int,
+    *,
+    declared: str | None = None,
+    auction_explicit: bool = False,
+) -> pl.DataFrame:
+    if declared not in (None, "", "bar_end", "bar_start", "unknown"):
+        raise ValueError(f"非法 bar_convention: {declared}")
     if df.is_empty():
         return pl.DataFrame(
             schema={
@@ -168,10 +289,18 @@ def minute_groups(df: pl.DataFrame, day: _date, expected: int) -> pl.DataFrame:
                 "first": pl.Datetime,
                 "last": pl.Datetime,
                 "covered": pl.UInt32,
+                "convention": pl.String,
                 "zero_activity": pl.Boolean,
             }
         )
     stamp = pl.col("datetime")
+    minute = _minute_of_day(stamp)
+    convention = _day_convention_expr(
+        minute,
+        pl.lit(declared or ""),
+        pl.lit(bool(auction_explicit)),
+        enforce_bar_end_no_auction=not bool(auction_explicit),
+    )
     zero: pl.Expr = pl.lit(False)
     if {"volume", "amount"}.issubset(df.columns):
         zero = pl.all_horizontal(
@@ -184,14 +313,31 @@ def minute_groups(df: pl.DataFrame, day: _date, expected: int) -> pl.DataFrame:
             stamp.dt.date() == day,
             stamp == stamp.dt.truncate("1m"),
         )
+        .with_columns(minute.alias("minute"), convention.alias("_convention"))
         .group_by("symbol")
         .agg(
             stamp.n_unique().alias("n"),
             stamp.min().alias("first"),
             stamp.max().alias("last"),
-            _session_bars(expected).alias("covered"),
+            pl.col("_convention").first().alias("convention"),
             zero.alias("zero_activity"),
+            pl.col("minute").filter(pl.col("minute").is_in(BAR_END_MINUTES)).n_unique().alias("_end_hits"),
+            pl.col("minute").filter(pl.col("minute").is_in(BAR_START_MINUTES)).n_unique().alias("_start_hits"),
+            pl.col("minute").filter(pl.col("minute") == OPEN_AUCTION_MINUTE).n_unique().alias("_auction_hits"),
         )
+        .with_columns(
+            pl.when(pl.col("convention") == "bar_end")
+            .then(
+                pl.col("_end_hits")
+                + pl.when(pl.lit(bool(auction_explicit))).then(pl.col("_auction_hits")).otherwise(pl.lit(0))
+            )
+            .when(pl.col("convention") == "bar_start")
+            .then(pl.col("_start_hits"))
+            .otherwise(pl.lit(0, dtype=pl.UInt32))
+            .cast(pl.UInt32)
+            .alias("covered")
+        )
+        .drop(["_end_hits", "_start_hits", "_auction_hits"])
     )
 
 
@@ -203,7 +349,12 @@ def _incomplete(
     count = groups.height
     if active is not None:
         groups = groups.filter(~pl.col("zero_activity") | pl.col("symbol").is_in(list(active)))
-    return groups.filter(pl.col("covered") < expected), count - groups.height
+    bad = groups.filter(
+        (pl.col("covered") < expected)
+        | (pl.col("convention") == "unknown")
+        | (pl.col("covered") > expected)
+    )
+    return bad, count - groups.height
 
 
 def partial_session_coverage(df: pl.DataFrame, daily_dir: Path, day: _date) -> int | None:
@@ -289,6 +440,7 @@ def scan_minute_gaps(
     scanned_dates: list[str] = []
     scanned_symbols: set[str] = set()
     complete_dates: list[str] = []
+    unknown_dates: list[str] = []
     inactive_symbol_days = 0
     truncated = False
 
@@ -325,6 +477,7 @@ def scan_minute_gaps(
             continue
         try:
             stamp = minute_coverage.signature(part)
+            declared_conv, auction_explicit = minute_coverage.declared_convention_for_frame(part)
             df = (
                 _read_minute_activity(part, symbols or None)
                 if stamp[0]
@@ -334,7 +487,13 @@ def scan_minute_gaps(
             logger.warning("分钟分区读取失败 %s: %s", part, exc)
             continue
         scanned_dates.append(date_str)
-        groups = minute_groups(df, trade_date, expected)
+        groups = minute_groups(
+            df,
+            trade_date,
+            expected,
+            declared=declared_conv,
+            auction_explicit=auction_explicit,
+        )
         active = _daily_active_symbols(daily_dir, date_str)
         if not symbols and stamp[0]:
             checked = (groups, active) if expected == FULL_DAY_BARS else None
@@ -347,35 +506,54 @@ def scan_minute_gaps(
         scanned_symbols.update(present | absent)
         bad, inactive = _incomplete(groups, active, expected)
         inactive_symbol_days += inactive
+        unknown_symbols = (
+            set(bad.filter(pl.col("convention") == "unknown")["symbol"].to_list())
+            if not bad.is_empty() and "convention" in bad.columns
+            else set()
+        )
+        if unknown_symbols:
+            unknown_dates.append(date_str)
+            continue
         if not absent and bad.is_empty():
             if inactive < len(present):
                 complete_dates.append(date_str)
             continue
+        gap_rows: list[dict[str, Any]] = []
         for symbol in sorted(absent):
-            gaps.append(MinuteGap(symbol, date_str, 0, expected, 0, None, None, asset_type=asset_type))
-            if len(gaps) >= limit:
-                truncated = True
-                break
-        if truncated:
-            break
+            gap_rows.append({"symbol": symbol, "actual_bars": 0, "covered_bars": 0, "first_time": None, "last_time": None, "convention": "unknown"})
         for row in bad.sort(["covered", "symbol"]).iter_rows(named=True):
+            convention = row.get("convention") or "unknown"
+            gap_rows.append(
+                {
+                    "symbol": row["symbol"],
+                    "actual_bars": int(row["n"]),
+                    "covered_bars": int(row["covered"]),
+                    "first_time": row["first"].strftime("%H:%M") if row["first"] else None,
+                    "last_time": row["last"].strftime("%H:%M") if row["last"] else None,
+                    "convention": convention,
+                }
+            )
+        for row in gap_rows:
+            convention = row["convention"]
             gaps.append(
                 MinuteGap(
                     symbol=row["symbol"],
                     trade_date=date_str,
-                    actual_bars=int(row["n"]),
-                    covered_bars=int(row["covered"]),
+                    actual_bars=int(row["actual_bars"]),
+                    covered_bars=int(row["covered_bars"]),
                     expected_bars=expected,
-                    first_time=row["first"].strftime("%H:%M") if row["first"] else None,
-                    last_time=row["last"].strftime("%H:%M") if row["last"] else None,
+                    first_time=row["first_time"],
+                    last_time=row["last_time"],
                     asset_type=asset_type,
                 )
             )
-            if len(gaps) >= limit:
-                truncated = True
+            if len(gaps) >= limit or convention == "unknown":
+                truncated = len(gaps) >= limit
                 break
-        if truncated:
-            break
+        if truncated or any(r["convention"] == "unknown" for r in gap_rows):
+            if truncated:
+                break
+            continue
 
     by_date: dict[str, dict[str, Any]] = {}
     for gap in gaps:
@@ -399,10 +577,17 @@ def scan_minute_gaps(
         "scanned_symbols": len(scanned_symbols),
         "inactive_symbol_days": inactive_symbol_days,
         "complete_dates": sorted(complete_dates),
+        "unknown_dates": sorted(unknown_dates),
         "gaps": [g.to_dict() for g in gaps],
         "summary_by_date": sorted(by_date.values(), key=lambda c: c["date"]),
         "truncated": truncated,
         "limit": limit,
+        "auto_repair_allowed": True,
+            "checks": {
+                "row_count_sufficient": "整天行数足够仅表明物理行数达到预期，不等于指定交易窗口完整或行情已送达",
+                "window_complete": "指定交易窗口完整按整日统一 bar_convention 判定，unknown 一律不算完整",
+                "market_data_delivered": "行情已实际送达由非零成交与日线活跃标的比对核实，独立于行数与窗口",
+            },
     }
 
 
@@ -660,9 +845,32 @@ def repair_minute_gaps(
     total_written = 0
     per_day_results: list[dict[str, Any]] = []
     remaining_total = 0
+    skipped_unknown_dates: list[str] = []
+    unknown_auto_repair_blocked = False
 
     for day in target_dates:
         day_iso = day.isoformat()
+        part = minute_dir / f"date={day_iso}" / "part.parquet"
+        from app.services import minute_coverage
+
+        declared_conv, auction_explicit = minute_coverage.declared_convention_for_frame(part)
+        if part.exists():
+            day_df = _read_minute_activity(part, explicit_symbols or None)
+            day_groups = minute_groups(
+                day_df,
+                day,
+                expected_bars_for(day, now_dt.date(), (now_dt.hour, now_dt.minute)),
+                declared=declared_conv,
+                auction_explicit=auction_explicit,
+            )
+            if not day_groups.is_empty() and (day_groups["convention"] == "unknown").any():
+                skipped_unknown_dates.append(day_iso)
+                unknown_auto_repair_blocked = True
+                logger.warning("分钟口径 unknown，禁止自动全量补拉: %s %s", asset, day_iso)
+                per_day_results.append(
+                    {"date": day_iso, "symbols": 0, "rows_written": 0, "remaining_gaps": 0, "status": "unknown"}
+                )
+                continue
         day_symbols = explicit_symbols or sorted(set(persisted_by_day.get(day_iso, [])))
         if not day_symbols:
             # 兜底：若用户显式按日重拉且未指定标的，从同资产当日日线取活跃标的
@@ -702,6 +910,19 @@ def repair_minute_gaps(
         )
 
     # 复扫本次涉及的日期并幂等回写持久化缺口状态：局部补拉透传 scoped_symbols，绝不误删同日其他标的缺口
+    if unknown_auto_repair_blocked:
+        return {
+            "status": "unknown",
+            "asset_type": asset,
+            "repaired_dates": [],
+            "rows_written": 0,
+            "remaining_gaps": 0,
+            "details": per_day_results,
+            "skipped_unknown_dates": skipped_unknown_dates,
+            "auto_repair_allowed": False,
+            "message": "存在端点口径 unknown 分区，仅标记待核查，禁止自动全量补拉",
+        }
+
     post_scan = scan_minute_gaps(
         minute_dir,
         today=now_dt.date(),
@@ -725,4 +946,6 @@ def repair_minute_gaps(
         "rows_written": total_written,
         "remaining_gaps": remaining_total,
         "details": per_day_results,
+        "skipped_unknown_dates": skipped_unknown_dates,
+        "auto_repair_allowed": True,
     }
