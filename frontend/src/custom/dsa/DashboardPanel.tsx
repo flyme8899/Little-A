@@ -23,6 +23,7 @@ import {
 import { SAMPLE_HISTORY, SAMPLE_WATCH_POOL } from './samples'
 
 const PAGE_SIZE = 40
+const TODAY_LIMIT = 100
 const ghostBtn = 'inline-flex h-8 items-center gap-1.5 rounded-btn bg-elevated px-3 text-xs text-secondary hover:text-foreground disabled:opacity-50'
 const dangerBtn = 'inline-flex h-8 items-center gap-1.5 rounded-btn bg-danger px-3 text-xs text-white disabled:opacity-50'
 const fieldCls = 'h-8 rounded-btn border border-border bg-base px-2.5 text-xs text-foreground outline-none focus:border-accent'
@@ -70,6 +71,21 @@ function historyPage(data: unknown): { rows: Record<string, unknown>[]; total: n
   return { rows: items, total }
 }
 
+const shanghai = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
+const todayKey = () => shanghai.format(new Date())
+
+function analysisDay(value: string) {
+  // 上游返回带偏移的 ISO 时间，旧记录无偏移时按北京时间解释；兼容首尾空白、小写 z 与无冒号偏移。
+  const s = value.trim()
+  const match = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(z|Z|[+-]\d{2}:?\d{2})?)?$/.exec(s)
+  if (!match) return null
+  const day = new Date(match[1])
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== match[1]) return null
+  if (!match[2]) return match[1]
+  const instant = Date.parse(s.replace(' ', 'T'))
+  return Number.isFinite(instant) ? shanghai.format(instant) : null
+}
+
 export function DashboardPanel({
   sample,
   reachable,
@@ -86,6 +102,17 @@ export function DashboardPanel({
   const [hiddenIds, setHiddenIds] = useState<number[]>([])
   const [readIds, setReadIds] = useState<number[]>([])
   const [localPool, setLocalPool] = useState<string[]>(SAMPLE_WATCH_POOL)
+  const [today, setToday] = useState(todayKey)
+  useEffect(() => {
+    const timer = window.setInterval(() => setToday(todayKey()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const decisions = useQuery({
+    queryKey: [...QK.dsaUpstream('history'), 'dashboard', 'today', today],
+    queryFn: () => dsaUpstream<unknown>(`history?limit=${TODAY_LIMIT}&page=1&dedupe_market_review=true`),
+    enabled: reachable,
+    retry: false,
+  })
   const history = useQuery({
     queryKey: [...QK.dsaUpstream('history'), 'dashboard', page],
     queryFn: () => dsaUpstream<unknown>(
@@ -132,12 +159,16 @@ export function DashboardPanel({
 
   const sampleRows = SAMPLE_HISTORY.map(row => ({ ...row }) as Record<string, unknown>)
   const loaded = reachable ? historyPage(history.data) : { rows: sample ? sampleRows : [], total: sample ? sampleRows.length : 0 }
-  const cards = useMemo(() => {
-    const visible = dedupeMarketReviewCards(loaded.rows.map(toDashboardCard))
+  function visibleCards(rows: Record<string, unknown>[]) {
+    return dedupeMarketReviewCards(rows.map(toDashboardCard))
       .filter(card => card.id == null || !hiddenIds.includes(card.id))
       .map(card => (card.id != null && readIds.includes(card.id) ? { ...card, read: true } : card))
-    return visible
-  }, [loaded.rows, hiddenIds, readIds])
+  }
+  const cards = visibleCards(loaded.rows)
+  const decisionsTotal = reachable ? historyPage(decisions.data).total : 0
+  const todayCards = visibleCards(reachable ? historyPage(decisions.data).rows : loaded.rows)
+    .filter(card => analysisDay(card.createdAt) === today)
+  const todayTruncated = todayCards.length === TODAY_LIMIT && decisionsTotal > TODAY_LIMIT
   const remotePool = Array.isArray(watch.data?.stock_codes)
     ? watch.data.stock_codes.filter((code): code is string => typeof code === 'string' && code.trim() !== '')
     : []
@@ -164,11 +195,12 @@ export function DashboardPanel({
     Object.assign(merged, instrumentNames.data?.names ?? {})
     return namesByWatchKey(merged)
   }, [tspWatch.data, instrumentNames.data])
-  const namedCards = useMemo(() => cards.map(card => {
+  function withName(card: DashboardCard) {
     if (meaningfulStockName(card.stockName, card.stockCode)) return card
     const mapped = nameByKey.get(watchKey(card.stockCode))
     return mapped ? { ...card, stockName: mapped } : card
-  }), [cards, nameByKey])
+  }
+  const namedCards = cards.map(withName)
   const pool = poolCodes.map(code => {
     const snapshot = poolSnapshot(code, namedCards)
     return {
@@ -185,6 +217,11 @@ export function DashboardPanel({
     <div className="space-y-3">
       <DashboardBoard
         rows={namedCards}
+        todayRows={todayCards.map(withName)}
+        todayLoading={reachable && decisions.isPending}
+        todayError={reachable && decisions.isError}
+        todayTruncated={todayTruncated}
+        historyLoading={reachable && history.isPending}
         total={reachable ? loaded.total : cards.length}
         page={page}
         pageSize={PAGE_SIZE}
@@ -196,6 +233,7 @@ export function DashboardPanel({
         review={review}
         onPage={setPage}
         onRetry={() => {
+          decisions.refetch()
           history.refetch()
           watch.refetch()
         }}
@@ -250,6 +288,11 @@ export function DashboardPanel({
 
 export function DashboardBoard({
   rows,
+  todayRows = [],
+  todayLoading,
+  todayError,
+  todayTruncated = false,
+  historyLoading,
   total,
   page,
   pageSize,
@@ -267,6 +310,11 @@ export function DashboardBoard({
   onMarkRead,
   onRemovePool,
 }: {
+  todayRows?: DashboardCard[]
+  todayLoading?: boolean
+  todayError?: boolean
+  todayTruncated?: boolean
+  historyLoading?: boolean
   rows: DashboardCard[]
   total: number
   page: number
@@ -293,13 +341,13 @@ export function DashboardBoard({
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
   const counts = useMemo(() => {
     const bucket = { buy: 0, hold: 0, sell: 0 }
-    for (const row of rows) {
+    for (const row of todayRows) {
       if (/买/.test(row.advice)) bucket.buy += 1
       else if (/卖/.test(row.advice)) bucket.sell += 1
       else bucket.hold += 1
     }
     return bucket
-  }, [rows])
+  }, [todayRows])
   const tracked = useMemo(() => new Set(pool.map(item => watchKey(item.code))), [pool])
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
   const ask = (state: ConfirmState) => setConfirm(state)
@@ -311,12 +359,45 @@ export function DashboardBoard({
     setSelectedPool(current => current.includes(code) ? current.filter(item => item !== code) : [...current, code])
   }
 
+  function cardGrid(items: DashboardCard[], allowSelection: boolean) {
+    return (
+      <div className="grid gap-2 lg:grid-cols-2">
+        {items.map(row => {
+          const poolCode = pool.find(item => watchKey(item.code) === watchKey(row.stockCode))?.code
+          return (
+            <AnalysisCard
+              key={row.id ?? `${row.stockCode}-${row.createdAt}`}
+              row={row}
+              selecting={allowSelection && selectingCards}
+              selected={row.id != null && selectedCards.includes(row.id)}
+              onToggle={() => row.id != null && toggleCard(row.id)}
+              onDelete={() => row.id != null && ask({
+                title: '删除这条分析',
+                body: `移出「${row.stockName}」这条分析？仪表盘不再显示。`,
+                confirmLabel: '删除',
+                run: () => onDismiss([row.id as number]),
+              })}
+              onRead={() => row.id != null && onMarkRead([row.id])}
+              onUntrack={poolCode ? () => ask({
+                title: '移出观察池',
+                body: `把「${row.stockName}」移出观察池？之后的定时分析不再包含它。这条卡片还在，可以另外删除。`,
+                confirmLabel: '移出',
+                run: () => onRemovePool([poolCode]),
+              }) : undefined}
+              tracked={!isMarketReview(row) && tracked.has(watchKey(row.stockCode))}
+            />
+          )
+        })}
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-3">
       <div data-decision-counts className="flex divide-x divide-border overflow-hidden rounded-lg border border-border bg-surface">
-        <Stat label="买入" value={counts.buy} tone="text-bull" />
-        <Stat label="观望" value={counts.hold} tone="text-warning" />
-        <Stat label="卖出" value={counts.sell} tone="text-bear" />
+        <Stat label="买入" value={todayLoading || todayError ? '—' : counts.buy} tone="text-bull" />
+        <Stat label="观望" value={todayLoading || todayError ? '—' : counts.hold} tone="text-warning" />
+        <Stat label="卖出" value={todayLoading || todayError ? '—' : counts.sell} tone="text-bear" />
       </div>
       <section className="rounded-lg border border-border bg-surface">
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-3">
@@ -407,9 +488,26 @@ export function DashboardBoard({
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-3">
           <div>
             <h2 className="text-sm font-medium text-foreground">{sample ? '今日决策 · 样例' : '今日决策'}</h2>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">同一天的大盘复盘只保留最新一条。移出后仪表盘不再显示，原记录仍留在决策服务里。</p>
+            <p className="text-[11px] text-muted">按北京时间筛选最近 {TODAY_LIMIT} 条分析</p>
           </div>
           {review}
+        </header>
+        <div className="px-4 py-3 text-xs text-muted">
+          {todayLoading ? '加载中…' : todayError ? (
+            <div role="alert">今日决策加载失败 <button type="button" className={ghostBtn} onClick={onRetry}>重试</button></div>
+          ) : !reachable && !sample ? '决策服务未连接'
+            : todayRows.length ? cardGrid(todayRows, false) : '今日暂无决策'}
+          {!todayLoading && !todayError && todayTruncated && (
+            <p className="mt-2">今日分析超过 {TODAY_LIMIT} 条，仅展示最近 {TODAY_LIMIT} 条</p>
+          )}
+        </div>
+      </section>
+      <section className="rounded-lg border border-border bg-surface">
+        <header className="border-b border-border px-4 py-3">
+          <div>
+            <h2 className="text-sm font-medium text-foreground">历史决策{sample && ' · 样例'}</h2>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">同一天的大盘复盘只保留最新一条。移出后仪表盘不再显示，原记录仍留在决策服务里。</p>
+          </div>
         </header>
         <div className="space-y-3 px-4 py-3">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -477,7 +575,8 @@ export function DashboardBoard({
               <button type="button" className={ghostBtn} onClick={onRetry}>重试</button>
             </div>
           )}
-          {rows.length === 0 && !errorText && (
+          {historyLoading && <p className="text-xs text-muted">加载中…</p>}
+          {!historyLoading && rows.length === 0 && !errorText && (
             <BoardEmpty
               ready={reachable || sample}
               icon={FileText}
@@ -485,34 +584,7 @@ export function DashboardBoard({
               hint="到「个股研报」提交一只股票，或等定时任务跑完。"
             />
           )}
-          <div className="grid gap-2 lg:grid-cols-2">
-            {rows.map(row => {
-              const poolCode = pool.find(item => watchKey(item.code) === watchKey(row.stockCode))?.code
-              return (
-                <AnalysisCard
-                  key={row.id ?? `${row.stockCode}-${row.createdAt}`}
-                  row={row}
-                  selecting={selectingCards}
-                  selected={row.id != null && selectedCards.includes(row.id)}
-                  onToggle={() => row.id != null && toggleCard(row.id)}
-                  onDelete={() => row.id != null && ask({
-                    title: '删除这条分析',
-                    body: `移出「${row.stockName}」这条分析？仪表盘不再显示。`,
-                    confirmLabel: '删除',
-                    run: () => onDismiss([row.id as number]),
-                  })}
-                  onRead={() => row.id != null && onMarkRead([row.id])}
-                  onUntrack={poolCode ? () => ask({
-                    title: '移出观察池',
-                    body: `把「${row.stockName}」移出观察池？之后的定时分析不再包含它。这条卡片还在，可以另外删除。`,
-                    confirmLabel: '移出',
-                    run: () => onRemovePool([poolCode]),
-                  }) : undefined}
-                  tracked={!isMarketReview(row) && tracked.has(watchKey(row.stockCode))}
-                />
-              )
-            })}
-          </div>
+          {cardGrid(rows, true)}
           {total > pageSize && (
             <div className="flex items-center justify-between text-[11px] text-muted">
               <span>第 {page} / {pageCount} 页，共 {total} 条</span>
@@ -541,7 +613,7 @@ export function DashboardBoard({
   )
 }
 
-function Stat({ label, value, tone }: { label: string; value: number; tone: string }) {
+function Stat({ label, value, tone }: { label: string; value: number | string; tone: string }) {
   return (
     <div className="flex min-w-0 flex-1 items-baseline justify-center gap-1.5 px-2 py-2">
       <span className="truncate text-[11px] text-muted">{label}</span>
@@ -626,7 +698,8 @@ function AnalysisCard({
               </div>
               <span className={cn('shrink-0 text-xs font-medium', adviceClass(row.advice))}>{row.advice || '—'}</span>
             </div>
-            <div className="mt-1 flex gap-3 text-[11px] text-muted">
+            <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-muted">
+              <span className="shrink-0">{analysisDay(row.createdAt) ?? '日期未知'}</span>
               <span>评分 <b className="num text-foreground">{row.score || '—'}</b></span>
               <span>{row.trend}</span>
               {row.region && <span className="uppercase">{row.region}</span>}
