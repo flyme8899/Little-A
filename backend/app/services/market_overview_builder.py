@@ -26,6 +26,7 @@ from app.services.json_safe import json_safe
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
 from app.services.sealed_state import (
+    SEALED_STATE_CONFIRMED,
     SEALED_STATE_OPENED,
     classify_sealed_entry,
 )
@@ -482,33 +483,62 @@ def build_market_overview(
     strong_up = sum(1 for v in pct_values if v >= 0.03)
     strong_down = sum(1 for v in pct_values if v <= -0.03)
 
-    limit_up = sum(1 for r in rows if bool(r.get("signal_limit_up")) or (_finite(r.get("consecutive_limit_ups")) or 0) > 0)
-    broken = sum(1 for r in rows if bool(r.get("signal_broken_limit_up")))
-    limit_down = sum(1 for r in rows if bool(r.get("signal_limit_down")))
-    max_boards = max([int(_finite(r.get("consecutive_limit_ups")) or 0) for r in rows], default=0)
+    current_up_rows = [r for r in rows if bool(r.get("signal_limit_up"))]
+    current_down_rows = [r for r in rows if bool(r.get("signal_limit_down"))]
+    current_up_syms = {str(r.get("symbol") or "") for r in current_up_rows}
+    current_down_syms = {str(r.get("symbol") or "") for r in current_down_rows}
 
-    # 五档 sealed 修正: 假涨停/假跌停不计入(需 Pro+ depth5.batch 能力)
+    # 五档 sealed 修正: 仅按当期同向涨停/跌停标的逐股计算, 不做全局总数相减
+    up_map: dict = {}
+    down_map: dict = {}
     sealed_ready = False
-    fake_up = 0
-    fake_down = 0
     if depth_service:
-        up_map = depth_service.get_sealed_map(as_of, is_down=False)
-        down_map = depth_service.get_sealed_map(as_of, is_down=True)
+        up_map = depth_service.get_sealed_map(as_of, is_down=False) or {}
+        down_map = depth_service.get_sealed_map(as_of, is_down=True) or {}
         sealed_ready = bool(up_map or down_map) and depth_service.is_sealed_ready(as_of)
-        if sealed_ready:
-            if up_map:
-                fake_up = sum(
-                    1 for v in up_map.values()
-                    if classify_sealed_entry(v)["state"] == SEALED_STATE_OPENED
-                )
-            if down_map:
-                fake_down = sum(
-                    1 for v in down_map.values()
-                    if classify_sealed_entry(v)["state"] == SEALED_STATE_OPENED
-                )
-    if sealed_ready:
-        limit_up = max(0, limit_up - fake_up)
-        limit_down = max(0, limit_down - fake_down)
+
+    def _sealed_counts(symbols: set[str], sealed_map: dict) -> dict:
+        counts = {"real": 0, "fake": 0, "pending": 0, "not_ready": 0, "stale": 0}
+        if not sealed_map:
+            return counts
+        for sym in symbols:
+            entry = sealed_map.get(sym, {"sealed": None}) if sealed_ready else {"ready": False}
+            state = classify_sealed_entry(entry)["state"]
+            if state == SEALED_STATE_CONFIRMED:
+                counts["real"] += 1
+            elif state == SEALED_STATE_OPENED:
+                counts["fake"] += 1
+            elif state == "stale":
+                counts["stale"] += 1
+            elif state == "not_ready":
+                counts["not_ready"] += 1
+            else:
+                counts["pending"] += 1
+        return counts
+
+    sealed_counts_up = _sealed_counts(current_up_syms, up_map)
+    sealed_counts_down = _sealed_counts(current_down_syms, down_map)
+    fake_up = sealed_counts_up["fake"]
+    fake_down = sealed_counts_down["fake"]
+    opened_up_syms = {
+        sym for sym in current_up_syms
+        if sealed_ready and classify_sealed_entry(up_map.get(sym, {"sealed": None}))["state"] == SEALED_STATE_OPENED
+    }
+    opened_down_syms = {
+        sym for sym in current_down_syms
+        if sealed_ready and classify_sealed_entry(down_map.get(sym, {"sealed": None}))["state"] == SEALED_STATE_OPENED
+    }
+    limit_up = len(current_up_syms) - len(opened_up_syms)
+    limit_down = len(current_down_syms) - len(opened_down_syms)
+    broken_syms = {
+        str(r.get("symbol") or "") for r in rows if bool(r.get("signal_broken_limit_up"))
+    } | opened_up_syms
+    broken = len(broken_syms)
+    max_boards = max(
+        [int(_finite(r.get("consecutive_limit_ups")) or 0)
+         for r in current_up_rows if str(r.get("symbol") or "") not in opened_up_syms],
+        default=0,
+    )
 
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
@@ -544,11 +574,13 @@ def build_market_overview(
 
     tiers_map: dict[int, int] = {}
     tiers_stocks: dict[int, list] = {}
-    for r in rows:
+    for r in current_up_rows:
+        sym = str(r.get("symbol") or "")
+        if sym in opened_up_syms:
+            continue
         n = int(_finite(r.get("consecutive_limit_ups")) or 0)
         if n > 0:
             tiers_map[n] = tiers_map.get(n, 0) + 1
-            sym = str(r.get("symbol") or "")
             if sym:
                 tiers_stocks.setdefault(n, []).append({
                     "symbol": sym,
@@ -622,7 +654,7 @@ def build_market_overview(
         },
         "amount": {"total": total_amount, "avg": avg_amount},
         "boards": boards,
-        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
+        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down, "sealed_counts_up": sealed_counts_up, "sealed_counts_down": sealed_counts_down},
         "distribution": _pct_band_rows(pct_values),
         "trend": {
             "above_ma5": above_ma5,

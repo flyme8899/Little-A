@@ -269,6 +269,7 @@ def test_ladder_rule_emit_carries_metadata():
     df = pl.DataFrame({
         "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
         "_sealed_vol_up": [5000.0], "_sealed_state_up": ["confirmed"],
+        "_sealed_alertable_up": [True], "signal_limit_up": [True],
     })
     eng = MonitorRuleEngine()
     eng.set_rules([rule])
@@ -389,6 +390,7 @@ class _LadderRepo:
     def get_enriched_latest(self):
         return pl.DataFrame({
             "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
+            "raw_close": [10.0], "signal_limit_up": [True],
         }), self._today
 
     def get_instruments(self):
@@ -398,6 +400,9 @@ class _LadderRepo:
 class _LadderDepth:
     def get_sealed_map(self, latest, is_down=False):
         return {} if is_down else {"600000.SH": {"sealed": True, "vol": 5000, "ready": True, "age": 0.0}}
+
+    def is_sealed_ready(self, latest):
+        return True
 
 
 class _LadderEngine:

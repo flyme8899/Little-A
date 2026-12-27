@@ -1808,6 +1808,34 @@ class QuoteService:
                 # 数据未就绪时一律降级为 not_ready, 不保留有效封单量
                 up_map = {sym: {"ready": False} for sym in up_map}
                 down_map = {sym: {"ready": False} for sym in down_map}
+            # 与最新行情按当天当前同向涨跌停资格交叉核验: 已不再涨停/跌停的标的,
+            # 旧深度缓存不得作为有效封单注入（尤其最新跌停配旧涨停深度不得触发炸板）。
+            def _current_limit_symbols(col: str) -> set[str]:
+                if col not in enriched_today.columns or "symbol" not in enriched_today.columns:
+                    return set()
+                return set(
+                    enriched_today.filter(pl.col(col).fill_null(False))["symbol"].to_list()
+                )
+
+            def _mask_unqualified(mp: dict, eligible: set[str]) -> dict:
+                masked: dict = {}
+                for sym, entry in mp.items():
+                    if sym in eligible:
+                        masked[sym] = entry
+                        continue
+                    base = {"sealed": None, "vol": None, "age": 0}
+                    if isinstance(entry, dict):
+                        if entry.get("ready") is False or entry.get("state") == "not_ready":
+                            base["ready"] = False
+                        if "age" in entry:
+                            base["age"] = entry["age"]
+                        if "ttl" in entry:
+                            base["ttl"] = entry["ttl"]
+                    masked[sym] = base
+                return masked
+
+            up_map = _mask_unqualified(up_map, _current_limit_symbols("signal_limit_up"))
+            down_map = _mask_unqualified(down_map, _current_limit_symbols("signal_limit_down"))
             return attach_sealed_columns(enriched_today, up_map, down_map)
         except Exception as e:  # noqa: BLE001
             logger.debug("封单注入失败 (ladder 规则将不触发): %s", e)

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.market_time import cn_today
 from app.services.sealed_state import (
+    DOWN_ALERTABLE_COL,
     DOWN_STATE_COL,
     DOWN_VOL_COL,
     SEALED_STATE_CONFIRMED,
@@ -19,9 +20,12 @@ from app.services.sealed_state import (
     SEALED_STATE_OPENED,
     SEALED_STATE_STALE,
     SEALED_STATE_UNCONFIRMED,
+    UP_ALERTABLE_COL,
     UP_STATE_COL,
     UP_VOL_COL,
     attach_sealed_columns,
+    decimal_exact,
+    sealed_amount_decimal,
 )
 from app.strategy import monitor_rules
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
@@ -39,14 +43,11 @@ _LADDER_STATE_REASON = {
 
 
 def _ladder_price(row) -> float | None:
-    """封单额用的同日未复权现价: 有 raw_close 列只认 raw_close, 缺失即 None。"""
+    """封单额用的同日未复权现价: 只认 raw_close, 缺失即 None（绝不回退 close）。"""
     cols = row.columns
-    if "raw_close" in cols:
-        val = row["raw_close"][0]
-    elif "close" in cols:
-        val = row["close"][0]
-    else:
+    if "raw_close" not in cols:
         return None
+    val = row["raw_close"][0]
     if val is None or isinstance(val, bool):
         return None
     try:
@@ -60,13 +61,18 @@ def _eval_ladder_symbol(mock, sym: str | None, direction: str, metric: str) -> d
     """按方向取 mock 中单只股票已确认封单量/比较值; 状态不符时封单量与比较值为 None。"""
     vol_col = DOWN_VOL_COL if direction == "down" else UP_VOL_COL
     state_col = DOWN_STATE_COL if direction == "down" else UP_STATE_COL
+    alert_col = DOWN_ALERTABLE_COL if direction == "down" else UP_ALERTABLE_COL
+    qual_col = "signal_limit_down" if direction == "down" else "signal_limit_up"
     out: dict = {
         "sealed_state": None,
         "vol": None,
         "value": None,
+        "value_dec": None,
         "price": None,
         "close": None,
         "row": None,
+        "qualified": False,
+        "alertable": False,
     }
     if not sym or mock is None or mock.is_empty():
         return out
@@ -79,6 +85,12 @@ def _eval_ladder_symbol(mock, sym: str | None, direction: str, metric: str) -> d
     out["close"] = row["close"][0] if "close" in row.columns else None
     out["sealed_state"] = row[state_col][0] if state_col in row.columns else None
     out["price"] = _ladder_price(row)
+    if qual_col in row.columns:
+        qv = row[qual_col][0]
+        out["qualified"] = qv is not None and bool(qv)
+    if alert_col in row.columns:
+        av = row[alert_col][0]
+        out["alertable"] = av is not None and bool(av)
     if out["sealed_state"] != SEALED_STATE_CONFIRMED:
         return out
     raw_vol = row[vol_col][0] if vol_col in row.columns else None
@@ -92,16 +104,25 @@ def _eval_ladder_symbol(mock, sym: str | None, direction: str, metric: str) -> d
         return out
     out["vol"] = int(vol_f) if vol_f.is_integer() else vol_f
     if metric == "sealed_amount":
-        out["value"] = out["vol"] * 100 * out["price"] if out["price"] else None
+        dec = sealed_amount_decimal(out["vol"], out["price"])
     else:
-        out["value"] = out["vol"]
+        dec = decimal_exact(out["vol"])
+    if dec is not None:
+        out["value_dec"] = dec
+        out["value"] = float(dec) if metric == "sealed_amount" else out["vol"]
     return out
 
 
 def _ladder_value_text(metric: str, value: float, threshold: float) -> tuple[str, str]:
+    value_dec = decimal_exact(value)
+    threshold_dec = decimal_exact(threshold)
     if metric == "sealed_amount":
-        return f"{value / 1e4:.0f}万元", f"{threshold / 1e4:.0f}万元"
-    return f"{value:,.0f} 手", f"{threshold:,.0f} 手"
+        v = f"{float(value_dec) / 1e4:.0f}万元" if value_dec is not None else "—"
+        t = f"{float(threshold_dec) / 1e4:.0f}万元" if threshold_dec is not None else "—"
+        return v, t
+    v = f"{float(value_dec):,.0f} 手" if value_dec is not None else "—"
+    t = f"{float(threshold_dec):,.0f} 手" if threshold_dec is not None else "—"
+    return v, t
 
 
 def _data_dir(request: Request) -> Path:
@@ -714,7 +735,12 @@ def test_ladder(request: Request):
 
     # 按方向注入封单量/状态; raw_close 为同日未复权现价 (算封单额用)
     enriched_today, _ = repo.get_enriched_latest()
-    cols = [c for c in ["symbol", "close", "raw_close", "change_pct"] if c in enriched_today.columns]
+    cols = [
+        c for c in [
+            "symbol", "close", "raw_close", "change_pct",
+            "signal_limit_up", "signal_limit_down",
+        ] if c in enriched_today.columns
+    ]
     base = enriched_today.select(cols).filter(pl.col("symbol").is_in(all_syms))
     mock = attach_sealed_columns(base, up_map, down_map)
 
@@ -735,11 +761,22 @@ def test_ladder(request: Request):
         state = info["sealed_state"]
         cur_vol = info["vol"]
         cur_val = info["value"]
+        value_dec = info["value_dec"]
         price_u = info["price"]
-        cur_amt = (cur_vol * 100 * price_u) if (cur_vol is not None and price_u) else None
+        amt_dec = sealed_amount_decimal(cur_vol, price_u) if cur_vol is not None else None
+        cur_amt = float(amt_dec) if amt_dec is not None else None
+        thr_dec = decimal_exact(thr)
 
         # 条件判断: 已确认封板、封单 > 0 且 比较值 <= 阈值
-        if cur_val is not None and cur_val > 0 and cur_val <= thr:
+        if (
+            state == SEALED_STATE_CONFIRMED
+            and info["qualified"]
+            and info["alertable"]
+            and value_dec is not None
+            and thr_dec is not None
+            and value_dec > 0
+            and value_dec <= thr_dec
+        ):
             sv_text, th_text = _ladder_value_text(metric, cur_val, thr)
             all_events.append({
                 "rule_id": rule["id"],
@@ -749,7 +786,7 @@ def test_ladder(request: Request):
                 "type": warn_label,
                 "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
                 "severity": rule.get("severity", "warn"),
-                "sealed_value": cur_val,
+                "sealed_value": float(value_dec),
                 "sealed_metric": metric,
                 "sealed_state": state,
                 "current_sealed_vol": cur_vol,
@@ -760,9 +797,15 @@ def test_ladder(request: Request):
                 reason = "无封单数据 (depth 未覆盖该标的)"
             elif state != SEALED_STATE_CONFIRMED:
                 reason = _LADDER_STATE_REASON.get(state, "封单未确认")
-            elif cur_val is None:
+            elif not info["qualified"]:
+                reason = "当前已非同向涨跌停"
+            elif not info["alertable"]:
+                reason = "快照非实时（盘后/午休定格/重启恢复）"
+            elif cur_vol is None:
+                reason = "封单数据缺失"
+            elif value_dec is None:
                 reason = "缺少未复权现价" if metric == "sealed_amount" else "封单数据缺失"
-            elif cur_val > thr:
+            elif thr_dec is not None and value_dec > thr_dec:
                 reason = f"封单 {cur_val:,.0f} > 阈值 {thr:,.0f}"
             else:
                 reason = "封单为 0"
@@ -825,7 +868,12 @@ def trigger_ladder(request: Request):
     # 构造真实 rule_events (与 _evaluate_ladder 产出格式一致)
     import polars as pl
     enriched_today, _ = repo.get_enriched_latest()
-    cols = [c for c in ["symbol", "close", "raw_close", "change_pct"] if c in enriched_today.columns]
+    cols = [
+        c for c in [
+            "symbol", "close", "raw_close", "change_pct",
+            "signal_limit_up", "signal_limit_down",
+        ] if c in enriched_today.columns
+    ]
     base = enriched_today.select(cols).filter(pl.col("symbol").is_in(all_syms))
     mock = attach_sealed_columns(base, up_map, down_map)
 
@@ -849,11 +897,23 @@ def trigger_ladder(request: Request):
         warn_label = "炸板预警" if direction == "up" else "翘板预警"
 
         info = _eval_ladder_symbol(mock, sym, direction, metric)
-        if info["row"] is None or info["sealed_state"] != SEALED_STATE_CONFIRMED:
+        if (
+            info["row"] is None
+            or info["sealed_state"] != SEALED_STATE_CONFIRMED
+            or not info["qualified"]
+            or not info["alertable"]
+        ):
             continue
         cur_val = info["value"]
+        value_dec = info["value_dec"]
         close_v = info["close"]
-        if cur_val is None or cur_val <= 0 or cur_val > thr:
+        thr_dec = decimal_exact(thr)
+        if (
+            value_dec is None
+            or thr_dec is None
+            or value_dec <= 0
+            or value_dec > thr_dec
+        ):
             continue  # 不满足条件, 跳过
 
         sv_text, th_text = _ladder_value_text(metric, cur_val, thr)
@@ -874,7 +934,7 @@ def trigger_ladder(request: Request):
             "severity": rule.get("severity", "warn"),
             "conditions": [],
             "logic": "and",
-            "sealed_value": cur_val,
+            "sealed_value": float(value_dec),
             "sealed_metric": metric,
             "sealed_state": info["sealed_state"],
             **_alert_evidence_metadata("ladder"),

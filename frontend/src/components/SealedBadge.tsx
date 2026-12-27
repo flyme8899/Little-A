@@ -7,19 +7,28 @@ import { HelpCircle } from 'lucide-react'
 import { api } from '@/lib/api'
 import { toast } from '@/components/Toast'
 
+export interface SealedCounts {
+  real: number
+  fake: number
+  pending: number
+  not_ready?: number
+  stale?: number
+}
+
 /** 单方向(涨停/跌停)的修正明细块 */
 function SealedDirBlock({ title, color, counts, rawTotal }: {
   title: string
   color: 'bull' | 'bear'
-  counts?: { real: number; fake: number; pending: number }
+  counts?: SealedCounts
   rawTotal?: number
 }) {
   const real = counts?.real ?? 0
   const fake = counts?.fake ?? 0
-  // pending 从原始总数推算(后端 pending 含另一方向票, 不可用)
-  const pending = Math.max(0, (rawTotal ?? 0) - real - fake)
-  const original = rawTotal ?? (real + fake + pending)
-  const fixed = real + pending
+  const pending = counts?.pending ?? Math.max(0, (rawTotal ?? 0) - real - fake)
+  const notReady = counts?.not_ready ?? 0
+  const stale = counts?.stale ?? 0
+  const original = rawTotal ?? (real + fake + pending + notReady + stale)
+  const fixed = real + pending + notReady + stale
   return (
     <div className="mb-2 last:mb-0">
       <div className={`flex items-center justify-between px-1 py-0.5 rounded bg-${color}/5 mb-1`}>
@@ -36,6 +45,12 @@ function SealedDirBlock({ title, color, counts, rawTotal }: {
         {pending > 0 && (
           <span className="flex items-center gap-0.5 text-muted"><span className="h-1 w-1 rounded-full bg-muted" />待 {pending}</span>
         )}
+        {notReady > 0 && (
+          <span className="flex items-center gap-0.5 text-muted"><span className="h-1 w-1 rounded-full bg-muted" />未就绪 {notReady}</span>
+        )}
+        {stale > 0 && (
+          <span className="flex items-center gap-0.5 text-yellow-500"><span className="h-1 w-1 rounded-full bg-yellow-500" />过期 {stale}</span>
+        )}
       </div>
     </div>
   )
@@ -47,8 +62,8 @@ export function SealedBadge({ degraded, hasDepth, isHistorical, sealedReady, sea
   hasDepth: boolean
   isHistorical: boolean
   sealedReady: boolean | undefined
-  sealedCountsUp?: { real: number; fake: number; pending: number }
-  sealedCountsDown?: { real: number; fake: number; pending: number }
+  sealedCountsUp?: SealedCounts
+  sealedCountsDown?: SealedCounts
   rawUp?: number
   rawDown?: number
   /** 修正后要刷新的 queryKey 前缀(默认连板梯队) */

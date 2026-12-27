@@ -361,10 +361,7 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
               {sealMode === 'amount'
                 ? stock.sealed_amount != null
                   ? fmtSealAmount(stock.sealed_amount)
-                  /* 仅兼容旧后端(无 sealed_amount 字段); 后端显式给 null 表示缺未复权价, 绝不回退前复权 close */
-                  : stock.sealed_amount === undefined && stock.close
-                    ? fmtSealAmount(stock.sealed_vol * 100 * stock.close)
-                    : '—'
+                  : '—'
                 : fmtSealVol(stock.sealed_vol)}
             </span>
           ) : stock.sealed_status === 'pending' ? (
@@ -1012,14 +1009,12 @@ function sortLadderStocks(
       const ob = ord(b.status ?? '')
       if (oa !== ob) return oa - ob
       // 同状态(主状态=涨停/跌停)内: 按封单从高到低排, 无封单排末尾。
-      // 封单额优先用后端 sealed_amount(手 × 100 × 未复权现价);
-      // 仅旧后端无该字段时才兜底 close, 后端给 null 表示缺未复权价, 不回退前复权。
+      // 封单额只用后端 sealed_amount(手 × 100 × 未复权现价); 缺失/非有限时置空, 不回退前复权 close。
       if (oa === 0) {
         const sealVal = (s: LimitLadderStock) => {
           if (s.sealed_vol == null) return -1
           if (opts.sealMode !== 'amount') return s.sealed_vol
           if (s.sealed_amount != null) return s.sealed_amount
-          if (s.sealed_amount === undefined && s.close) return s.sealed_vol * 100 * s.close
           return -1
         }
         return sealVal(b) - sealVal(a)
