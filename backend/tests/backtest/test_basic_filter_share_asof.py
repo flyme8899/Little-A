@@ -187,10 +187,11 @@ def test_share_asof_boundaries_use_later_of_period_and_announce() -> None:
     assert [symbol for symbol in symbols] == list(symbols)
     # 最早公告 4/15。4/12 早于任何记录, 用最早已知 100, 不用当前 999。
     # 6/30 是周日, 且晚于 4/20 的公告, 所以 6/28 仍是 100, 7/1 才是 180。
-    # 8/14 公告当天才换成 250。
+    # 8/14 公告的是更旧报告期 2024-03-31 (250), 报告期必须单调不降,
+    # 不能把 4/20 已生效的 2024-06-30 (180) 拨回旧值, 所以 8/14 仍是 180。
     np.testing.assert_array_equal(
         shares[:, 0],
-        np.array([100, 100, 100, 100, 180, 180, 250], dtype=np.float32),
+        np.array([100, 100, 100, 100, 180, 180, 180], dtype=np.float32),
     )
     # 财务表没有 BBB, 整列退回 instruments 当前股本。
     np.testing.assert_array_equal(shares[:, 1], np.full(len(dates), 50, dtype=np.float32))

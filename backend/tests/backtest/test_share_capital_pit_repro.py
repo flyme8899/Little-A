@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import math
 from datetime import date
 from pathlib import Path
 
@@ -151,7 +150,7 @@ def test_repro_a_pre_announce_backfill_follows_future_value(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 # (b) matrix.py:2807-2885 迟到旧报告期覆盖较新有效期
 # ---------------------------------------------------------------------------
-def test_repro_b_late_old_period_overwrites_newer_period(tmp_path: Path) -> None:
+def test_1b_late_old_period_does_not_overwrite_newer_period(tmp_path: Path) -> None:
     root = tmp_path / "kline_daily_enriched"
     days = [date(2024, 4, 15), date(2024, 4, 16)]
     _write_panel(root, days)
@@ -176,23 +175,54 @@ def test_repro_b_late_old_period_overwrites_newer_period(tmp_path: Path) -> None
         instruments=instruments,
         cache_root=tmp_path / "cache_b",
     )
-    # 基线缺陷: 04-16 到达的 2023-12-31 旧报告期 80 覆盖 04-15 已可见的 2024-03-31 的 100。
-    assert loaded.field("total_shares")[:, 0].tolist() == [100.0, 80.0]
+    # 1A 基线缺陷: 04-16 到达的 2023-12-31 旧报告期 80 覆盖 04-15 已可见的 2024-03-31 的 100。
+    # 1B 修复: 报告期单调不降，迟到的旧报告期不得把较新有效期拨回。
+    assert loaded.field("total_shares")[:, 0].tolist() == [100.0, 100.0]
+
+
+def test_1b_same_period_revision_keeps_latest_announcement() -> None:
+    history = pl.DataFrame({
+        "symbol": ["AAA.SZ", "AAA.SZ"],
+        "period_end": [date(2024, 3, 31), date(2024, 3, 31)],
+        "announce_date": [date(2024, 4, 15), date(2024, 4, 16)],
+        "total_shares": [100.0, 105.0],
+    })
+    events = _total_share_events(history, ["AAA.SZ"])
+    assert events is not None
+    assert events["total_shares"].to_list() == [100.0, 105.0]
 
 
 # ---------------------------------------------------------------------------
 # (c) matrix.py:2759 紧凑日期字符串触发 ComputeError
 # ---------------------------------------------------------------------------
-def test_repro_c_compact_date_string_raises_compute_error() -> None:
+def test_1b_compact_date_string_is_parsed() -> None:
     history = pl.DataFrame({
         "symbol": ["AAA.SZ", "AAA.SZ"],
         "period_end": ["20231231", "20240331"],
         "announce_date": ["20240415", "20240416"],
         "total_shares": [100.0, 200.0],
     })
-    # 基线缺陷: 紧凑日期 "20240331" 在 str.slice(0,10).str.to_date(strict=False) 下抛 ComputeError。
-    with pytest.raises(pl.exceptions.ComputeError):
-        _total_share_events(history, ["AAA.SZ"])
+    # 1A 基线缺陷: 紧凑日期 "20240331" 在 str.slice(0,10).str.to_date(strict=False) 下抛 ComputeError。
+    # 1B 修复: 复用 financial_versions.report_day 解析紧凑日期。
+    events = _total_share_events(history, ["AAA.SZ"])
+    assert events is not None
+    assert events["total_shares"].to_list() == [100.0, 200.0]
+    assert events["_ord"].to_list() == [
+        (date(2024, 4, 15) - date(1970, 1, 1)).days,
+        (date(2024, 4, 16) - date(1970, 1, 1)).days,
+    ]
+
+
+def test_1b_unparseable_share_date_rows_are_isolated() -> None:
+    history = pl.DataFrame({
+        "symbol": ["AAA.SZ", "AAA.SZ"],
+        "period_end": ["not-a-date", "20240331"],
+        "announce_date": ["20240415", "20240416"],
+        "total_shares": [999.0, 200.0],
+    })
+    events = _total_share_events(history, ["AAA.SZ"])
+    assert events is not None
+    assert events["total_shares"].to_list() == [200.0]
 
 
 # ---------------------------------------------------------------------------

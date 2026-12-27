@@ -32,8 +32,6 @@ from app.backtest.liquidity import release_one_price_boards
 from app.backtest.minute_trigger import build_minute_exit_reference
 from app.backtest.numba_runtime import run_numba_parallel
 from app.market_time import CN_TZ, cn_now
-from app.services.memory_budget import estimate_matrix_bytes, reserve_memory
-from app.services.shared_work import SharedWork
 from app.price_limits import (
     LEGACY_MAIN_BOARD_ST_LIMIT,
     MAIN_BOARD_LIMIT,
@@ -42,6 +40,9 @@ from app.price_limits import (
     numpy_limit_price,
     write_numpy_price_limit_matrix,
 )
+from app.services.financial_versions import report_day
+from app.services.memory_budget import estimate_matrix_bytes, reserve_memory
+from app.services.shared_work import SharedWork
 from app.services.st_history_sync import (
     build_st_matrix,
     listing_dates_for_symbols,
@@ -86,6 +87,7 @@ _MATRIX_CACHE_BUILD_WORK = SharedWork(
 logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
 _warned_dropped_null_announce = False
+_warned_invalid_share_dates = False
 _WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
 
 
@@ -138,6 +140,20 @@ def _warn_empty_share_events_once(dropped_rows: int, dropped_symbols: int) -> No
         "历史总股本整段回退 instruments 当前值, 历史总市值/流通市值口径可能失真",
         dropped_rows,
         dropped_symbols,
+    )
+
+
+def _warn_invalid_share_dates_once(invalid_rows: int, invalid_symbols: int) -> None:
+    """一次性告警: 无法解析日期的股本行被隔离，不参与 PIT 可用日计算。"""
+    global _warned_invalid_share_dates
+    if _warned_invalid_share_dates:
+        return
+    _warned_invalid_share_dates = True
+    logger.warning(
+        "财务股本表隔离无法解析日期的行 %d 行 (涉及 %d 个标的)："
+        "这些行不参与 PIT 可用日计算, 请检查 period_end/announce_date 原始格式",
+        invalid_rows,
+        invalid_symbols,
     )
 
 
@@ -2753,13 +2769,109 @@ def _load_matrix_share_history(parquet_root: Path) -> pl.DataFrame | None:
         return None
 
 
-def _share_date_expr(column: str, schema: Mapping[str, pl.DataType]) -> pl.Expr:
-    dtype = schema[column]
-    if dtype in (pl.Utf8, pl.String):
-        return pl.col(column).str.slice(0, 10).str.to_date(strict=False)
-    if isinstance(dtype, pl.Datetime):
-        return pl.col(column).dt.date()
-    return pl.col(column).cast(pl.Date, strict=False)
+def _share_date_expr(
+    column: str,
+    schema: Mapping[str, pl.DataType] | None = None,
+) -> pl.Expr:
+    """复用 financial_versions.report_day 解析股本日期列。
+
+    同时兼容 Date / Datetime / ``YYYY-MM-DD`` / 紧凑 ``YYYYMMDD`` / ``20240420.0``
+    等格式，避免紧凑字符串在 ``str.slice(0, 10)`` 下触发 ComputeError 或整列 null。
+    无法解析的行由 ``_share_events`` 显式告警并隔离，不参与 PIT 可用日计算。
+    """
+    del schema
+    return report_day(column)
+
+
+def _share_events(
+    history: pl.DataFrame,
+    symbols: Sequence[str],
+    value_column: str,
+) -> pl.DataFrame | None:
+    """按可用日与报告期单调性压缩股本源事件。
+
+    规则：
+    1. 可用日 = max(period_end, announce_date)；缺公告日（或空串）的行丢弃，
+       无法解析日期的行显式告警并隔离。
+    2. 同一 (symbol, 可用日, 报告期) 多条公告保留最后一条（合法修订）。
+    3. 报告期必须单调不降：任何新可用日出现的旧报告期都不得把已经生效的
+       更新报告期拨回（先按 symbol 取累计最大报告期，再只保留等于最大值的行）。
+    """
+    if history.is_empty() or not {"symbol", "period_end", value_column} <= set(history.columns):
+        return None
+    if "announce_date" not in history.columns:
+        _warn_missing_announce_date_once()
+        return None
+    period = _share_date_expr("period_end")
+    announce = _share_date_expr("announce_date")
+    available = pl.max_horizontal(period, announce)
+    projected = history.select(
+        pl.col("symbol").cast(pl.Utf8).alias("symbol"),
+        available.alias("_available"),
+        period.alias("_period_end"),
+        pl.col(value_column).cast(pl.Float64, strict=False).alias("_share_value"),
+        announce.alias("_announce_date"),
+        pl.col("period_end").cast(pl.String).str.strip_chars().alias("_period_raw"),
+        pl.col("announce_date").cast(pl.String).str.strip_chars().alias("_announce_raw"),
+    )
+    requested = projected.filter(
+        pl.col("symbol").is_not_null() & pl.col("symbol").is_in(list(symbols))
+    )
+    invalid = requested.filter(
+        (
+            pl.col("_period_end").is_null()
+            & pl.col("_period_raw").is_not_null()
+            & (pl.col("_period_raw") != "")
+        )
+        | (
+            pl.col("_announce_date").is_null()
+            & pl.col("_announce_raw").is_not_null()
+            & (pl.col("_announce_raw") != "")
+        )
+    )
+    if invalid.height > 0:
+        _warn_invalid_share_dates_once(
+            invalid.height,
+            invalid.get_column("symbol").n_unique(),
+        )
+    dropped = requested.filter(
+        pl.col("_announce_date").is_null()
+        & (
+            pl.col("_announce_raw").is_null()
+            | (pl.col("_announce_raw") == "")
+        )
+    )
+    dropped_rows = dropped.height
+    dropped_symbols = dropped.get_column("symbol").n_unique()
+    if dropped_rows > 0:
+        _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
+    events = (
+        requested.filter(
+            pl.col("_announce_date").is_not_null()
+            & pl.col("_period_end").is_not_null()
+            & pl.col("_available").is_not_null()
+            & pl.col("_share_value").is_not_null()
+            & (pl.col("_share_value") > 0)
+        )
+        .sort(["symbol", "_available", "_period_end", "_share_value"])
+        .unique(subset=["symbol", "_available", "_period_end"], keep="last")
+        .with_columns(
+            pl.col("_period_end").dt.epoch("d").cast(pl.Int32).alias("_period_ord")
+        )
+        .sort(["symbol", "_available", "_period_ord", "_share_value"])
+        .with_columns(
+            pl.col("_period_ord").cum_max().over("symbol").alias("_period_max")
+        )
+        .filter(pl.col("_period_ord") == pl.col("_period_max"))
+        .unique(subset=["symbol", "_available"], keep="last")
+        .with_columns(pl.col("_available").dt.epoch("d").cast(pl.Int32).alias("_ord"))
+        .select("symbol", "_ord", pl.col("_share_value").alias(value_column))
+        .sort(["symbol", "_ord"])
+    )
+    if events.is_empty():
+        _warn_empty_share_events_once(dropped_rows, dropped_symbols)
+        return None
+    return events
 
 
 def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.DataFrame | None:
@@ -2773,47 +2885,7 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
     注意: 丢弃缺公告日的早期行会把首条有效记录后移, 从而拉长
     「早于首条有效记录用最早已知值」的前向回填窗口。
     """
-    if history.is_empty() or not {"symbol", "period_end", "total_shares"} <= set(history.columns):
-        return None
-    if "announce_date" not in history.columns:
-        _warn_missing_announce_date_once()
-        return None
-    schema = history.schema
-    period = _share_date_expr("period_end", schema)
-    announce = _share_date_expr("announce_date", schema)
-    available = pl.max_horizontal(period, announce)
-    projected = history.select(
-        pl.col("symbol").cast(pl.Utf8).alias("symbol"),
-        available.alias("_available"),
-        period.alias("_period_end"),
-        pl.col("total_shares").cast(pl.Float64, strict=False).alias("total_shares"),
-        announce.alias("_announce_date"),
-    )
-    requested = projected.filter(
-        pl.col("symbol").is_not_null() & pl.col("symbol").is_in(list(symbols))
-    )
-    dropped = requested.filter(pl.col("_announce_date").is_null())
-    dropped_rows = dropped.height
-    dropped_symbols = dropped.get_column("symbol").n_unique()
-    if dropped_rows > 0:
-        _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
-    events = (
-        requested.filter(
-            pl.col("_announce_date").is_not_null()
-            & pl.col("_available").is_not_null()
-            & pl.col("total_shares").is_not_null()
-            & (pl.col("total_shares") > 0)
-        )
-        .sort(["symbol", "_available", "_period_end"])
-        .unique(subset=["symbol", "_available"], keep="last")
-        .with_columns(pl.col("_available").dt.epoch("d").cast(pl.Int32).alias("_ord"))
-        .select("symbol", "_ord", "total_shares")
-        .sort(["symbol", "_ord"])
-    )
-    if events.is_empty():
-        _warn_empty_share_events_once(dropped_rows, dropped_symbols)
-        return None
-    return events
+    return _share_events(history, symbols, "total_shares")
 
 
 def _forward_fill_share_column(column: np.ndarray, start: int) -> None:
