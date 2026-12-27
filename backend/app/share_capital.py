@@ -110,6 +110,7 @@ def apply_historical_float_shares(
             & pl.col("_share_available_date").is_not_null()
             & pl.col("_share_period_end").is_not_null()
             & (pl.col("_historical_float_shares") > 0)
+            & pl.col("_historical_float_shares").is_finite()
         )
         .sort(["symbol", "_share_available_date", "_share_period_end", "_historical_float_shares"])
         .filter(

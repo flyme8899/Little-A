@@ -1122,6 +1122,12 @@ class StrategyBacktestService:
             )
             direct_load_ms = round((time.perf_counter() - started) * 1000, 1)
         else:
+            if market_data_override.share_asof_mode != first.share_asof_mode:
+                raise ValueError(
+                    "market_data_override share_asof_mode "
+                    f"{market_data_override.share_asof_mode!r} 与配置 "
+                    f"{first.share_asof_mode!r} 不一致"
+                )
             labels = market_data_override.timestamp_labels
             visible_ids = np.flatnonzero(
                 np.fromiter(

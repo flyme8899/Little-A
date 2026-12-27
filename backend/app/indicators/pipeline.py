@@ -960,7 +960,7 @@ def compute_limit_signals(
         if "turnover_rate" in df.columns and not strict_shares:
             computed = pl.coalesce(computed, pl.col("turnover_rate").cast(pl.Float64, strict=False))
         df = df.with_columns(computed.alias("turnover_rate"))
-    elif "turnover_rate" in want and "turnover_rate" not in df.columns:
+    elif "turnover_rate" in want and (strict_shares or "turnover_rate" not in df.columns):
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
 
     # 前一日参考收盘价（交易所涨跌停基准价, 原始价尺度）

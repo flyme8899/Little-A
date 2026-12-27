@@ -105,6 +105,7 @@ logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
 _warned_dropped_null_announce = False
 _warned_invalid_share_dates = False
+_warned_share_value_conflicts = False
 _WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
 
 
@@ -171,6 +172,19 @@ def _warn_invalid_share_dates_once(invalid_rows: int, invalid_symbols: int) -> N
         "这些行不参与 PIT 可用日计算, 请检查 period_end/announce_date 原始格式",
         invalid_rows,
         invalid_symbols,
+    )
+
+
+def _warn_share_value_conflicts_once(conflict_groups: int, samples: str) -> None:
+    """一次性告警: 同 (symbol, 可用日, 报告期) 多条不同股本值按确定性排序保留最大值。"""
+    global _warned_share_value_conflicts
+    if _warned_share_value_conflicts:
+        return
+    _warned_share_value_conflicts = True
+    logger.warning(
+        "财务股本表存在 %d 组同标的同可用日同报告期多条不同股本记录（按确定性排序保留最大值），示例: %s",
+        conflict_groups,
+        samples,
     )
 
 
@@ -2870,11 +2884,11 @@ def _load_matrix_share_history(
         schema_names = set(pl.scan_parquet(path).collect_schema().names())
         required = {"symbol", "period_end"}
         if strict:
-            required |= {"total_shares", "float_shares"}
+            required |= {"total_shares", "float_shares"} & schema_names
         else:
             required |= {"total_shares"}
         if not required <= schema_names:
-            logger.warning("matrix share history missing total_shares columns: %s", path)
+            logger.warning("matrix share history missing required columns %s: %s", sorted(required - schema_names), path)
             return None
         if "announce_date" not in schema_names:
             _warn_missing_announce_date_once()
@@ -2882,6 +2896,8 @@ def _load_matrix_share_history(
         value_columns = ["total_shares"]
         if strict and "float_shares" in schema_names:
             value_columns.append("float_shares")
+        if strict and "total_shares" not in schema_names:
+            value_columns.remove("total_shares")
         columns = ["symbol", "period_end", *value_columns, "announce_date"]
         return pl.read_parquet(path, columns=columns)
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
@@ -2965,6 +2981,27 @@ def _share_events(
     dropped_symbols = dropped.get_column("symbol").n_unique()
     if dropped_rows > 0:
         _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
+    valid_source = requested.filter(
+        pl.col("_announce_date").is_not_null()
+        & pl.col("_period_end").is_not_null()
+        & pl.col("_available").is_not_null()
+        & pl.col("_share_value").is_not_null()
+        & (pl.col("_share_value") > 0)
+        & pl.col("_share_value").is_finite()
+    )
+    conflicts = (
+        valid_source
+        .group_by(["symbol", "_available", "_period_end"])
+        .agg(pl.col("_share_value").n_unique().alias("_distinct_values"))
+        .filter(pl.col("_distinct_values") > 1)
+        .sort(["symbol", "_available", "_period_end"])
+    )
+    if not conflicts.is_empty():
+        samples = [
+            f"{row['symbol']}@{row['_period_end']}(可用日 {row['_available']}): {row['_distinct_values']} 个不同值"
+            for row in conflicts.head(5).iter_rows(named=True)
+        ]
+        _warn_share_value_conflicts_once(conflicts.height, "; ".join(samples))
     events = (
         requested.filter(
             pl.col("_announce_date").is_not_null()
@@ -2972,6 +3009,7 @@ def _share_events(
             & pl.col("_available").is_not_null()
             & pl.col("_share_value").is_not_null()
             & (pl.col("_share_value") > 0)
+            & pl.col("_share_value").is_finite()
         )
         .sort(["symbol", "_available", "_period_end", "_share_value"])
         .unique(subset=["symbol", "_available", "_period_end"], keep="last")
@@ -4834,10 +4872,13 @@ def _build_basic_filter_mask_uncached(
     else:
         price = np.full(market.shape, np.nan, dtype=np.float32)
 
-    if config.get("price_min") is not None:
-        mask &= price >= float(config["price_min"])
-    if config.get("price_max") is not None:
-        mask &= price <= float(config["price_max"])
+    if strict:
+        _apply_bound_strict(mask, price, config, "price")
+    else:
+        if config.get("price_min") is not None:
+            mask &= price >= float(config["price_min"])
+        if config.get("price_max") is not None:
+            mask &= price <= float(config["price_max"])
 
     total_shares = _optional_field(market, "total_shares")
     float_shares = _optional_field(market, "float_shares")

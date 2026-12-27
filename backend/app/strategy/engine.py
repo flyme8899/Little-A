@@ -1698,7 +1698,7 @@ class StrategyEngine:
                 price = pl.col("raw_close").cast(pl.Float64)
                 shares = pl.col(column).cast(pl.Float64)
                 values = price * shares
-                valid = price.is_finite() & shares.is_finite() & price.is_finite()
+                valid = price.is_finite() & shares.is_finite() & values.is_finite()
             else:
                 values = pl.col(column).cast(pl.Float64)
                 valid = values.is_finite()
@@ -1718,10 +1718,13 @@ class StrategyEngine:
                 _strict_bound("amount", "amount")
             if bf.get("turnover_min") is not None or bf.get("turnover_max") is not None:
                 _strict_bound("turnover_rate", "turnover")
-        if bf.get("price_min") is not None:
-            exprs.append(pl.col("close") >= bf["price_min"])
-        if bf.get("price_max") is not None:
-            exprs.append(pl.col("close") <= bf["price_max"])
+        if strict and (bf.get("price_min") is not None or bf.get("price_max") is not None):
+            _strict_bound("raw_close", "price", price_shares=False)
+        else:
+            if bf.get("price_min") is not None:
+                exprs.append(pl.col("close") >= bf["price_min"])
+            if bf.get("price_max") is not None:
+                exprs.append(pl.col("close") <= bf["price_max"])
         if (
             not strict
             and bf.get("market_cap_min") is not None

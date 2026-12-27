@@ -597,6 +597,43 @@ def test_strict_pipeline_turnover_does_not_coalesce_stale_enriched_column() -> N
         )
 
 
+def test_strict_pipeline_turnover_without_volume_clears_stale_column() -> None:
+    """P2-1: strict_pit 下输入已有旧 turnover_rate 但缺 volume 时不得原样保留旧值。"""
+    bars = pl.DataFrame({
+        "symbol": ["600000.SH", "600000.SH"],
+        "date": [date(2024, 4, 12), date(2024, 4, 15)],
+        "turnover_rate": [88.8, 88.8],
+    })
+    instruments = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "name": ["浦发银行"],
+        "float_shares": [100_000_000.0],
+    })
+    shares = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": [date(2023, 12, 31)],
+        "announce_date": [date(2024, 4, 15)],
+        "float_shares": [100_000_000.0],
+    })
+    strict = pipeline.compute_limit_signals(
+        bars,
+        instruments,
+        needed={"turnover_rate"},
+        historical_shares=shares,
+        share_asof_mode="strict_pit",
+    )
+    assert strict["turnover_rate"].to_list() == [None, None]
+    assert strict["turnover_rate"].dtype == pl.Float64
+
+    display = pipeline.compute_limit_signals(
+        bars,
+        instruments,
+        needed={"turnover_rate"},
+        historical_shares=shares,
+    )
+    assert display["turnover_rate"].to_list() == pytest.approx([88.8, 88.8])
+
+
 def test_strict_apply_historical_float_shares_rejects_missing_schema() -> None:
     rows = pl.DataFrame({
         "symbol": ["600000.SH"],
@@ -689,16 +726,24 @@ def test_polars_strict_basic_filter_expr_fails_closed_and_never_fallback() -> No
     # display_compat 维持旧语义: Polars 中 NaN >= 阈值 为 True (既有行为, 不收紧)
     assert display_out == [False, True, True]
 
-    # 未启用字段不受影响
+    # 无任何启用过滤键时返回 None (不构造多余表达式)
     unenabled = StrategyEngine._basic_filter_expr(
         df.drop("float_shares", "total_shares", "raw_close", "amount", "turnover_rate"),
-        {"price_min": 5.0},
+        {"enabled": True},
         share_asof_mode="strict_pit",
     )
-    assert unenabled is not None
-    assert (
-        df.select(unenabled.alias("ok"))["ok"].to_list() == [False, True, True]
+    assert unenabled is None
+
+    # strict price 对齐 raw_close: 改复权 close 不翻转
+    price_expr = StrategyEngine._basic_filter_expr(
+        df, {"price_min": 5.0, "price_max": 15.0}, share_asof_mode="strict_pit"
     )
+    assert price_expr is not None
+    assert df.select(price_expr.alias("ok"))["ok"].to_list() == [True, True, True]
+    with pytest.raises(ValueError, match="raw_close"):
+        StrategyEngine._basic_filter_expr(
+            df.drop("raw_close"), {"price_min": 5.0}, share_asof_mode="strict_pit"
+        )
 
     # 非股票 (ETF): 股票专属过滤键被中和, strict 下缺股本列不报错
     etf_filter = _basic_filter_for_asset(
@@ -854,3 +899,165 @@ def test_float32_threshold_neighborhood_reconciliation() -> None:
     mask_inside64 &= values64 >= threshold_inside
     assert mask_inside64.tolist() == [[False]]
     assert mask_inside.tolist() == [[True]]
+
+
+# ---------------------------------------------------------------------------
+# 9. Grok R2 抛光：非有限股本/价格、override 模式校验、单列 shares、冲突告警
+# ---------------------------------------------------------------------------
+def test_positive_inf_share_capital_is_filtered_out(tmp_path) -> None:
+    """P2-2: +inf 股本不得进入 PIT 事件表，也不得放行基础过滤。"""
+    from app.backtest.matrix import _share_events, _total_share_events
+    from app.share_capital import apply_historical_float_shares
+
+    shares = pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ"],
+        "period_end": [date(2023, 12, 31), date(2024, 3, 31)],
+        "announce_date": [date(2024, 4, 15), date(2024, 4, 16)],
+        "float_shares": [float("inf"), 100_000_000.0],
+        "total_shares": [float("inf"), 200_000_000.0],
+    })
+    events = _share_events(shares, ["000001.SZ"], "float_shares")
+    assert events is not None
+    assert events["float_shares"].to_list() == [100_000_000.0]
+    total_events = _total_share_events(shares, ["000001.SZ"])
+    assert total_events is not None
+    assert total_events["total_shares"].to_list() == [200_000_000.0]
+
+    rows = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "date": [date(2024, 4, 17)],
+        "float_shares": [10_000.0],
+        "volume": [1.0],
+    })
+    resolved = apply_historical_float_shares(
+        rows, shares, today=date(2024, 4, 18), strict=True
+    )
+    assert resolved["float_shares"].to_list()[0] == pytest.approx(100_000_000.0)
+
+    inf_market = _market(
+        close=[[10.0], [10.0]],
+        raw_close=[[10.0], [10.0]],
+        float_shares=[[float("inf")], [100.0]],
+        share_asof_mode="strict_pit",
+    )
+    mask = _build_basic_filter_mask_uncached(inf_market, {"enabled": True, "float_cap_min": 800.0})
+    assert mask[:, 0].tolist() == [False, True]
+
+
+def test_prepare_matrix_optimization_rejects_mismatched_override_share_asof_mode(tmp_path) -> None:
+    """P2-3: market_data_override 与首个 config 的 share_asof_mode 不一致时显式报错。"""
+    from types import SimpleNamespace
+
+    from app.backtest.strategy import StrategyBacktestConfig
+
+    service = StrategyBacktestService.__new__(StrategyBacktestService)
+    strategy = SimpleNamespace(
+        execution_backend="matrix_native",
+        meta={"id": "demo", "scoring": {}, "order_by": "score"},
+        basic_filter=None,
+        entry_signals=[],
+        exit_signals=[],
+        max_hold_days=5,
+        matrix_strategy=SimpleNamespace(
+            required_fields=lambda: frozenset({"close"}),
+            required_warmup_bars=lambda params: 60,
+        ),
+        required_features=[],
+    )
+    service.strategy_engine = SimpleNamespace(get=lambda strategy_id: strategy)
+    base = dict(
+        strategy_id="demo",
+        symbols=("000001.SZ",),
+        start=date(2024, 4, 12),
+        end=date(2024, 4, 15),
+        share_asof_mode="strict_pit",
+    )
+    config = StrategyBacktestConfig(**base)
+    override = _market(
+        close=[[10.0], [10.0]],
+        raw_close=[[10.0], [10.0]],
+        share_asof_mode="display_compat",
+    )
+    with pytest.raises(ValueError, match="share_asof_mode"):
+        service.prepare_matrix_optimization([config], market_data_override=override)
+
+
+def test_strict_basic_filter_price_bounds_aligned_to_raw_close() -> None:
+    """P2-4: strict=True 下 price_min/price_max 对齐 raw_close，改复权价不翻转结果。"""
+    df = pl.DataFrame({
+        "date": [date(2024, 4, 12), date(2024, 4, 15)],
+        "symbol": ["000001.SZ"] * 2,
+        "close": [2.5, 25.0],
+        "raw_close": [10.0, 10.0],
+    })
+    expr = StrategyEngine._basic_filter_expr(
+        df, {"price_min": 5.0, "price_max": 15.0}, share_asof_mode="strict_pit"
+    )
+    assert expr is not None
+    assert df.select(expr.alias("ok"))["ok"].to_list() == [True, True]
+
+    no_raw = df.drop("raw_close")
+    with pytest.raises(ValueError, match="raw_close"):
+        StrategyEngine._basic_filter_expr(
+            no_raw, {"price_min": 5.0}, share_asof_mode="strict_pit"
+        )
+
+
+def test_strict_share_history_accepts_single_value_column(tmp_path, monkeypatch) -> None:
+    """P3-1: strict=True 按实际存在的 total_shares/float_shares 列读取。"""
+    from app.backtest.matrix import _load_matrix_share_history
+
+    root = tmp_path / "kline_daily" / "date=2024-04-15"
+    root.mkdir(parents=True)
+    shares_dir = tmp_path / "kline_daily" / "financials" / "shares"
+    shares_dir.mkdir(parents=True)
+    base = {
+        "symbol": ["000001.SZ"],
+        "period_end": [date(2023, 12, 31)],
+        "announce_date": [date(2024, 4, 15)],
+    }
+    only_total = pl.DataFrame({**base, "total_shares": [100_000_000.0]})
+    only_total.write_parquet(shares_dir / "part.parquet")
+    loaded = _load_matrix_share_history(root, strict=True)
+    assert loaded is not None
+    assert loaded.columns == ["symbol", "period_end", "total_shares", "announce_date"]
+
+    only_float = pl.DataFrame({**base, "float_shares": [50_000_000.0]})
+    only_float.write_parquet(shares_dir / "part.parquet")
+    loaded = _load_matrix_share_history(root, strict=True)
+    assert loaded is not None
+    assert loaded.columns == ["symbol", "period_end", "float_shares", "announce_date"]
+
+
+def test_share_events_conflict_warns_once(monkeypatch, caplog) -> None:
+    """P3-2: 同 (symbol, 可用日, 报告期) 冲突取最大值时补齐一次性告警。"""
+    import app.backtest.matrix as matrix_module
+    from app.backtest.matrix import _share_events
+
+    monkeypatch.setattr(matrix_module, "_warned_share_value_conflicts", False)
+    shares = pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ"],
+        "period_end": [date(2023, 12, 31), date(2023, 12, 31)],
+        "announce_date": [date(2024, 4, 15), date(2024, 4, 15)],
+        "float_shares": [100_000_000.0, 200_000_000.0],
+    })
+    with caplog.at_level("WARNING", logger="app.backtest.matrix"):
+        events = _share_events(shares, ["000001.SZ"], "float_shares")
+    assert events is not None
+    assert events["float_shares"].to_list() == [200_000_000.0]
+    assert any("冲突" in record.message or "多条" in record.message for record in caplog.records)
+    assert matrix_module._warned_share_value_conflicts is True
+
+
+def test_strict_pit_price_min_rejects_positive_inf_raw_close() -> None:
+    """P3-3: strict_pit 下 price_min 统一走 _apply_bound_strict，拒绝 +inf raw_close。"""
+    raw = np.array([[10.0], [np.inf]], dtype=np.float32)
+    market = _market(
+        close=[[10.0], [10.0]],
+        raw_close=raw,
+        share_asof_mode="strict_pit",
+    )
+    mask = _build_basic_filter_mask_uncached(
+        market, {"enabled": True, "price_min": 5.0}
+    )
+    assert mask[:, 0].tolist() == [True, False]
