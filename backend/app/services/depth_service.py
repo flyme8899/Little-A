@@ -25,10 +25,9 @@ import math
 import os
 import threading
 import time
-from datetime import date, time as dt_time
+from datetime import date, datetime, time as dt_time
 
 from app.market_time import cn_now, cn_today
-from pathlib import Path
 
 import polars as pl
 
@@ -38,6 +37,14 @@ from app.tickflow.rate_limits import (
     chunked,
     resolve_limit,
     sleep_between_batches,
+)
+from app.services.sealed_state import (
+    DEFAULT_MAX_SEALED_AGE_SECONDS,
+    SEALED_MODE_NOON_FROZEN,
+    SEALED_MODE_POST_CLOSE_FINALIZED,
+    SEALED_MODE_REALTIME,
+    SEALED_MODE_RESTORED_SNAPSHOT,
+    classify_sealed_entry,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,6 +86,10 @@ class DepthService:
         self._sealed_fetched_ts: float = 0.0   # 上次拉取的 perf_counter
         self._sealed_fetched_at: float = 0.0   # 上次拉取的 wall-clock 时间戳
         self._persisted_date: date | None = None  # 已落盘的日期
+        # 快照生命周期: realtime / noon_frozen / post_close_finalized / restored_snapshot
+        self._sealed_mode: str = SEALED_MODE_REALTIME
+        # 封单新鲜度阈值(秒): 至少为实际轮询间隔的 3 倍; 超过则判过期陈旧
+        self._sealed_ttl_seconds: float = DEFAULT_MAX_SEALED_AGE_SECONDS
 
         # 系统接管状态(防通知刷屏)
         self._last_taken_over: bool | None = None
@@ -135,12 +146,15 @@ class DepthService:
                     "bid1_vol": row.get("bid1_vol"),
                     "status": row.get("status"),
                     "fetched_ts": row.get("fetched_at"),
+                    "source_ts": row.get("fetched_at"),
                 }
             with self._lock:
                 self._sealed_cache = cache
                 self._sealed_ready = True
                 self._sealed_date = d
                 self._persisted_date = d
+                self._sealed_mode = SEALED_MODE_RESTORED_SNAPSHOT
+                self._sealed_fetched_ts = 0.0
             logger.info("depth sealed: 从 parquet 恢复 %d 只 (日期=%s)", len(cache), d)
         except Exception as e:  # noqa: BLE001
             logger.warning("depth sealed 从 parquet 恢复失败: %s", e)
@@ -192,7 +206,8 @@ class DepthService:
         if not self._has_capability():
             return {"ok": False, "count": 0, "msg": "无五档盘口能力(需 Pro+)"}
         try:
-            self._fetch_and_seal(persist=True)  # 落盘, 刷新页面不丢
+            # 落盘刷新页面不丢；生命周期随当前北京时间自动区分实时/午休定格/盘后定版
+            self._fetch_and_seal(persist=True, mode=self._mode_for_now())
             with self._lock:
                 count = len(self._sealed_cache)
             return {"ok": True, "count": count, "msg": f"已修正 {count} 只"}
@@ -204,7 +219,12 @@ class DepthService:
     # 核心拉取
     # ================================================================
 
-    def _fetch_and_seal(self, persist: bool = False) -> None:
+    def _fetch_and_seal(
+        self,
+        persist: bool = False,
+        ttl_seconds: float | None = None,
+        mode: str = SEALED_MODE_REALTIME,
+    ) -> None:
         """拉一次 depth.batch, 算 sealed, 更新内存缓存(可选落盘)。
 
         persist=True: 盘后定版, 写 depth5 parquet
@@ -219,7 +239,10 @@ class DepthService:
             return
         depth_data, syms_up, syms_down, enriched_date = prepared
         with self._fetch_lock:
-            self._seal_locked(depth_data, syms_up, syms_down, enriched_date, persist)
+            self._seal_locked(
+                depth_data, syms_up, syms_down, enriched_date, persist,
+                ttl_seconds=ttl_seconds, mode=mode,
+            )
 
     def _fetch_depth_snapshot(self):
         """锁外阶段: 读 enriched 涨跌停名单 + 批量拉取 depth (网络调用不进锁)。"""
@@ -255,12 +278,25 @@ class DepthService:
             return None
         return depth_data, syms_up, syms_down, enriched_date
 
-    def _seal_locked(self, depth_data, syms_up, syms_down, enriched_date, persist) -> None:
+    def _seal_locked(
+        self, depth_data, syms_up, syms_down, enriched_date, persist,
+        ttl_seconds: float | None = None, mode: str = SEALED_MODE_REALTIME,
+    ) -> None:
         """_fetch_and_seal 的计算/缓存/落盘阶段, 须在持有 _fetch_lock 时调用。"""
         up_set = set(syms_up)
         down_set = set(syms_down)
         now_perf = time.perf_counter()
         now_wall = time.time()
+        ttl = DEFAULT_MAX_SEALED_AGE_SECONDS
+        if ttl_seconds is not None:
+            ttl = max(ttl, float(ttl_seconds) * 3.0)
+        else:
+            try:
+                from app.services import preferences
+
+                ttl = max(ttl, float(preferences.get_depth_polling_interval()) * 3.0)
+            except Exception:  # noqa: BLE001
+                pass
 
         new_cache: dict[str, dict] = {}
         for sym, d in depth_data.items():
@@ -270,16 +306,34 @@ class DepthService:
             bid1 = bid_vols[0] if bid_vols else None
             # depth 返回的 timestamp(毫秒 epoch), 回退到当前 wall-clock
             depth_ts = d.get("timestamp")
-            fetched = (depth_ts / 1000.0) if isinstance(depth_ts, (int, float)) and depth_ts else now_wall
+            source_ts = None
+            if (
+                isinstance(depth_ts, (int, float))
+                and not isinstance(depth_ts, bool)
+                and math.isfinite(float(depth_ts))
+                and float(depth_ts) > 0
+            ):
+                source_ts = float(depth_ts) / 1000.0
+            fetched = source_ts if source_ts is not None else now_wall
+            ask1_ok = ask1 is not None and not isinstance(ask1, bool)
+            bid1_ok = bid1 is not None and not isinstance(bid1, bool)
+            sealed_up = (ask1 == 0) if sym in up_set and ask1_ok else None
+            sealed_down = (bid1 == 0) if sym in down_set and bid1_ok else None
             entry = {
                 # 涨停真封: 涨停价上卖一(主动卖压)为 0
-                "sealed_up": (ask1 == 0) if sym in up_set and ask1 is not None else None,
+                "sealed_up": sealed_up,
                 # 跌停真封: 跌停价上买一为 0
-                "sealed_down": (bid1 == 0) if sym in down_set and bid1 is not None else None,
-                "ask1_vol": ask1,
-                "bid1_vol": bid1,
+                "sealed_down": sealed_down,
+                # 开板(sealed=False)即清空该方向旧封单量, 防止残留缓存继续触发
+                "ask1_vol": (
+                    ask1 if sym in down_set and sealed_down is not False and ask1_ok else None
+                ),
+                "bid1_vol": (
+                    bid1 if sym in up_set and sealed_up is not False and bid1_ok else None
+                ),
                 "status": "limit_down" if sym in down_set and sym not in up_set else "limit_up",
                 "fetched_ts": fetched,
+                "source_ts": source_ts,
             }
             new_cache[sym] = entry
 
@@ -289,6 +343,8 @@ class DepthService:
             self._sealed_date = enriched_date  # 记录数据对应的交易日(可能是昨天,如休市)
             self._sealed_fetched_ts = now_perf
             self._sealed_fetched_at = now_wall
+            self._sealed_ttl_seconds = ttl
+            self._sealed_mode = mode
 
         logger.info("depth sealed: 拉取 %d 只 (涨停%d/跌停%d) 日期=%s%s",
                     len(new_cache), len(syms_up), len(syms_down),
@@ -358,7 +414,7 @@ class DepthService:
         """盘后定版: 拉一次 + 落盘。"""
         if not self._has_capability():
             return
-        self._fetch_and_seal(persist=True)
+        self._fetch_and_seal(persist=True, mode=SEALED_MODE_POST_CLOSE_FINALIZED)
 
     # ================================================================
     # 落盘
@@ -434,19 +490,53 @@ class DepthService:
         sealed_key = "sealed_down" if is_down else "sealed_up"
         # 封单量: 涨停=买一量(涨停价买单堆积), 跌停=卖一量(跌停价卖单堆积)
         vol_key = "ask1_vol" if is_down else "bid1_vol"
-        now = time.perf_counter()
+        now_perf = time.perf_counter()
+        now_dt = cn_now()
         with self._lock:
             cache = dict(self._sealed_cache)
             fetched_ts = self._sealed_fetched_ts
-        age = (now - fetched_ts) if fetched_ts else 0.0
+            ttl = self._sealed_ttl_seconds
+            mode = self._sealed_mode
+            sealed_date = self._sealed_date
+        effective_mode = self._effective_mode(mode, sealed_date, now_dt)
+        realtime = effective_mode == SEALED_MODE_REALTIME
+        age = max(0.0, now_perf - fetched_ts) if fetched_ts else 0.0
         result = {}
         for sym, e in cache.items():
-            result[sym] = {
+            info = {
                 "sealed": e.get(sealed_key),
                 "vol": e.get(vol_key),
                 "ready": True,
-                "age": age,
+                "alertable": realtime,
             }
+            if not realtime:
+                # 午休定格/盘后定版/重启恢复: age=None，展示不误判过期，但禁止实时告警
+                info["age"] = None
+            else:
+                info["age"] = age
+                info["ttl"] = ttl
+                if sealed_date != now_dt.date():
+                    info["stale"] = True
+                else:
+                    source_ts = e.get("source_ts")
+                    source_ok = (
+                        isinstance(source_ts, (int, float))
+                        and not isinstance(source_ts, bool)
+                        and math.isfinite(float(source_ts))
+                        and float(source_ts) > 0
+                    )
+                    if not source_ok:
+                        # 缺有效来源时间证据: 降级为未确认，不得 confirmed
+                        info["sealed"] = None
+                    else:
+                        source_val = float(source_ts)
+                        source_dt = datetime.fromtimestamp(source_val, tz=now_dt.tzinfo)
+                        if (
+                            source_dt.date() != now_dt.date()
+                            or now_dt.timestamp() - source_val >= 600.0
+                        ):
+                            info["stale"] = True
+            result[sym] = classify_sealed_entry(info)
         return result
 
     def _read_from_parquet(self, target_date: date, is_down: bool) -> dict:
@@ -464,16 +554,24 @@ class DepthService:
         # 封单量: 涨停=买一量, 跌停=卖一量
         vol_key = "ask1_vol" if is_down else "bid1_vol"
         result = {}
+        today = cn_now().date()
+        mode = (
+            SEALED_MODE_RESTORED_SNAPSHOT
+            if target_date >= today
+            else SEALED_MODE_POST_CLOSE_FINALIZED
+        )
         for row in df.to_dicts():
             sym = row.get("symbol")
             if not sym:
                 continue
-            result[sym] = {
+            result[sym] = classify_sealed_entry({
                 "sealed": row.get(sealed_key),
                 "vol": row.get(vol_key),
                 "ready": True,
                 "age": None,  # 盘后定版, 无 age
-            }
+                "alertable": False,
+                "mode": mode,
+            })
         return result
 
     def is_sealed_ready(self, target_date: date) -> bool:
@@ -487,6 +585,12 @@ class DepthService:
     def get_sealed_age(self, target_date: date) -> float | None:
         """返回 sealed 数据 age(秒), 盘后定版为 None。"""
         if self._sealed_date and target_date == self._sealed_date and self._sealed_ready and self._sealed_fetched_ts:
+            now_dt = cn_now()
+            with self._lock:
+                mode = self._sealed_mode
+                sealed_date = self._sealed_date
+            if self._effective_mode(mode, sealed_date, now_dt) != SEALED_MODE_REALTIME:
+                return None
             return time.perf_counter() - self._sealed_fetched_ts
         return None
 
@@ -527,7 +631,9 @@ class DepthService:
         self._last_taken_over = taken_over
         self._last_user_interval = user_interval
 
-        self._fetch_and_seal(persist=False)
+        self._fetch_and_seal(
+            persist=False, ttl_seconds=interval, mode=SEALED_MODE_REALTIME
+        )
 
     def _current_sleep_interval(self) -> float:
         """计算当前 sleep 间隔(供 _poll_loop 等待用)。"""
@@ -652,6 +758,47 @@ class DepthService:
         morning = dt_time(9, 25) <= t <= dt_time(11, 35)
         afternoon = dt_time(12, 55) <= t <= dt_time(15, 5)
         return now.weekday() < 5 and (morning or afternoon)
+
+    @staticmethod
+    def _is_noon_break_at(now: datetime) -> bool:
+        """合法交易日午休定格窗口: 11:30 < t < 13:00。"""
+        if now.weekday() >= 5:
+            return False
+        t = now.time()
+        return dt_time(11, 30) < t < dt_time(13, 0)
+
+    def _effective_mode(self, mode: str, sealed_date: date | None, now: datetime) -> str:
+        """按当前北京时间派生有效快照模式。
+
+        - realtime 在午休时段转为 noon_frozen（展示保留、禁止实时告警）；
+        - noon_frozen 进入 13:00 连续竞价后恢复 realtime（重新执行严格 TTL）；
+        - realtime / noon_frozen 在连续竞价时段外（盘后、周末、集合竞价前）转为
+          post_close_finalized（age=None，展示保留但不触发盘中告警）；
+        - post_close_finalized / restored_snapshot 永不作为实时新鲜态。
+        """
+        if mode in (SEALED_MODE_REALTIME, SEALED_MODE_NOON_FROZEN):
+            if sealed_date != now.date():
+                return SEALED_MODE_POST_CLOSE_FINALIZED
+            if self._is_noon_break_at(now):
+                return SEALED_MODE_NOON_FROZEN
+            if self._is_continuous_trading_at(now):
+                return SEALED_MODE_REALTIME
+            return SEALED_MODE_POST_CLOSE_FINALIZED
+        return mode
+
+    @staticmethod
+    def _is_continuous_trading_at(now: datetime) -> bool:
+        t = now.time()
+        morning = dt_time(9, 30) <= t <= dt_time(11, 30)
+        afternoon = dt_time(13, 0) <= t <= dt_time(15, 0)
+        return now.weekday() < 5 and (morning or afternoon)
+
+    def _mode_for_now(self) -> str:
+        if self._is_continuous_trading():
+            return SEALED_MODE_REALTIME
+        if self._is_noon_break_at(cn_now()):
+            return SEALED_MODE_NOON_FROZEN
+        return SEALED_MODE_POST_CLOSE_FINALIZED
 
     @staticmethod
     def _is_continuous_trading() -> bool:

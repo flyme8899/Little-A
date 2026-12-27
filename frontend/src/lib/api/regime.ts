@@ -203,8 +203,12 @@ export interface LimitLadderStock {
   status?: 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | null
   /** 五档 sealed: real=真封板, fake=假涨停(已归炸板), pending=待确认, null=降级/无能力 */
   sealed_status?: 'real' | 'fake' | 'pending' | null
+  /** 按方向统一封单态: confirmed=已确认封板, opened=已开板, unconfirmed=未确认, not_ready=未就绪, stale=过期 */
+  sealed_state?: 'confirmed' | 'opened' | 'unconfirmed' | 'not_ready' | 'stale' | null
   /** 封单量(买一/卖一量), 仅真封板有值 */
   sealed_vol?: number | null
+  /** 封单额(元) = 封单量(手) × 100 × 当日未复权现价, 仅真封板有值 */
+  sealed_amount?: number | null
   /** 最终状态为涨跌停且当天开高低收四价相同 */
   is_one_word?: boolean
   /** 同花顺涨停原因。没有落盘时为 null */
@@ -246,11 +250,11 @@ export interface LimitLadderResult {
   /** sealed 数据 age(秒), null=盘后定版或无数据 */
   sealed_age?: number | null
   /** sealed 修正统计: real=真封板, fake=假涨停(归炸板), pending=待确认 */
-  sealed_counts?: { real: number; fake: number; pending: number }
+  sealed_counts?: { real: number; fake: number; pending: number; not_ready?: number; stale?: number }
   /** 涨停侧 sealed 明细 */
-  sealed_counts_up?: { real: number; fake: number; pending: number }
+  sealed_counts_up?: { real: number; fake: number; pending: number; not_ready?: number; stale?: number }
   /** 跌停侧 sealed 明细 */
-  sealed_counts_down?: { real: number; fake: number; pending: number }
+  sealed_counts_down?: { real: number; fake: number; pending: number; not_ready?: number; stale?: number }
   /** 东财涨停/炸板/跌停汇总。没有当天分区时为 null */
   sentiment?: LimitLadderSentiment | null
 }

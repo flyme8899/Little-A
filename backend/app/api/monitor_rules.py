@@ -4,17 +4,125 @@
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app.market_time import cn_today
+from app.services.sealed_state import (
+    DOWN_ALERTABLE_COL,
+    DOWN_STATE_COL,
+    DOWN_VOL_COL,
+    SEALED_STATE_CONFIRMED,
+    SEALED_STATE_NOT_READY,
+    SEALED_STATE_OPENED,
+    SEALED_STATE_STALE,
+    SEALED_STATE_UNCONFIRMED,
+    UP_ALERTABLE_COL,
+    UP_STATE_COL,
+    UP_VOL_COL,
+    attach_sealed_columns,
+    decimal_exact,
+    sealed_amount_decimal,
+)
 from app.strategy import monitor_rules
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
 from app.strategy.monitor import _alert_evidence_metadata
 
 router = APIRouter(prefix="/api/monitor-rules", tags=["monitor-rules"])
+
+
+_LADDER_STATE_REASON = {
+    SEALED_STATE_OPENED: "已开板",
+    SEALED_STATE_UNCONFIRMED: "封单未确认",
+    SEALED_STATE_NOT_READY: "封单数据未就绪",
+    SEALED_STATE_STALE: "封单数据已过期",
+}
+
+
+def _ladder_price(row) -> float | None:
+    """封单额用的同日未复权现价: 只认 raw_close, 缺失即 None（绝不回退 close）。"""
+    cols = row.columns
+    if "raw_close" not in cols:
+        return None
+    val = row["raw_close"][0]
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def _eval_ladder_symbol(mock, sym: str | None, direction: str, metric: str) -> dict:
+    """按方向取 mock 中单只股票已确认封单量/比较值; 状态不符时封单量与比较值为 None。"""
+    vol_col = DOWN_VOL_COL if direction == "down" else UP_VOL_COL
+    state_col = DOWN_STATE_COL if direction == "down" else UP_STATE_COL
+    alert_col = DOWN_ALERTABLE_COL if direction == "down" else UP_ALERTABLE_COL
+    qual_col = "signal_limit_down" if direction == "down" else "signal_limit_up"
+    out: dict = {
+        "sealed_state": None,
+        "vol": None,
+        "value": None,
+        "value_dec": None,
+        "price": None,
+        "close": None,
+        "row": None,
+        "qualified": False,
+        "alertable": False,
+    }
+    if not sym or mock is None or mock.is_empty():
+        return out
+    import polars as pl
+
+    row = mock.filter(pl.col("symbol") == sym)
+    if row.is_empty():
+        return out
+    out["row"] = row
+    out["close"] = row["close"][0] if "close" in row.columns else None
+    out["sealed_state"] = row[state_col][0] if state_col in row.columns else None
+    out["price"] = _ladder_price(row)
+    if qual_col in row.columns:
+        qv = row[qual_col][0]
+        out["qualified"] = qv is not None and bool(qv)
+    if alert_col in row.columns:
+        av = row[alert_col][0]
+        out["alertable"] = av is not None and bool(av)
+    if out["sealed_state"] != SEALED_STATE_CONFIRMED:
+        return out
+    raw_vol = row[vol_col][0] if vol_col in row.columns else None
+    if raw_vol is None or isinstance(raw_vol, bool):
+        return out
+    try:
+        vol_f = float(raw_vol)
+    except (TypeError, ValueError):
+        return out
+    if not math.isfinite(vol_f) or vol_f <= 0:
+        return out
+    out["vol"] = int(vol_f) if vol_f.is_integer() else vol_f
+    if metric == "sealed_amount":
+        dec = sealed_amount_decimal(out["vol"], out["price"])
+    else:
+        dec = decimal_exact(out["vol"])
+    if dec is not None:
+        out["value_dec"] = dec
+        out["value"] = float(dec) if metric == "sealed_amount" else out["vol"]
+    return out
+
+
+def _ladder_value_text(metric: str, value: float, threshold: float) -> tuple[str, str]:
+    value_dec = decimal_exact(value)
+    threshold_dec = decimal_exact(threshold)
+    if metric == "sealed_amount":
+        v = f"{float(value_dec) / 1e4:.0f}万元" if value_dec is not None else "—"
+        t = f"{float(threshold_dec) / 1e4:.0f}万元" if threshold_dec is not None else "—"
+        return v, t
+    v = f"{float(value_dec):,.0f} 手" if value_dec is not None else "—"
+    t = f"{float(threshold_dec):,.0f} 手" if threshold_dec is not None else "—"
+    return v, t
 
 
 def _data_dir(request: Request) -> Path:
@@ -596,8 +704,8 @@ def seed_demo_rules(request: Request):
 def test_ladder(request: Request):
     """模拟触发所有 ladder 规则, 返回命中结果 (不落盘、不推送飞书)。
 
-    用当前 depth_service 的封单数据 + enriched 最新日 close 构造 mock DataFrame,
-    跑 _evaluate_ladder 判断哪些规则会触发。供 Dev 页面调试验证。
+    用当前 depth_service 的按方向封单状态 + enriched 最新日未复权现价构造 mock DataFrame,
+    判断哪些规则会触发。供 Dev 页面调试验证。
     """
     import polars as pl
 
@@ -615,30 +723,26 @@ def test_ladder(request: Request):
     if not latest:
         raise HTTPException(status_code=400, detail="无 enriched 数据")
 
-    # 取涨停+跌停封单 {symbol: vol}
-    sealed: dict[str, int] = {}
-    for is_down in (False, True):
-        m = depth_svc.get_sealed_map(latest, is_down=is_down)
-        for sym, info in m.items():
-            vol = (info or {}).get("vol")
-            if vol and vol > 0:
-                sealed[sym] = vol
-
-    if not sealed:
+    up_map = depth_svc.get_sealed_map(latest, is_down=False) or {}
+    down_map = depth_svc.get_sealed_map(latest, is_down=True) or {}
+    all_syms = list(dict.fromkeys([*up_map.keys(), *down_map.keys()]))
+    if not all_syms:
         raise HTTPException(status_code=400, detail="无封单数据 (depth 未拉取或无涨停/跌停股)")
+    ready_fn = getattr(depth_svc, "is_sealed_ready", None)
+    if callable(ready_fn) and not ready_fn(latest):
+        up_map = {sym: {"ready": False} for sym in up_map}
+        down_map = {sym: {"ready": False} for sym in down_map}
 
-    # 取这些 symbol 的 close (算封单额用)
+    # 按方向注入封单量/状态; raw_close 为同日未复权现价 (算封单额用)
     enriched_today, _ = repo.get_enriched_latest()
-    cols = ["symbol", "close", "change_pct"]
-    avail = [c for c in cols if c in enriched_today.columns]
-    mock = enriched_today.select(avail).filter(pl.col("symbol").is_in(list(sealed.keys())))
-
-    # 注入 _sealed_vol
-    sealed_df = pl.DataFrame({
-        "symbol": list(sealed.keys()),
-        "_sealed_vol": list(sealed.values()),
-    })
-    mock = mock.join(sealed_df, on="symbol", how="inner")
+    cols = [
+        c for c in [
+            "symbol", "close", "raw_close", "change_pct",
+            "signal_limit_up", "signal_limit_down",
+        ] if c in enriched_today.columns
+    ]
+    base = enriched_today.select(cols).filter(pl.col("symbol").is_in(all_syms))
+    mock = attach_sealed_columns(base, up_map, down_map)
 
     # 取所有 ladder 规则, 逐条纯条件判断 (绕过引擎 cooldown, 不污染 _last_fire)
     ladder_rules = [r for r in engine.rules.values() if r.get("type") == "ladder" and r.get("enabled", True)]
@@ -653,21 +757,27 @@ def test_ladder(request: Request):
         direction = rule.get("direction", "up")
         warn_label = "炸板预警" if direction == "up" else "翘板预警"
 
-        # 取该 symbol 的封单数据
-        cur_vol = sealed.get(sym) if sym else None
-        row = mock.filter(pl.col("symbol") == sym) if sym else mock.clear()
-        cur_close = row["close"][0] if len(row) and "close" in row.columns else None
-        cur_amt = (cur_vol * 100 * cur_close) if (cur_vol and cur_close) else None
-        cur_val = cur_amt if metric == "sealed_amount" else cur_vol
+        info = _eval_ladder_symbol(mock, sym, direction, metric)
+        state = info["sealed_state"]
+        cur_vol = info["vol"]
+        cur_val = info["value"]
+        value_dec = info["value_dec"]
+        price_u = info["price"]
+        amt_dec = sealed_amount_decimal(cur_vol, price_u) if cur_vol is not None else None
+        cur_amt = float(amt_dec) if amt_dec is not None else None
+        thr_dec = decimal_exact(thr)
 
-        # 条件判断: 封单 > 0 且 比较值 <= 阈值
-        if cur_val is not None and cur_val > 0 and cur_val <= thr:
-            if metric == "sealed_amount":
-                sv_text = f"{cur_val / 1e4:.0f}万元"
-                th_text = f"{thr / 1e4:.0f}万元"
-            else:
-                sv_text = f"{cur_val:,.0f} 手"
-                th_text = f"{thr:,.0f} 手"
+        # 条件判断: 已确认封板、封单 > 0 且 比较值 <= 阈值
+        if (
+            state == SEALED_STATE_CONFIRMED
+            and info["qualified"]
+            and info["alertable"]
+            and value_dec is not None
+            and thr_dec is not None
+            and value_dec > 0
+            and value_dec <= thr_dec
+        ):
+            sv_text, th_text = _ladder_value_text(metric, cur_val, thr)
             all_events.append({
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
@@ -676,21 +786,36 @@ def test_ladder(request: Request):
                 "type": warn_label,
                 "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
                 "severity": rule.get("severity", "warn"),
-                "sealed_value": cur_val,
+                "sealed_value": float(value_dec),
                 "sealed_metric": metric,
+                "sealed_state": state,
                 "current_sealed_vol": cur_vol,
                 "current_sealed_amount": cur_amt,
             })
         else:
-            reason = "封单数据缺失" if cur_val is None else (
-                f"封单 {cur_val:,.0f} > 阈值 {thr:,.0f}" if cur_val > thr else "封单为 0"
-            )
+            if state is None:
+                reason = "无封单数据 (depth 未覆盖该标的)"
+            elif state != SEALED_STATE_CONFIRMED:
+                reason = _LADDER_STATE_REASON.get(state, "封单未确认")
+            elif not info["qualified"]:
+                reason = "当前已非同向涨跌停"
+            elif not info["alertable"]:
+                reason = "快照非实时（盘后/午休定格/重启恢复）"
+            elif cur_vol is None:
+                reason = "封单数据缺失"
+            elif value_dec is None:
+                reason = "缺少未复权现价" if metric == "sealed_amount" else "封单数据缺失"
+            elif thr_dec is not None and value_dec > thr_dec:
+                reason = f"封单 {cur_val:,.0f} > 阈值 {thr:,.0f}"
+            else:
+                reason = "封单为 0"
             not_triggered.append({
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
                 "symbol": sym,
                 "metric": metric,
                 "threshold": thr,
+                "sealed_state": state,
                 "current_value": cur_val,
                 "current_sealed_vol": cur_vol,
                 "current_sealed_amount": cur_amt,
@@ -700,7 +825,7 @@ def test_ladder(request: Request):
     return {
         "ok": True,
         "as_of": str(latest),
-        "sealed_count": len(sealed),
+        "sealed_count": len(all_syms),
         "triggered": all_events,
         "not_triggered": not_triggered,
     }
@@ -730,24 +855,27 @@ def trigger_ladder(request: Request):
     if not latest:
         raise HTTPException(status_code=400, detail="无 enriched 数据")
 
-    # 取封单
-    sealed: dict[str, int] = {}
-    for is_down in (False, True):
-        m = depth_svc.get_sealed_map(latest, is_down=is_down)
-        for sym, info in m.items():
-            vol = (info or {}).get("vol")
-            if vol and vol > 0:
-                sealed[sym] = vol
-    if not sealed:
+    up_map = depth_svc.get_sealed_map(latest, is_down=False) or {}
+    down_map = depth_svc.get_sealed_map(latest, is_down=True) or {}
+    all_syms = list(dict.fromkeys([*up_map.keys(), *down_map.keys()]))
+    if not all_syms:
         raise HTTPException(status_code=400, detail="无封单数据")
+    ready_fn = getattr(depth_svc, "is_sealed_ready", None)
+    if callable(ready_fn) and not ready_fn(latest):
+        up_map = {sym: {"ready": False} for sym in up_map}
+        down_map = {sym: {"ready": False} for sym in down_map}
 
     # 构造真实 rule_events (与 _evaluate_ladder 产出格式一致)
     import polars as pl
     enriched_today, _ = repo.get_enriched_latest()
-    cols = [c for c in ["symbol", "close", "change_pct"] if c in enriched_today.columns]
-    mock = enriched_today.select(cols).filter(pl.col("symbol").is_in(list(sealed.keys())))
-    sealed_df = pl.DataFrame({"symbol": list(sealed.keys()), "_sealed_vol": list(sealed.values())})
-    mock = mock.join(sealed_df, on="symbol", how="inner")
+    cols = [
+        c for c in [
+            "symbol", "close", "raw_close", "change_pct",
+            "signal_limit_up", "signal_limit_down",
+        ] if c in enriched_today.columns
+    ]
+    base = enriched_today.select(cols).filter(pl.col("symbol").is_in(all_syms))
+    mock = attach_sealed_columns(base, up_map, down_map)
 
     now = time.time()
     rule_events: list[dict] = []
@@ -768,21 +896,28 @@ def trigger_ladder(request: Request):
         direction = rule.get("direction", "up")
         warn_label = "炸板预警" if direction == "up" else "翘板预警"
 
-        row = mock.filter(pl.col("symbol") == sym)
-        if row.is_empty():
+        info = _eval_ladder_symbol(mock, sym, direction, metric)
+        if (
+            info["row"] is None
+            or info["sealed_state"] != SEALED_STATE_CONFIRMED
+            or not info["qualified"]
+            or not info["alertable"]
+        ):
             continue
-        cur_vol = row["_sealed_vol"][0]
-        close_v = row["close"][0] if "close" in row.columns else None
-        cur_val = cur_vol * 100 * close_v if metric == "sealed_amount" else cur_vol
-        if not cur_val or cur_val <= 0 or cur_val > thr:
+        cur_val = info["value"]
+        value_dec = info["value_dec"]
+        close_v = info["close"]
+        thr_dec = decimal_exact(thr)
+        if (
+            value_dec is None
+            or thr_dec is None
+            or value_dec <= 0
+            or value_dec > thr_dec
+        ):
             continue  # 不满足条件, 跳过
 
-        if metric == "sealed_amount":
-            sv_text = f"{cur_val / 1e4:.0f}万元"
-            th_text = f"{thr / 1e4:.0f}万元"
-        else:
-            sv_text = f"{cur_val:,.0f} 手"
-            th_text = f"{thr:,.0f} 手"
+        sv_text, th_text = _ladder_value_text(metric, cur_val, thr)
+        row = info["row"]
 
         rule_events.append({
             "ts": int(now * 1000),
@@ -799,8 +934,9 @@ def trigger_ladder(request: Request):
             "severity": rule.get("severity", "warn"),
             "conditions": [],
             "logic": "and",
-            "sealed_value": cur_val,
+            "sealed_value": float(value_dec),
             "sealed_metric": metric,
+            "sealed_state": info["sealed_state"],
             **_alert_evidence_metadata("ladder"),
         })
 

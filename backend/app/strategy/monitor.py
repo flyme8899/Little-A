@@ -24,6 +24,17 @@ import polars as pl
 
 from app.market_time import cn_today
 from app.services import monitor_state
+from app.services.sealed_state import (
+    DOWN_ALERTABLE_COL,
+    DOWN_STATE_COL,
+    DOWN_VOL_COL,
+    SEALED_STATE_CONFIRMED,
+    UP_ALERTABLE_COL,
+    UP_STATE_COL,
+    UP_VOL_COL,
+    decimal_exact,
+    sealed_amount_decimal,
+)
 from app.strategy import config as _strategy_config
 from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy.custom_signals import signal_names as _custom_signal_names
@@ -64,6 +75,7 @@ _SIGNAL_CN: dict[str, str] = {
     "change_pct": "涨跌幅", "change_amount": "涨跌额", "amplitude": "振幅",
         "turnover_rate": "换手率", "volume": "成交量", "amount": "成交额",
         "_volume_delta": "轮询成交量差值(手)", "_sealed_vol": "封单量(手)",
+        "_sealed_vol_up": "涨停封单量(手)", "_sealed_vol_down": "跌停封单量(手)",
     # 均线
     "ma5": "MA5", "ma10": "MA10", "ma20": "MA20", "ma30": "MA30", "ma60": "MA60",
     "ema5": "EMA5", "ema10": "EMA10", "ema20": "EMA20",
@@ -1961,39 +1973,63 @@ class MonitorRuleEngine:
     def _evaluate_ladder(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
         """评估连板梯队封单监控规则。
 
-        封单量从注入的临时列 _sealed_vol (手) 读取 (由 quote_service 评估前注入)。
+        按涨跌方向分别读取注入的已确认封单量列 (手) 与状态列:
+        涨停(up) 只取 _sealed_vol_up / _sealed_state_up=confirmed; 跌停(down) 只取
+        _sealed_vol_down / _sealed_state_down=confirmed。开板/未确认/未就绪/过期
+        均无有效封单量, 不会触发。
         命中条件: 封单比较值 <= threshold (且封单 > 0, 排除无 depth 数据的股票)。
         涨停(direction=up) → 炸板预警; 跌停(direction=down) → 翘板预警。
         """
-        if "_sealed_vol" not in scoped.columns:
-            return []  # 无封单数据 (depth 未拉取), 安全降级
+        direction = rule.get("direction", "up")
+        vol_col = DOWN_VOL_COL if direction == "down" else UP_VOL_COL
+        state_col = DOWN_STATE_COL if direction == "down" else UP_STATE_COL
+        alert_col = DOWN_ALERTABLE_COL if direction == "down" else UP_ALERTABLE_COL
+        qual_col = "signal_limit_down" if direction == "down" else "signal_limit_up"
+        if (
+            vol_col not in scoped.columns
+            or state_col not in scoped.columns
+            or alert_col not in scoped.columns
+            or qual_col not in scoped.columns
+        ):
+            return []  # 无该方向封单状态/数据 (depth 未拉取), 安全降级
 
         metric = rule.get("metric", "sealed_vol")
         threshold = rule.get("threshold", 0)
-        direction = rule.get("direction", "up")
         cooldown = rule.get("cooldown_seconds", 600)
         severity = rule.get("severity", "warn")
+        threshold_dec = decimal_exact(threshold)
+        if threshold_dec is None:
+            return []
+        unit = "元" if metric == "sealed_amount" else "手"
 
-        # 比较值: sealed_vol 直接用 (手), sealed_amount = 手 × 100股 × close
-        if metric == "sealed_amount":
-            cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close")
-            unit = "元"
-        else:
-            cmp_expr = pl.col("_sealed_vol")
-            unit = "手"
-
-        # 命中: 封单 > 0 (有数据) 且 比较值 <= 阈值
-        hit = scoped.filter(
-            pl.col("_sealed_vol").is_not_null()
-            & (pl.col("_sealed_vol") > 0)
-            & (cmp_expr <= threshold)
+        # 先按当前同向涨跌停资格 + 实时可告警标记 + 已确认封板过滤，再用 Decimal 精确比较
+        candidates = scoped.filter(
+            (pl.col(state_col) == SEALED_STATE_CONFIRMED)
+            & pl.col(vol_col).is_not_null()
+            & (pl.col(vol_col) > 0)
+            & pl.col(alert_col).fill_null(False)
+            & pl.col(qual_col).fill_null(False)
         )
-        if hit.is_empty():
+        if candidates.is_empty():
             return []
 
         warn_label = "炸板预警" if direction == "up" else "翘板预警"
         events: list[dict] = []
-        for row in hit.iter_rows(named=True):
+        has_raw_close = "raw_close" in candidates.columns
+        for row in candidates.iter_rows(named=True):
+            sealed_vol = row.get(vol_col)
+            if metric == "sealed_amount":
+                price = row.get("raw_close") if has_raw_close else None
+                value_dec = sealed_amount_decimal(sealed_vol, price)
+                if value_dec is None or value_dec > threshold_dec:
+                    continue
+                sealed_value = float(value_dec)
+            else:
+                value_dec = decimal_exact(sealed_vol)
+                if value_dec is None or value_dec <= 0 or value_dec > threshold_dec:
+                    continue
+                sealed_value = sealed_vol
+
             sym = row.get("symbol", "")
             key = (rule["id"], sym, "ladder")
             last = self._last_fire.get(key)
@@ -2003,17 +2039,14 @@ class MonitorRuleEngine:
             name = row.get("name") or self._name_map.get(sym) or sym
             price = row.get("close")
             pct = row.get("change_pct")
-            sealed_vol = row.get("_sealed_vol")
-            # 预警封单值 (展示用)
-            sealed_value = sealed_vol * 100 * (price or 0) if metric == "sealed_amount" else sealed_vol
 
             # message 体现预警封单量 + 阈值
             if metric == "sealed_amount":
-                sv_text = f"{sealed_value / 1e4:.0f}万{unit}"
-                th_text = f"{threshold / 1e4:.0f}万{unit}"
+                sv_text = f"{float(value_dec) / 1e4:.0f}万{unit}"
+                th_text = f"{float(threshold_dec) / 1e4:.0f}万{unit}"
             else:
                 sv_text = f"{sealed_value:,.0f} {unit}"
-                th_text = f"{threshold:,.0f} {unit}"
+                th_text = f"{float(threshold_dec):,.0f} {unit}"
             message = f"{warn_label} · 封单 {sv_text} ≤ {th_text}"
 
             events.append({
@@ -2033,6 +2066,7 @@ class MonitorRuleEngine:
                 "logic": "and",
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
+                "sealed_state": SEALED_STATE_CONFIRMED,
                 **_alert_evidence_metadata("ladder"),
             })
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。

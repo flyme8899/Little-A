@@ -356,14 +356,18 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
             </span>
           ) : stock.sealed_status === 'real' && stock.sealed_vol != null ? (
             /* 已修正真封板: 右侧显示封单(量或额, 替代连板数)。
-               sealed_vol 单位是手, 1手=100股, 算金额需 ×100 */
+               sealed_vol 单位是手, 1手=100股; 封单额优先用后端按未复权现价算好的 sealed_amount */
             <span className="text-[10px] font-semibold tabular-nums text-accent/80">
-              {sealMode === 'amount' && stock.close
-                ? fmtSealAmount(stock.sealed_vol * 100 * stock.close)
+              {sealMode === 'amount'
+                ? stock.sealed_amount != null
+                  ? fmtSealAmount(stock.sealed_amount)
+                  : '—'
                 : fmtSealVol(stock.sealed_vol)}
             </span>
           ) : stock.sealed_status === 'pending' ? (
-            <span className="text-[9px] text-yellow-500/60 leading-none">待确认</span>
+            <span className="text-[9px] text-yellow-500/60 leading-none">
+              {stock.sealed_state === 'stale' ? '封单过期' : stock.sealed_state === 'not_ready' ? '未就绪' : '待确认'}
+            </span>
           ) : (
             /* 未修正: 显示连板数 */
             <span className="text-[10px] font-semibold tabular-nums text-accent/80">
@@ -1005,13 +1009,13 @@ function sortLadderStocks(
       const ob = ord(b.status ?? '')
       if (oa !== ob) return oa - ob
       // 同状态(主状态=涨停/跌停)内: 按封单从高到低排, 无封单排末尾。
-      // 封单额 = sealed_vol(手) × 100 × close, 与展示口径一致。
+      // 封单额只用后端 sealed_amount(手 × 100 × 未复权现价); 缺失/非有限时置空, 不回退前复权 close。
       if (oa === 0) {
         const sealVal = (s: LimitLadderStock) => {
           if (s.sealed_vol == null) return -1
-          return opts.sealMode === 'amount' && s.close
-            ? s.sealed_vol * 100 * s.close
-            : s.sealed_vol
+          if (opts.sealMode !== 'amount') return s.sealed_vol
+          if (s.sealed_amount != null) return s.sealed_amount
+          return -1
         }
         return sealVal(b) - sealVal(a)
       }

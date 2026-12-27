@@ -36,6 +36,7 @@ import polars as pl
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
+from app.services.sealed_state import attach_sealed_columns, drop_sealed_columns
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
@@ -1787,40 +1788,58 @@ class QuoteService:
             return enriched_today
 
     def _inject_sealed_vol(self, enriched_today: pl.DataFrame, enriched_date) -> pl.DataFrame:
-        """从 depth_service 取封单量, 作为临时列 _sealed_vol 注入 enriched 副本。
+        """按方向注入已确认封单量与状态列，供 ladder 规则评估。
 
-        涨停封单(买一量) + 跌停封单(卖一量)合并, 供 ladder 规则评估。
-        depth 未就绪时返回原 df (不注入, ladder 规则安全降级不触发)。
+        涨停(up)只取 sealed_up=True 的买一量，跌停(down)只取 sealed_down=True 的卖一量；
+        开板/未确认/未就绪/过期均不产出封单量并携带明确状态，绝不把两方向混压成一列。
+        depth 未就绪或取数失败时也会清掉残留列，安全降级不触发。
         """
         try:
             depth_svc = getattr(self._app_state, "depth_service", None)
             if not depth_svc:
-                return enriched_today
+                return drop_sealed_columns(enriched_today)
             # enriched_date 可能是 date 或字符串, 统一为 date
             from datetime import date as date_cls
             target_date = enriched_date if isinstance(enriched_date, date_cls) else date_cls.fromisoformat(str(enriched_date))
-            # 取涨停 + 跌停封单, 合并 {symbol: vol}
             up_map = depth_svc.get_sealed_map(target_date, is_down=False)
             down_map = depth_svc.get_sealed_map(target_date, is_down=True)
-            sealed: dict[str, int] = {}
-            for m in (up_map, down_map):
-                for sym, info in m.items():
-                    vol = (info or {}).get("vol")
-                    if vol and vol > 0:
-                        sealed[sym] = vol  # 后者覆盖前者 (同 symbol 不可能在涨跌停都封单)
-            if not sealed:
-                return enriched_today
-            # 构造 (symbol, _sealed_vol) DataFrame, join 到 enriched 副本
-            sealed_df = pl.DataFrame({
-                "symbol": list(sealed.keys()),
-                "_sealed_vol": list(sealed.values()),
-            })
-            # 若已有残留列先移除 (避免重复 join 报错)
-            df = enriched_today.drop("_sealed_vol") if "_sealed_vol" in enriched_today.columns else enriched_today
-            return df.join(sealed_df, on="symbol", how="left")
+            ready_fn = getattr(depth_svc, "is_sealed_ready", None)
+            if callable(ready_fn) and not ready_fn(target_date):
+                # 数据未就绪时一律降级为 not_ready, 不保留有效封单量
+                up_map = {sym: {"ready": False} for sym in up_map}
+                down_map = {sym: {"ready": False} for sym in down_map}
+            # 与最新行情按当天当前同向涨跌停资格交叉核验: 已不再涨停/跌停的标的,
+            # 旧深度缓存不得作为有效封单注入（尤其最新跌停配旧涨停深度不得触发炸板）。
+            def _current_limit_symbols(col: str) -> set[str]:
+                if col not in enriched_today.columns or "symbol" not in enriched_today.columns:
+                    return set()
+                return set(
+                    enriched_today.filter(pl.col(col).fill_null(False))["symbol"].to_list()
+                )
+
+            def _mask_unqualified(mp: dict, eligible: set[str]) -> dict:
+                masked: dict = {}
+                for sym, entry in mp.items():
+                    if sym in eligible:
+                        masked[sym] = entry
+                        continue
+                    base = {"sealed": None, "vol": None, "age": 0}
+                    if isinstance(entry, dict):
+                        if entry.get("ready") is False or entry.get("state") == "not_ready":
+                            base["ready"] = False
+                        if "age" in entry:
+                            base["age"] = entry["age"]
+                        if "ttl" in entry:
+                            base["ttl"] = entry["ttl"]
+                    masked[sym] = base
+                return masked
+
+            up_map = _mask_unqualified(up_map, _current_limit_symbols("signal_limit_up"))
+            down_map = _mask_unqualified(down_map, _current_limit_symbols("signal_limit_down"))
+            return attach_sealed_columns(enriched_today, up_map, down_map)
         except Exception as e:  # noqa: BLE001
             logger.debug("封单注入失败 (ladder 规则将不触发): %s", e)
-            return enriched_today
+            return drop_sealed_columns(enriched_today)
 
     def _maybe_send_webhook(self, rule_events: list[dict], engine) -> None:
         """把告警通过 Webhook 推送到外部 IM (由规则 webhook_channels 指定渠道)。
