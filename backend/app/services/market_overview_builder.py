@@ -25,6 +25,10 @@ from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.json_safe import json_safe
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
+from app.services.sealed_state import (
+    SEALED_STATE_OPENED,
+    classify_sealed_entry,
+)
 
 # ================================================================
 # 常量(核心指数清单单一权威: app.services.index_const)
@@ -491,10 +495,17 @@ def build_market_overview(
         up_map = depth_service.get_sealed_map(as_of, is_down=False)
         down_map = depth_service.get_sealed_map(as_of, is_down=True)
         sealed_ready = bool(up_map or down_map) and depth_service.is_sealed_ready(as_of)
-        if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
-        if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
+        if sealed_ready:
+            if up_map:
+                fake_up = sum(
+                    1 for v in up_map.values()
+                    if classify_sealed_entry(v)["state"] == SEALED_STATE_OPENED
+                )
+            if down_map:
+                fake_down = sum(
+                    1 for v in down_map.values()
+                    if classify_sealed_entry(v)["state"] == SEALED_STATE_OPENED
+                )
     if sealed_ready:
         limit_up = max(0, limit_up - fake_up)
         limit_down = max(0, limit_down - fake_down)

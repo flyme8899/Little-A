@@ -390,7 +390,7 @@ def test_all_emit_paths_mark_state_dirty(tmp_path):
     eng_l.set_rules([ladder_rule])
     ladder_df = pl.DataFrame({
         "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
-        "_sealed_vol": [5000.0],
+        "_sealed_vol_up": [5000.0], "_sealed_state_up": ["confirmed"],
     })
     assert len(eng_l.evaluate(ladder_df)) == 1
     assert eng_l._state_dirty is True
@@ -496,7 +496,7 @@ def test_formatting_failure_leaves_no_orphan_cooldown_key(tmp_path):
     eng_l.set_name_map(_BoomMap({"600000.SH": "浦发银行"}))
     ladder_df = pl.DataFrame({
         "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
-        "_sealed_vol": [5000.0],
+        "_sealed_vol_up": [5000.0], "_sealed_state_up": ["confirmed"],
     })
     assert eng_l.evaluate(ladder_df) == []
     _assert_clean(eng_l, path, ("r_ladder", "600000.SH", "ladder"))

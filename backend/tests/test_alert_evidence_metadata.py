@@ -268,7 +268,7 @@ def test_ladder_rule_emit_carries_metadata():
     }
     df = pl.DataFrame({
         "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
-        "_sealed_vol": [5000.0],
+        "_sealed_vol_up": [5000.0], "_sealed_state_up": ["confirmed"],
     })
     eng = MonitorRuleEngine()
     eng.set_rules([rule])
@@ -397,7 +397,7 @@ class _LadderRepo:
 
 class _LadderDepth:
     def get_sealed_map(self, latest, is_down=False):
-        return {} if is_down else {"600000.SH": {"vol": 5000}}
+        return {} if is_down else {"600000.SH": {"sealed": True, "vol": 5000, "ready": True, "age": 0.0}}
 
 
 class _LadderEngine:

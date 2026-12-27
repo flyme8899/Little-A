@@ -39,6 +39,10 @@ from app.tickflow.rate_limits import (
     resolve_limit,
     sleep_between_batches,
 )
+from app.services.sealed_state import (
+    DEFAULT_MAX_SEALED_AGE_SECONDS,
+    classify_sealed_entry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +83,8 @@ class DepthService:
         self._sealed_fetched_ts: float = 0.0   # 上次拉取的 perf_counter
         self._sealed_fetched_at: float = 0.0   # 上次拉取的 wall-clock 时间戳
         self._persisted_date: date | None = None  # 已落盘的日期
+        # 封单新鲜度阈值(秒): 至少为实际轮询间隔的 3 倍; 超过则判过期陈旧
+        self._sealed_ttl_seconds: float = DEFAULT_MAX_SEALED_AGE_SECONDS
 
         # 系统接管状态(防通知刷屏)
         self._last_taken_over: bool | None = None
@@ -204,7 +210,7 @@ class DepthService:
     # 核心拉取
     # ================================================================
 
-    def _fetch_and_seal(self, persist: bool = False) -> None:
+    def _fetch_and_seal(self, persist: bool = False, ttl_seconds: float | None = None) -> None:
         """拉一次 depth.batch, 算 sealed, 更新内存缓存(可选落盘)。
 
         persist=True: 盘后定版, 写 depth5 parquet
@@ -219,7 +225,10 @@ class DepthService:
             return
         depth_data, syms_up, syms_down, enriched_date = prepared
         with self._fetch_lock:
-            self._seal_locked(depth_data, syms_up, syms_down, enriched_date, persist)
+            self._seal_locked(
+                depth_data, syms_up, syms_down, enriched_date, persist,
+                ttl_seconds=ttl_seconds,
+            )
 
     def _fetch_depth_snapshot(self):
         """锁外阶段: 读 enriched 涨跌停名单 + 批量拉取 depth (网络调用不进锁)。"""
@@ -255,12 +264,25 @@ class DepthService:
             return None
         return depth_data, syms_up, syms_down, enriched_date
 
-    def _seal_locked(self, depth_data, syms_up, syms_down, enriched_date, persist) -> None:
+    def _seal_locked(
+        self, depth_data, syms_up, syms_down, enriched_date, persist,
+        ttl_seconds: float | None = None,
+    ) -> None:
         """_fetch_and_seal 的计算/缓存/落盘阶段, 须在持有 _fetch_lock 时调用。"""
         up_set = set(syms_up)
         down_set = set(syms_down)
         now_perf = time.perf_counter()
         now_wall = time.time()
+        ttl = DEFAULT_MAX_SEALED_AGE_SECONDS
+        if ttl_seconds is not None:
+            ttl = max(ttl, float(ttl_seconds) * 3.0)
+        else:
+            try:
+                from app.services import preferences
+
+                ttl = max(ttl, float(preferences.get_depth_polling_interval()) * 3.0)
+            except Exception:  # noqa: BLE001
+                pass
 
         new_cache: dict[str, dict] = {}
         for sym, d in depth_data.items():
@@ -271,13 +293,16 @@ class DepthService:
             # depth 返回的 timestamp(毫秒 epoch), 回退到当前 wall-clock
             depth_ts = d.get("timestamp")
             fetched = (depth_ts / 1000.0) if isinstance(depth_ts, (int, float)) and depth_ts else now_wall
+            sealed_up = (ask1 == 0) if sym in up_set and ask1 is not None else None
+            sealed_down = (bid1 == 0) if sym in down_set and bid1 is not None else None
             entry = {
                 # 涨停真封: 涨停价上卖一(主动卖压)为 0
-                "sealed_up": (ask1 == 0) if sym in up_set and ask1 is not None else None,
+                "sealed_up": sealed_up,
                 # 跌停真封: 跌停价上买一为 0
-                "sealed_down": (bid1 == 0) if sym in down_set and bid1 is not None else None,
-                "ask1_vol": ask1,
-                "bid1_vol": bid1,
+                "sealed_down": sealed_down,
+                # 开板(sealed=False)即清空该方向旧封单量, 防止残留缓存继续触发
+                "ask1_vol": ask1 if sealed_down is not False else None,
+                "bid1_vol": bid1 if sealed_up is not False else None,
                 "status": "limit_down" if sym in down_set and sym not in up_set else "limit_up",
                 "fetched_ts": fetched,
             }
@@ -289,6 +314,7 @@ class DepthService:
             self._sealed_date = enriched_date  # 记录数据对应的交易日(可能是昨天,如休市)
             self._sealed_fetched_ts = now_perf
             self._sealed_fetched_at = now_wall
+            self._sealed_ttl_seconds = ttl
 
         logger.info("depth sealed: 拉取 %d 只 (涨停%d/跌停%d) 日期=%s%s",
                     len(new_cache), len(syms_up), len(syms_down),
@@ -438,15 +464,17 @@ class DepthService:
         with self._lock:
             cache = dict(self._sealed_cache)
             fetched_ts = self._sealed_fetched_ts
+            ttl = self._sealed_ttl_seconds
         age = (now - fetched_ts) if fetched_ts else 0.0
         result = {}
         for sym, e in cache.items():
-            result[sym] = {
+            result[sym] = classify_sealed_entry({
                 "sealed": e.get(sealed_key),
                 "vol": e.get(vol_key),
                 "ready": True,
                 "age": age,
-            }
+                "ttl": ttl,
+            })
         return result
 
     def _read_from_parquet(self, target_date: date, is_down: bool) -> dict:
@@ -468,12 +496,12 @@ class DepthService:
             sym = row.get("symbol")
             if not sym:
                 continue
-            result[sym] = {
+            result[sym] = classify_sealed_entry({
                 "sealed": row.get(sealed_key),
                 "vol": row.get(vol_key),
                 "ready": True,
                 "age": None,  # 盘后定版, 无 age
-            }
+            })
         return result
 
     def is_sealed_ready(self, target_date: date) -> bool:
@@ -527,7 +555,7 @@ class DepthService:
         self._last_taken_over = taken_over
         self._last_user_interval = user_interval
 
-        self._fetch_and_seal(persist=False)
+        self._fetch_and_seal(persist=False, ttl_seconds=interval)
 
     def _current_sleep_interval(self) -> float:
         """计算当前 sleep 间隔(供 _poll_loop 等待用)。"""

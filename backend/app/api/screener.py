@@ -24,6 +24,13 @@ from app.services.ext_value_maps import (
     _safe_ext_value,
 )
 from app.services.screener import ScreenerService
+from app.services.sealed_state import (
+    SEALED_STATE_CONFIRMED,
+    SEALED_STATE_OPENED,
+    SEALED_STATE_UNCONFIRMED,
+    classify_sealed_entry,
+    unadjusted_price_expr,
+)
 from app.strategy import config as strategy_config
 
 logger = logging.getLogger(__name__)
@@ -892,6 +899,8 @@ def limit_ladder(
 
     # 双方向 sealed 修正: 减去各自的假涨停(假涨停已归炸板, 不计入涨停数)
     depth_svc_global = getattr(request.app.state, "depth_service", None)
+    up_map: dict = {}
+    down_map: dict = {}
     fake_up = 0
     fake_down = 0
     sealed_up_ready = False
@@ -901,21 +910,35 @@ def limit_ladder(
         down_map = depth_svc_global.get_sealed_map(as_of, is_down=True)
         sealed_up_ready = bool(up_map) and depth_svc_global.is_sealed_ready(as_of)
         sealed_down_ready = bool(down_map) and depth_svc_global.is_sealed_ready(as_of)
-        if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
-        if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
+        fake_up = sum(
+            1 for v in up_map.values()
+            if classify_sealed_entry(v if sealed_up_ready else {"ready": False})["state"] == SEALED_STATE_OPENED
+        ) if up_map else 0
+        fake_down = sum(
+            1 for v in down_map.values()
+            if classify_sealed_entry(v if sealed_down_ready else {"ready": False})["state"] == SEALED_STATE_OPENED
+        ) if down_map else 0
     count_up = count_up_raw - fake_up if sealed_up_ready else count_up_raw
     count_down = count_down_raw - fake_down if sealed_down_ready else count_down_raw
 
     # 双方向 sealed 明细(供前端弹窗同时显示涨跌停)
     def _count_sealed(m: dict, ready: bool):
-        if not m or not ready:
-            return {"real": 0, "fake": 0, "pending": 0}
-        real = sum(1 for v in m.values() if v.get("sealed") is True)
-        fake = sum(1 for v in m.values() if v.get("sealed") is False)
-        pending = sum(1 for v in m.values() if v.get("sealed") is None)
-        return {"real": real, "fake": fake, "pending": pending}
+        counts = {"real": 0, "fake": 0, "pending": 0, "not_ready": 0, "stale": 0}
+        if not m:
+            return counts
+        for v in m.values():
+            state = classify_sealed_entry(
+                {"ready": False} if not ready else v
+            )["state"]
+            if state == SEALED_STATE_CONFIRMED:
+                counts["real"] += 1
+            elif state == SEALED_STATE_OPENED:
+                counts["fake"] += 1
+            elif state == SEALED_STATE_UNCONFIRMED:
+                counts["pending"] += 1
+            elif state in ("not_ready", "stale"):
+                counts[state] += 1
+        return counts
     sealed_counts_up = _count_sealed(up_map, sealed_up_ready)
     sealed_counts_down = _count_sealed(down_map, sealed_down_ready)
 
@@ -950,8 +973,8 @@ def limit_ladder(
     df = df.filter(pl.col("status").is_not_null() & (pl.col("boards") > 0))
 
     # ── 五档 sealed 叠加(独立旁路, 不改 signal_limit_up) ──
-    # 假涨停(收盘价=涨停价但卖一有量)从 limit 降级为 broken(归炸板视图)
-    # 真涨停保留 + 附封单量; sealed=null(待确认/降级)保持原状
+    # 按方向分类: confirmed 才带封单量; opened(已开板)从主状态降级并清旧量;
+    # unconfirmed/not_ready/stale 单列且不带量; 封单额用手×100×同日未复权现价。
     depth_svc = getattr(request.app.state, "depth_service", None)
     sealed_ready = False
     sealed_age: float | None = None
@@ -963,56 +986,72 @@ def limit_ladder(
         sealed_age = depth_svc.get_sealed_age(as_of) if sealed_ready else None
 
         if sealed_map:
-            # 构建 sealed 列(symbol → sealed bool, vol)
-            sym_sealed = {s: v.get("sealed") for s, v in sealed_map.items()}
-            sym_vol = {s: v.get("vol") for s, v in sealed_map.items()}
-
-            # JOIN sealed: 对每只 status=main 的票, 看 sealed 值
+            # 构建 sealed 列(symbol → 统一五态 + 仅 confirmed 的封单量)
+            records = []
+            for sym, info in sealed_map.items():
+                entry = classify_sealed_entry(info) if sealed_ready else classify_sealed_entry({"ready": False})
+                records.append({
+                    "symbol": sym,
+                    "_sealed_state": entry["state"],
+                    "_sealed_vol": entry["vol"] if entry["state"] == SEALED_STATE_CONFIRMED else None,
+                })
             sealed_rows = pl.DataFrame({
-                "symbol": list(sym_sealed.keys()),
-                "_sealed": list(sym_sealed.values()),
-                "_sealed_vol": list(sym_vol.values()),
-            }) if sym_sealed else pl.DataFrame()
+                "symbol": [r["symbol"] for r in records],
+                "_sealed_state": [r["_sealed_state"] for r in records],
+                "_sealed_vol": [r["_sealed_vol"] for r in records],
+            }, schema={
+                "symbol": pl.Utf8,
+                "_sealed_state": pl.Utf8,
+                "_sealed_vol": pl.Float64,
+            }) if records else pl.DataFrame()
 
             if not sealed_rows.is_empty():
                 df = df.join(sealed_rows, on="symbol", how="left")
-                # 假涨停(main 状态但 sealed=False)→ 降级为 broken
+                df = df.with_columns(pl.col("_sealed_state").fill_null(SEALED_STATE_UNCONFIRMED))
+                # 开板(main 状态但 state=opened)→ 降级为 broken
                 df = df.with_columns(
                     pl.when(
                         (pl.col("status") == status_main)
-                        & pl.col("_sealed").is_not_null()
-                        & (pl.col("_sealed") == False)  # noqa: E712
+                        & (pl.col("_sealed_state") == SEALED_STATE_OPENED)
                     ).then(pl.lit(status_broken))
                     .otherwise(pl.col("status")).alias("status"),
                     # sealed_status: real/fake/pending/null
                     pl.when(
                         (pl.col("status") == status_main)
-                        & (pl.col("_sealed") == True)  # noqa: E712
+                        & (pl.col("_sealed_state") == SEALED_STATE_CONFIRMED)
                     ).then(pl.lit("real"))
-                    .when(
-                        (pl.col("_sealed") == False)  # noqa: E712
-                    ).then(pl.lit("fake"))
+                    .when(pl.col("_sealed_state") == SEALED_STATE_OPENED).then(pl.lit("fake"))
                     .when(
                         (pl.col("status") == status_main)
-                        & pl.col("_sealed").is_null()
+                        & (pl.col("_sealed_state") != SEALED_STATE_CONFIRMED)
                     ).then(pl.lit("pending"))
                     .otherwise(None).alias("sealed_status"),
-                    pl.col("_sealed_vol").alias("sealed_vol"),
-                ).drop(["_sealed", "_sealed_vol"])
+                    pl.col("_sealed_state").alias("sealed_state"),
+                    pl.when(pl.col("_sealed_state") == SEALED_STATE_CONFIRMED)
+                    .then(pl.col("_sealed_vol")).otherwise(None).alias("sealed_vol"),
+                    pl.when(pl.col("_sealed_state") == SEALED_STATE_CONFIRMED)
+                    .then(pl.col("_sealed_vol") * 100 * unadjusted_price_expr(df)).otherwise(None).alias("sealed_amount"),
+                ).drop(["_sealed_state", "_sealed_vol"])
             else:
                 df = df.with_columns(
                     pl.lit(None).alias("sealed_status"),
+                    pl.lit(SEALED_STATE_UNCONFIRMED).alias("sealed_state"),
                     pl.lit(None).alias("sealed_vol"),
+                    pl.lit(None).cast(pl.Float64).alias("sealed_amount"),
                 )
         else:
             df = df.with_columns(
                 pl.lit(None).alias("sealed_status"),
+                pl.lit(None).alias("sealed_state"),
                 pl.lit(None).alias("sealed_vol"),
+                pl.lit(None).cast(pl.Float64).alias("sealed_amount"),
             )
     else:
         df = df.with_columns(
             pl.lit(None).alias("sealed_status"),
+            pl.lit(None).alias("sealed_state"),
             pl.lit(None).alias("sealed_vol"),
+            pl.lit(None).cast(pl.Float64).alias("sealed_amount"),
         )
 
     df = df.with_columns(_one_word_limit_expr(status_main, df.columns).alias("is_one_word"))
@@ -1070,7 +1109,7 @@ def limit_ladder(
                         pass
 
     # 选择输出列
-    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_vol", "is_one_word"] + ext_col_names
+    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_state", "sealed_vol", "sealed_amount", "is_one_word"] + ext_col_names
     df = df.select([c for c in cols if c in df.columns])
     # 排序: boards 降序, status 按主状态→炸/翘→断/止
     status_order = pl.when(pl.col("status") == status_main).then(0)
