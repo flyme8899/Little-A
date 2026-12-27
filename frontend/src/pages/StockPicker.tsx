@@ -1,4 +1,4 @@
-import { useMemo, useState, type ComponentProps, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download, FlaskConical, Loader2, Play, Star, X } from 'lucide-react'
@@ -7,7 +7,7 @@ import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { SourceDropdown } from '@/components/picker/SourceDropdown'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { toast } from '@/components/Toast'
-import { ApiError, api, type PickerRow, type PickerRunResponse, type PickerSourceGroup } from '@/lib/api'
+import { ApiError, api, type PickerRow, type PickerRunRequest, type PickerRunResponse, type PickerSourceGroup } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { fmtBigNum } from '@/lib/format'
 import { toNavItems } from '@/lib/listNav'
@@ -15,6 +15,12 @@ import { QK } from '@/lib/queryKeys'
 import { validationBadgeClass, validationLabel, validationNote, validationTextClass, type ValidationStatus } from '@/lib/strategyValidation'
 
 type Pick = { type: string; id: string }
+
+type RunInput = {
+  params: PickerRunRequest
+  signature: string
+  sourceNames: string[]
+}
 
 function confirmSourceLabel(confirm?: {
   strength?: string
@@ -181,7 +187,8 @@ export function StockPicker() {
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [syncDsa, setSyncDsa] = useState(false)
   const [scheduleNote, setScheduleNote] = useState(false)
-  const [result, setResult] = useState<PickerRunResponse | null>(null)
+  const [snapshot, setSnapshot] = useState<(RunInput & { result: PickerRunResponse; completedAt: Date }) | null>(null)
+  const [expired, setExpired] = useState(false)
   const [preview, setPreview] = useState<string | null>(null)
 
   const groups = sources.data?.groups
@@ -193,39 +200,49 @@ export function StockPicker() {
     return map
   }, [groups])
 
-  const run = useMutation({
-    mutationFn: () => {
-      return api.pickerRun({
-        sources: picks.map(item => ({
-          type: item.type,
-          id: item.id,
-        })),
-        combine,
-        filters: {
-          industries,
-          market_cap_min: optionalNumber(capMin),
-          market_cap_max: optionalNumber(capMax),
-          pe_min: optionalNumber(peMin),
-          pe_max: optionalNumber(peMax),
-          exclude_st: excludeSt,
-          exclude_financial: excludeFinancial,
-          max_per_industry: (() => {
-            const value = optionalNumber(maxPerIndustry)
-            return value == null ? undefined : Math.max(1, Math.trunc(value))
-          })(),
-        },
-      })
+  const params: PickerRunRequest = {
+    sources: picks,
+    combine,
+    filters: {
+      industries,
+      market_cap_min: optionalNumber(capMin),
+      market_cap_max: optionalNumber(capMax),
+      pe_min: optionalNumber(peMin),
+      pe_max: optionalNumber(peMax),
+      exclude_st: excludeSt,
+      exclude_financial: excludeFinancial,
+      max_per_industry: (() => {
+        const value = optionalNumber(maxPerIndustry)
+        return value == null ? undefined : Math.max(1, Math.trunc(value))
+      })(),
     },
-    onSuccess: data => {
-      setResult(data)
+  }
+  const signature = JSON.stringify({
+    ...params,
+    sources: picks.map(({ type, id }) => JSON.stringify([type, id])).sort(),
+    filters: { ...params.filters, industries: [...industries].sort() },
+  })
+  const changed = snapshot != null && snapshot.signature !== signature
+  // 改回旧参数也必须重新运行。
+  useEffect(() => {
+    if (changed) setExpired(true)
+  }, [changed, snapshot])
+
+  const run = useMutation({
+    mutationFn: (input: RunInput) => api.pickerRun(input.params),
+    onSuccess: (result, input) => {
+      setSnapshot({ ...input, result, completedAt: new Date() })
+      setExpired(false)
       setChecked(new Set())
     },
-    onError: (error: Error) => toast(error.message || '选股运行失败', 'error'),
+    onError: (error: Error) => {
+      setExpired(true)
+      toast(error.message || '选股运行失败', 'error')
+    },
   })
 
   const addWatchlist = useMutation({
-    mutationFn: async (groupId: string | null) => {
-      const symbols = actionSymbols()
+    mutationFn: async ({ groupId, symbols }: { groupId: string | null; symbols: string[] }) => {
       const added = await api.watchlistBatchAdd(symbols, '', groupId)
       if (syncDsa) {
         const synced = await api.pickerDsaSync(symbols)
@@ -239,7 +256,12 @@ export function StockPicker() {
     onError: (error: Error) => toast(error.message || '加入自选失败', 'error'),
   })
 
+  const result = snapshot?.result
+  const sourcesUsed = snapshot?.params.sources ?? []
+  const multi = sourcesUsed.length > 1
+  const stale = snapshot && (changed || expired)
   const rows = result?.rows ?? []
+  const blocked = !rows.length || !!stale || run.isPending
   const summary = result?.summary
   const profitLabel = summary?.profit_yoy_label ?? '扣非增速'
   const hot = groupById(groups, 'hot_events')
@@ -268,7 +290,11 @@ export function StockPicker() {
       toast('市盈率下限不能大于上限', 'error')
       return
     }
-    run.mutate()
+    run.mutate({
+      params,
+      signature,
+      sourceNames: picks.map(item => names.get(`${item.type}:${item.id}`) || item.id),
+    })
   }
 
   const allChecked = rows.length > 0 && rows.every(row => checked.has(row.symbol))
@@ -421,16 +447,22 @@ export function StockPicker() {
             </button>
             <button
               type="button"
-              disabled={!rows.length}
-              onClick={() => exportCsv(rows, profitLabel)}
+              disabled={blocked}
+              onClick={() => {
+                if (blocked) return
+                exportCsv(rows, profitLabel)
+              }}
               className="inline-flex h-8 items-center gap-1 rounded-btn border border-border bg-surface px-2.5 text-xs text-secondary disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" />
               导出CSV
             </button>
             <WatchlistAddMenu
-              disabled={!rows.length || addWatchlist.isPending}
-              onSelect={groupId => addWatchlist.mutate(groupId)}
+              disabled={blocked || addWatchlist.isPending}
+              onSelect={groupId => {
+                if (blocked) return
+                addWatchlist.mutate({ groupId, symbols: actionSymbols() })
+              }}
               title="批量加自选"
             >
               <span className="inline-flex h-8 items-center gap-1 rounded-btn border border-border bg-surface px-2.5 text-xs text-secondary">
@@ -441,12 +473,13 @@ export function StockPicker() {
             <CheckFilter label="同步DSA" checked={syncDsa} onChange={setSyncDsa} />
             <button
               type="button"
-              disabled={!rows.length}
+              disabled={blocked || multi}
               onClick={() => {
+                if (blocked || multi) return
                 const symbols = actionSymbols()
-                const strategy = picks.find(item => item.type === 'technical' || item.type === 'factor')?.id
+                const [source] = sourcesUsed
                 const params = new URLSearchParams({ symbols: symbols.join(',') })
-                if (strategy) params.set('strategy', strategy)
+                if (source.type === 'technical' || source.type === 'factor') params.set('strategy', source.id)
                 navigate(`/backtest?${params.toString()}`)
               }}
               className="inline-flex h-8 items-center gap-1 rounded-btn border border-border bg-surface px-2.5 text-xs text-secondary disabled:opacity-40"
@@ -463,6 +496,16 @@ export function StockPicker() {
             </button>
           </div>
         </div>
+        <p className="text-xs text-amber-600 dark:text-amber-400">
+          以当前固定选股名单回溯历史存在事后/幸存者偏差（非逐日历史选股回放），结果仅供参考。
+        </p>
+        {snapshot && (
+          <p className="text-xs text-secondary">
+            {snapshot.completedAt.toLocaleTimeString()} 结果来自 {sourcesUsed.length} 个来源：{snapshot.sourceNames.join('、')}
+            {multi && '。多来源结果无法一键回测，请选择单一策略重新运行。'}
+          </p>
+        )}
+        {stale && <p role="alert" className="text-sm font-medium text-danger">参数或策略已变更，或上次运行失败。历史结果已过期，请重新运行。</p>}
         {scheduleNote && (
           <p className="text-[11px] text-muted">
             定时任务下一期再做。到时候会保存当前来源、交集/并集和过滤条件，按交易日自动跑。这一期请先手动运行。

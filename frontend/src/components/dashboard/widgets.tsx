@@ -404,6 +404,17 @@ export function MonitorWidget({ onStockClick, activeSymbol }: {
   // 切股导航列表: 有 symbol 的触发记录
   const alertNav = toNavItems(events.filter((ev): ev is AlertEvent & { symbol: string } => !!ev.symbol))
 
+  if (alerts.isPending) return <div className="py-6 text-center text-xs text-muted">加载中…</div>
+  if (alerts.isError) {
+    return (
+      <div role="alert" className="break-words py-6 text-center text-xs text-danger">
+        加载失败：{alerts.error.message || '无法获取触发记录'}
+        <button type="button" className="ml-2 text-accent" disabled={alerts.isFetching} onClick={() => alerts.refetch()}>
+          重试
+        </button>
+      </div>
+    )
+  }
   if (events.length === 0) {
     return (
       <div className="mt-1 py-6 text-center text-[11px] text-muted">暂无触发记录</div>

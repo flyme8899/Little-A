@@ -80,7 +80,6 @@ export function Review() {
     queryKey: QK.overviewMarket(asOf),
     queryFn: () => api.overviewMarket(asOf),
     staleTime: 5_000,
-    placeholderData: (prev) => prev,
   })
 
   // 历史报告
@@ -237,6 +236,11 @@ export function Review() {
   const dtDate = /^\d{4}-\d{2}-\d{2}$/.test(displayDate ?? '') ? displayDate : undefined
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const data = marketQuery.data
+  const emotion = viewing
+    ? viewing.emotion_label?.trim()
+      ? `情绪 ${viewing.emotion_label}${viewing.emotion_score == null ? '' : ' ' + viewing.emotion_score}`
+      : '历史情绪未知'
+    : data?.emotion ? `情绪 ${data.emotion.label}` : ''
   // 主区域显示的内容:viewing(查看历史)优先于 store 的生成 content,
   // 这样点历史报告不会覆盖后台生成中的流。
   const displayContent = viewing?.content ?? content
@@ -245,8 +249,9 @@ export function Review() {
     <>
       <PageHeader
         title="AI 复盘"
+        className={viewing ? 'flex-wrap' : undefined}
         titleExtra={<Sparkles className="h-4 w-4 text-accent" />}
-        subtitle={`${displayDate}${data?.emotion ? ` · 情绪 ${data.emotion.label}` : ''}`}
+        subtitle={`${displayDate}${emotion ? ` · ${emotion}` : ''}`}
         right={
           <div className="flex items-center gap-1">
             <button
