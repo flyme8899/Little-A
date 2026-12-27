@@ -712,6 +712,7 @@ class BacktestEngine:
         coverage_end: date | None = None,
         expected_generation: str | None = None,
         cancel_event: threading.Event | None = None,
+        share_asof_mode: str = "display_compat",
     ) -> MarketDataMatrix:
         """Load a matrix-native backtest directly from projected parquet batches."""
         if feature_plan.execution_backend != "matrix_native":
@@ -764,6 +765,7 @@ class BacktestEngine:
                         cache_profile.generation if cache_profile is not None else "request"
                     ),
                     source_generation=source_generation,
+                    share_asof_mode=share_asof_mode,
                     cancel_event=cancel_event,
                 )
                 self.assert_data_generation(asset_type, source_generation)

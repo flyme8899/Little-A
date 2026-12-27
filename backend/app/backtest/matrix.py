@@ -32,8 +32,6 @@ from app.backtest.liquidity import release_one_price_boards
 from app.backtest.minute_trigger import build_minute_exit_reference
 from app.backtest.numba_runtime import run_numba_parallel
 from app.market_time import CN_TZ, cn_now
-from app.services.memory_budget import estimate_matrix_bytes, reserve_memory
-from app.services.shared_work import SharedWork
 from app.price_limits import (
     LEGACY_MAIN_BOARD_ST_LIMIT,
     MAIN_BOARD_LIMIT,
@@ -42,6 +40,9 @@ from app.price_limits import (
     numpy_limit_price,
     write_numpy_price_limit_matrix,
 )
+from app.services.financial_versions import report_day
+from app.services.memory_budget import estimate_matrix_bytes, reserve_memory
+from app.services.shared_work import SharedWork
 from app.services.st_history_sync import (
     build_st_matrix,
     listing_dates_for_symbols,
@@ -70,7 +71,24 @@ _MATRIX_CACHE_VERSION = 1
 # 7: price_limit_pct / ST 过滤按 st_history 区间, 不再把当前名称套到每一天。
 # 8: 历史总股本严格按公告日 (缺 announce_date 的行不再回退 period_end), 旧缓存作废。
 # 9: 按分区解析 raw_close 统一 schema 并持久化 allow_close_fallback 与 raw_close_synthesized 元信息。
-_DIRECT_MATRIX_LOADER_VERSION = 9
+# 10: share_asof_mode (display_compat / strict_pit) 进入缓存键与 manifest,
+#     严格模式股本按 PIT 日矩阵计算且独立缓存 (Item 97 PR-1c)。
+_DIRECT_MATRIX_LOADER_VERSION = 10
+_SHARE_ASOF_MODES = ("display_compat", "strict_pit")
+
+
+def normalize_share_asof_mode(value: Any) -> str:
+    """校验股本生效口径；未知取值显式拒绝，绝不静默回退兼容模式。"""
+    text = "display_compat" if value is None else str(value).strip().lower()
+    if not text:
+        text = "display_compat"
+    if text not in _SHARE_ASOF_MODES:
+        raise ValueError(
+            f"share_asof_mode 仅支持 {', '.join(_SHARE_ASOF_MODES)}, 收到 {value!r}"
+        )
+    return text
+
+
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _SCORE_ASSET_CHUNK_SIZE = 256
@@ -86,6 +104,8 @@ _MATRIX_CACHE_BUILD_WORK = SharedWork(
 logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
 _warned_dropped_null_announce = False
+_warned_invalid_share_dates = False
+_warned_share_value_conflicts = False
 _WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
 
 
@@ -138,6 +158,33 @@ def _warn_empty_share_events_once(dropped_rows: int, dropped_symbols: int) -> No
         "历史总股本整段回退 instruments 当前值, 历史总市值/流通市值口径可能失真",
         dropped_rows,
         dropped_symbols,
+    )
+
+
+def _warn_invalid_share_dates_once(invalid_rows: int, invalid_symbols: int) -> None:
+    """一次性告警: 无法解析日期的股本行被隔离，不参与 PIT 可用日计算。"""
+    global _warned_invalid_share_dates
+    if _warned_invalid_share_dates:
+        return
+    _warned_invalid_share_dates = True
+    logger.warning(
+        "财务股本表隔离无法解析日期的行 %d 行 (涉及 %d 个标的)："
+        "这些行不参与 PIT 可用日计算, 请检查 period_end/announce_date 原始格式",
+        invalid_rows,
+        invalid_symbols,
+    )
+
+
+def _warn_share_value_conflicts_once(conflict_groups: int, samples: str) -> None:
+    """一次性告警: 同 (symbol, 可用日, 报告期) 多条不同股本值按确定性排序保留最大值。"""
+    global _warned_share_value_conflicts
+    if _warned_share_value_conflicts:
+        return
+    _warned_share_value_conflicts = True
+    logger.warning(
+        "财务股本表存在 %d 组同标的同可用日同报告期多条不同股本记录（按确定性排序保留最大值），示例: %s",
+        conflict_groups,
+        samples,
     )
 
 
@@ -534,6 +581,10 @@ class MarketDataMatrix:
     st_point_in_time: bool = False
     listing_dates: tuple[date | None, ...] | None = None
     trading_calendar: tuple[date, ...] | None = None
+    # 股本生效口径: display_compat 保留既有兼容语义 (首条公告前用最早已知值、
+    # 无记录回退 instruments 当前股本); strict_pit 只认当时已公告的 PIT 股本,
+    # 缺失/非有限值一律不放行且绝不回退 display_compat。
+    share_asof_mode: str = "display_compat"
     _valid_bars: ValidBarIndex | None = field(
         default=None,
         compare=False,
@@ -664,8 +715,14 @@ def build_market_data_matrix(
     *,
     field_columns: set[str] | frozenset[str] | None = None,
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> MarketDataMatrix:
     """Encode a long base panel into immutable ``time x asset`` arrays."""
+    if normalize_share_asof_mode(share_asof_mode) == "strict_pit":
+        raise ValueError(
+            "share_asof_mode=strict_pit 需要 parquet 财务股本历史的公告日 PIT 口径, "
+            "内存面板入口不支持; 请使用矩阵(parquet)回测入口"
+        )
     if panel.is_empty():
         raise ValueError("cannot build MarketDataMatrix from an empty panel")
 
@@ -943,6 +1000,7 @@ def load_market_data_matrix_from_parquet(
     source_generation: str | None = None,
     cancel_event: threading.Event | None = None,
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> MarketDataMatrix:
     """Load a daily market matrix, reusing a covering read-only mmap when possible.
 
@@ -967,6 +1025,7 @@ def load_market_data_matrix_from_parquet(
             source_generation=source_generation,
             cancel_event=cancel_event,
             allow_close_fallback=allow_close_fallback,
+            share_asof_mode=share_asof_mode,
         )
     except OSError as exc:
         logger.warning("matrix parquet scan failed (%s); retrying once", exc)
@@ -987,6 +1046,7 @@ def load_market_data_matrix_from_parquet(
             source_generation=source_generation,
             cancel_event=cancel_event,
             allow_close_fallback=allow_close_fallback,
+            share_asof_mode=share_asof_mode,
         )
 
 
@@ -1008,8 +1068,13 @@ def _load_market_data_matrix_from_parquet_once(
     source_generation: str | None = None,
     cancel_event: threading.Event | None = None,
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> MarketDataMatrix:
     _raise_if_matrix_cancelled(cancel_event)
+    share_asof_mode = normalize_share_asof_mode(share_asof_mode)
+    if share_asof_mode == "strict_pit":
+        # 严格模式的流通市值必须用真实不复权价, 不允许回退复权 close。
+        allow_close_fallback = False
     if start > end:
         raise ValueError("matrix parquet range start must not exceed end")
     root = Path(parquet_root)
@@ -1036,8 +1101,11 @@ def _load_market_data_matrix_from_parquet_once(
     )
     normalized_symbols = _normalize_symbol_request(symbols)
     instrument_fingerprint = _instrument_fingerprint(instruments).hex()
-    if "total_shares" in requested_fields or "total_shares" in build_fields:
-        # 财务股本文件更新后, 按日总股本矩阵必须重算。
+    if {"total_shares", "float_shares", "turnover_rate"} & (
+        requested_fields | build_fields
+    ):
+        # 财务股本文件更新后, 按日股本/换手率矩阵必须重算(含仅选流通市值或
+        # 仅选换手率、请求字段未含 total_shares 的情形)。
         instrument_fingerprint += ":" + _share_history_fingerprint(root)
     history_fingerprint = st_history_fingerprint(root.parent)
     inspect_start = effective_start if cache_root is None else build_start
@@ -1069,6 +1137,7 @@ def _load_market_data_matrix_from_parquet_once(
             cancel_event=cancel_event,
             raw_close_status=raw_close_status,
             allow_close_fallback=allow_close_fallback,
+            share_asof_mode=share_asof_mode,
         )
 
     cache_dir = Path(cache_root)
@@ -1096,6 +1165,7 @@ def _load_market_data_matrix_from_parquet_once(
         source_generation,
         history_fingerprint,
         allow_close_fallback=allow_close_fallback,
+        share_asof_mode=share_asof_mode,
     )
     if covering is not None:
         path, status = covering
@@ -1132,6 +1202,7 @@ def _load_market_data_matrix_from_parquet_once(
         source_generation,
         history_fingerprint,
         allow_close_fallback=allow_close_fallback,
+        share_asof_mode=share_asof_mode,
     )
     if (cache_path / "manifest.json").exists():
         market = _load_market_data_matrix_cache(cache_path, cache_status="exact")
@@ -1163,6 +1234,7 @@ def _load_market_data_matrix_from_parquet_once(
             cancel_event=cancel_event,
             raw_close_status=raw_close_status,
             allow_close_fallback=allow_close_fallback,
+            share_asof_mode=share_asof_mode,
         )
 
     for attempt in range(2):
@@ -1243,12 +1315,16 @@ def _resolve_matrix_storage_fields(
     instruments: pl.DataFrame | None,
     *,
     raw_close_status: str = "numeric",
+    share_asof_mode: str = "display_compat",
 ) -> tuple[list[str], list[str], list[str]]:
+    strict = normalize_share_asof_mode(share_asof_mode) == "strict_pit"
+    pit_share_fields = {"total_shares", "float_shares", "turnover_rate"}
     available = set(dataset.schema.names)
     parquet_fields = sorted(
         name
         for name in wanted_fields
         if name != "price_limit_pct"
+        and not (strict and name in pit_share_fields)
         and not (name == "raw_close" and raw_close_status != "numeric")
         and name in available
         and _arrow_numeric(dataset.schema.field(name).type)
@@ -1262,15 +1338,26 @@ def _resolve_matrix_storage_fields(
         and name in instrument_columns
         and name not in parquet_fields
     }
+    if strict:
+        # strict_pit: 股本与换手率一律由公告日 PIT 股本源重算, 不信任 enriched
+        # 里旧的 turnover_rate / 当前股本广播列。
+        if "total_shares" in wanted_fields:
+            vector_fields.discard("total_shares")
+            matrix_fields.add("total_shares")
+        if "float_shares" in wanted_fields or "turnover_rate" in wanted_fields:
+            vector_fields.discard("float_shares")
+            matrix_fields.add("float_shares")
+        if "turnover_rate" in wanted_fields:
+            matrix_fields.add("turnover_rate")
     # 总股本随增发/送转变化。留在 vector_fields 会把 instruments 的当前股本
     # 广播到每个交易日, 市值过滤就带上了未来股本。改成整段时间轴上的矩阵,
     # 由 _instrument_axis_values 按公告日向前填充。
-    if "total_shares" in vector_fields:
+    if "total_shares" in vector_fields and not strict:
         vector_fields.remove("total_shares")
         matrix_fields.add("total_shares")
     if "raw_close" in wanted_fields:
         matrix_fields.add("raw_close")
-    if "turnover_rate" in wanted_fields:
+    if "turnover_rate" in wanted_fields and not strict:
         matrix_fields.add("turnover_rate")
         if "turnover_rate" not in parquet_fields and "float_shares" in instrument_columns:
             vector_fields.add("float_shares")
@@ -1297,8 +1384,11 @@ def _build_market_data_matrix_from_dataset(
     cancel_event: threading.Event | None = None,
     raw_close_status: str = "numeric",
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> MarketDataMatrix:
     _raise_if_matrix_cancelled(cancel_event)
+    share_asof_mode = normalize_share_asof_mode(share_asof_mode)
+    strict_shares = share_asof_mode == "strict_pit"
     filter_expr = _matrix_filter_expression(start, end, symbols)
     actual_dates, actual_symbols = _collect_parquet_axes(
         dataset,
@@ -1313,6 +1403,7 @@ def _build_market_data_matrix_from_dataset(
         wanted_fields,
         instruments,
         raw_close_status=raw_close_status,
+        share_asof_mode=share_asof_mode,
     )
     shape = (len(actual_dates), len(actual_symbols))
     estimated_bytes = estimate_matrix_bytes(
@@ -1348,7 +1439,9 @@ def _build_market_data_matrix_from_dataset(
         )
         _raise_if_matrix_cancelled(cancel_event)
         share_history = (
-            _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
+            _load_matrix_share_history(root, strict=strict_shares)
+            if {"total_shares", "float_shares", "turnover_rate"} & wanted_fields
+            else None
         )
         derived = _populate_matrix_derived_arrays(
             actual_symbols,
@@ -1365,6 +1458,7 @@ def _build_market_data_matrix_from_dataset(
             trading_calendar=_local_trading_calendar(root),
             raw_close_status=raw_close_status,
             allow_close_fallback=allow_close_fallback,
+            share_asof_mode=share_asof_mode,
         )
         names = derived.names
         latest_limits = derived.latest_limits
@@ -1444,6 +1538,7 @@ def _build_market_data_matrix_from_dataset(
             st_point_in_time=derived.st_point_in_time,
             listing_dates=derived.listing_dates,
             trading_calendar=derived.trading_calendar,
+            share_asof_mode=share_asof_mode,
         )
 
 
@@ -1466,8 +1561,11 @@ def _build_market_data_matrix_cache_from_dataset(
     cancel_event: threading.Event | None = None,
     raw_close_status: str = "numeric",
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> None:
     _raise_if_matrix_cancelled(cancel_event)
+    share_asof_mode = normalize_share_asof_mode(share_asof_mode)
+    strict_shares = share_asof_mode == "strict_pit"
     build_started = time.perf_counter()
     timing_ms: dict[str, float] = {}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1499,6 +1597,7 @@ def _build_market_data_matrix_cache_from_dataset(
             wanted_fields,
             instruments,
             raw_close_status=raw_close_status,
+            share_asof_mode=share_asof_mode,
         )
         shape = (len(actual_dates), len(actual_symbols))
         array_specs, field_specs, total_bytes = _matrix_binary_layout(
@@ -1544,7 +1643,9 @@ def _build_market_data_matrix_cache_from_dataset(
             stage_started = time.perf_counter()
             _mask_unseen_staging_core(arrays, fields, parquet_fields, seen)
             share_history = (
-                _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
+                _load_matrix_share_history(root, strict=strict_shares)
+                if {"total_shares", "float_shares", "turnover_rate"} & wanted_fields
+                else None
             )
             derived = _populate_matrix_derived_arrays(
                 actual_symbols,
@@ -1561,6 +1662,7 @@ def _build_market_data_matrix_cache_from_dataset(
                 trading_calendar=_local_trading_calendar(root),
                 raw_close_status=raw_close_status,
                 allow_close_fallback=allow_close_fallback,
+                share_asof_mode=share_asof_mode,
             )
             names = derived.names
             latest_limits = derived.latest_limits
@@ -1644,6 +1746,7 @@ def _build_market_data_matrix_cache_from_dataset(
             "arrays": array_specs,
             "fields": field_specs,
             "allow_close_fallback": bool(allow_close_fallback),
+            "share_asof_mode": share_asof_mode,
             "raw_close_synthesized": bool(derived.raw_close_synthesized),
             "st_point_in_time": derived.st_point_in_time,
             "st_history_fingerprint": st_history_fingerprint(root.parent),
@@ -1864,9 +1967,19 @@ def _populate_matrix_derived_arrays(
     trading_calendar: tuple[date, ...] | None = None,
     raw_close_status: str = "missing",
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> _MatrixDerived:
+    strict = normalize_share_asof_mode(share_asof_mode) == "strict_pit"
     instrument_wanted = set(wanted_fields)
-    if "turnover_rate" in wanted_fields and "turnover_rate" not in fields:
+    if strict:
+        # 严格模式: 总股本 / 流通股本即使不进最终输出, 只要换手率被请求,
+        # 也需要从公告日 PIT 股本历史生成日矩阵作为输入。
+        for name in ("total_shares", "float_shares"):
+            if name in fields or name in wanted_fields:
+                instrument_wanted.add(name)
+        if "turnover_rate" in wanted_fields:
+            instrument_wanted.add("float_shares")
+    elif "turnover_rate" in wanted_fields and "turnover_rate" not in fields:
         instrument_wanted.add("float_shares")
     share_out = fields.get("total_shares")
     if (
@@ -1875,6 +1988,13 @@ def _populate_matrix_derived_arrays(
         or share_out.shape != seen.shape
     ):
         share_out = None
+    float_out = fields.get("float_shares")
+    if (
+        float_out is None
+        or float_out.ndim != 2
+        or float_out.shape != seen.shape
+    ):
+        float_out = None
     names, instrument_fields, latest_limits = _instrument_axis_values(
         actual_symbols,
         instrument_wanted,
@@ -1883,6 +2003,8 @@ def _populate_matrix_derived_arrays(
         trading_dates=trading_dates,
         share_history=share_history,
         total_shares_out=share_out,
+        float_shares_out=float_out,
+        strict=strict,
     )
     for name, values in instrument_fields.items():
         # 按日总股本直接写进预分配矩阵, 避免再复制一整块 time × asset。
@@ -1912,6 +2034,10 @@ def _populate_matrix_derived_arrays(
     if "turnover_rate" in wanted_fields and "turnover_rate" not in parquet_fields:
         float_shares = fields.get("float_shares")
         if float_shares is None:
+            if strict:
+                raise ValueError(
+                    "strict_pit turnover_rate requires point-in-time float_shares"
+                )
             # 非股票资产 (etf/index) 无股本数据: instruments 无 float_shares 列,
             # 也无法从 parquet 读到 turnover_rate (数据源不提供, ETF 无换手率口径)。
             # 此时矩阵中该字段保持全 NaN 列 (matrix_fields 已占位), 与运行期
@@ -2060,7 +2186,9 @@ def _matrix_disk_cache_path(
     st_history_token: str,
     *,
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> Path:
+    normalized_mode = normalize_share_asof_mode(share_asof_mode)
     payload = {
         "version": _DIRECT_MATRIX_LOADER_VERSION,
         "parquet_root": str(parquet_root.resolve()),
@@ -2074,6 +2202,7 @@ def _matrix_disk_cache_path(
         "source_generation": source_generation,
         "st_history_fingerprint": st_history_token,
         "allow_close_fallback": bool(allow_close_fallback),
+        "share_asof_mode": normalized_mode,
     }
     digest = hashlib.blake2b(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -2184,7 +2313,9 @@ def _find_covering_matrix_cache(
     st_history_token: str,
     *,
     allow_close_fallback: bool = True,
+    share_asof_mode: str = "display_compat",
 ) -> tuple[Path, str] | None:
+    normalized_mode = normalize_share_asof_mode(share_asof_mode)
     matches: list[tuple[int, int, Path, str]] = []
     for path in root.glob(f"v{_DIRECT_MATRIX_LOADER_VERSION}-*"):
         manifest_path = path / "manifest.json"
@@ -2195,6 +2326,8 @@ def _find_covering_matrix_cache(
             if int(manifest.get("version", -1)) != _DIRECT_MATRIX_LOADER_VERSION:
                 continue
             if bool(manifest.get("allow_close_fallback", True)) != bool(allow_close_fallback):
+                continue
+            if str(manifest.get("share_asof_mode", "display_compat")) != normalized_mode:
                 continue
             if manifest.get("parquet_root") != str(parquet_root.resolve()):
                 continue
@@ -2357,6 +2490,7 @@ def _load_market_data_matrix_cache(
         st_point_in_time=st_point_in_time,
         listing_dates=listing_dates,
         trading_calendar=trading_calendar,
+        share_asof_mode=str(manifest.get("share_asof_mode", "display_compat")),
     )
 
 
@@ -2449,6 +2583,7 @@ def _slice_and_project_market_data_matrix(
         st_point_in_time=sliced.st_point_in_time,
         listing_dates=sliced.listing_dates,
         trading_calendar=sliced.trading_calendar,
+        share_asof_mode=sliced.share_asof_mode,
     )
 
 
@@ -2729,37 +2864,172 @@ def _share_history_fingerprint(parquet_root: Path) -> str:
     return f"{stat.st_size}:{stat.st_mtime_ns}"
 
 
-def _load_matrix_share_history(parquet_root: Path) -> pl.DataFrame | None:
+def _load_matrix_share_history(
+    parquet_root: Path,
+    *,
+    strict: bool = False,
+) -> pl.DataFrame | None:
     """读取财务股本里按日总股本要用的列。未同步时返回 None, 不告警。
 
     严格按公告日生效 (CONTRIBUTING §3.4): 整列缺 ``announce_date`` 时历史不可用,
     返回 None 走 instruments 当前股本回退, 并只告警一次。
+
+    ``strict=True`` (strict_pit) 额外读取 ``float_shares`` 并把缺失公告日/关键列
+    视为不可用 (返回 None, 调用方保持 NaN, 绝不回退 instruments 当前值)。
     """
     path = _share_history_path(parquet_root)
     if not path.exists():
         return None
     try:
         schema_names = set(pl.scan_parquet(path).collect_schema().names())
-        if not {"symbol", "period_end", "total_shares"} <= schema_names:
-            logger.warning("matrix share history missing total_shares columns: %s", path)
+        required = {"symbol", "period_end"}
+        if strict:
+            required |= {"total_shares", "float_shares"} & schema_names
+        else:
+            required |= {"total_shares"}
+        if not required <= schema_names:
+            logger.warning("matrix share history missing required columns %s: %s", sorted(required - schema_names), path)
             return None
         if "announce_date" not in schema_names:
             _warn_missing_announce_date_once()
             return None
-        columns = ["symbol", "period_end", "total_shares", "announce_date"]
+        value_columns = ["total_shares"]
+        if strict and "float_shares" in schema_names:
+            value_columns.append("float_shares")
+        if strict and "total_shares" not in schema_names:
+            value_columns.remove("total_shares")
+        columns = ["symbol", "period_end", *value_columns, "announce_date"]
         return pl.read_parquet(path, columns=columns)
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         logger.warning("matrix share history unreadable %s: %s", path, exc)
         return None
 
 
-def _share_date_expr(column: str, schema: Mapping[str, pl.DataType]) -> pl.Expr:
-    dtype = schema[column]
-    if dtype in (pl.Utf8, pl.String):
-        return pl.col(column).str.slice(0, 10).str.to_date(strict=False)
-    if isinstance(dtype, pl.Datetime):
-        return pl.col(column).dt.date()
-    return pl.col(column).cast(pl.Date, strict=False)
+def _share_date_expr(
+    column: str,
+    schema: Mapping[str, pl.DataType] | None = None,
+) -> pl.Expr:
+    """复用 financial_versions.report_day 解析股本日期列。
+
+    同时兼容 Date / Datetime / ``YYYY-MM-DD`` / 紧凑 ``YYYYMMDD`` / ``20240420.0``
+    等格式，避免紧凑字符串在 ``str.slice(0, 10)`` 下触发 ComputeError 或整列 null。
+    无法解析的行由 ``_share_events`` 显式告警并隔离，不参与 PIT 可用日计算。
+    """
+    del schema
+    return report_day(column)
+
+
+def _share_events(
+    history: pl.DataFrame,
+    symbols: Sequence[str],
+    value_column: str,
+) -> pl.DataFrame | None:
+    """按可用日与报告期单调性压缩股本源事件。
+
+    规则：
+    1. 可用日 = max(period_end, announce_date)；缺公告日（或空串）的行丢弃，
+       无法解析日期的行显式告警并隔离。
+    2. 同一 (symbol, 可用日, 报告期) 多条公告保留最后一条（合法修订）。
+    3. 报告期必须单调不降：任何新可用日出现的旧报告期都不得把已经生效的
+       更新报告期拨回（先按 symbol 取累计最大报告期，再只保留等于最大值的行）。
+    """
+    if history.is_empty() or not {"symbol", "period_end", value_column} <= set(history.columns):
+        return None
+    if "announce_date" not in history.columns:
+        _warn_missing_announce_date_once()
+        return None
+    period = _share_date_expr("period_end")
+    announce = _share_date_expr("announce_date")
+    available = pl.max_horizontal(period, announce)
+    projected = history.select(
+        pl.col("symbol").cast(pl.Utf8).alias("symbol"),
+        available.alias("_available"),
+        period.alias("_period_end"),
+        pl.col(value_column).cast(pl.Float64, strict=False).alias("_share_value"),
+        announce.alias("_announce_date"),
+        pl.col("period_end").cast(pl.String).str.strip_chars().alias("_period_raw"),
+        pl.col("announce_date").cast(pl.String).str.strip_chars().alias("_announce_raw"),
+    )
+    requested = projected.filter(
+        pl.col("symbol").is_not_null() & pl.col("symbol").is_in(list(symbols))
+    )
+    invalid = requested.filter(
+        (
+            pl.col("_period_end").is_null()
+            & pl.col("_period_raw").is_not_null()
+            & (pl.col("_period_raw") != "")
+        )
+        | (
+            pl.col("_announce_date").is_null()
+            & pl.col("_announce_raw").is_not_null()
+            & (pl.col("_announce_raw") != "")
+        )
+    )
+    if invalid.height > 0:
+        _warn_invalid_share_dates_once(
+            invalid.height,
+            invalid.get_column("symbol").n_unique(),
+        )
+    dropped = requested.filter(
+        pl.col("_announce_date").is_null()
+        & (
+            pl.col("_announce_raw").is_null()
+            | (pl.col("_announce_raw") == "")
+        )
+    )
+    dropped_rows = dropped.height
+    dropped_symbols = dropped.get_column("symbol").n_unique()
+    if dropped_rows > 0:
+        _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
+    valid_source = requested.filter(
+        pl.col("_announce_date").is_not_null()
+        & pl.col("_period_end").is_not_null()
+        & pl.col("_available").is_not_null()
+        & pl.col("_share_value").is_not_null()
+        & (pl.col("_share_value") > 0)
+        & pl.col("_share_value").is_finite()
+    )
+    conflicts = (
+        valid_source
+        .group_by(["symbol", "_available", "_period_end"])
+        .agg(pl.col("_share_value").n_unique().alias("_distinct_values"))
+        .filter(pl.col("_distinct_values") > 1)
+        .sort(["symbol", "_available", "_period_end"])
+    )
+    if not conflicts.is_empty():
+        samples = [
+            f"{row['symbol']}@{row['_period_end']}(可用日 {row['_available']}): {row['_distinct_values']} 个不同值"
+            for row in conflicts.head(5).iter_rows(named=True)
+        ]
+        _warn_share_value_conflicts_once(conflicts.height, "; ".join(samples))
+    events = (
+        requested.filter(
+            pl.col("_announce_date").is_not_null()
+            & pl.col("_period_end").is_not_null()
+            & pl.col("_available").is_not_null()
+            & pl.col("_share_value").is_not_null()
+            & (pl.col("_share_value") > 0)
+            & pl.col("_share_value").is_finite()
+        )
+        .sort(["symbol", "_available", "_period_end", "_share_value"])
+        .unique(subset=["symbol", "_available", "_period_end"], keep="last")
+        .with_columns(
+            pl.col("_period_end").dt.epoch("d").cast(pl.Int32).alias("_period_ord")
+        )
+        .sort(["symbol", "_available", "_period_ord", "_share_value"])
+        .with_columns(
+            pl.col("_period_ord").cum_max().over("symbol").alias("_period_max")
+        )
+        .filter(pl.col("_period_ord") == pl.col("_period_max"))
+        .unique(subset=["symbol", "_available"], keep="last")
+        .with_columns(pl.col("_available").dt.epoch("d").cast(pl.Int32).alias("_ord"))
+        .select("symbol", "_ord", pl.col("_share_value").alias(value_column))
+        .sort(["symbol", "_ord"])
+    )
+    if events.is_empty():
+        _warn_empty_share_events_once(dropped_rows, dropped_symbols)
+        return None
+    return events
 
 
 def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.DataFrame | None:
@@ -2773,47 +3043,7 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
     注意: 丢弃缺公告日的早期行会把首条有效记录后移, 从而拉长
     「早于首条有效记录用最早已知值」的前向回填窗口。
     """
-    if history.is_empty() or not {"symbol", "period_end", "total_shares"} <= set(history.columns):
-        return None
-    if "announce_date" not in history.columns:
-        _warn_missing_announce_date_once()
-        return None
-    schema = history.schema
-    period = _share_date_expr("period_end", schema)
-    announce = _share_date_expr("announce_date", schema)
-    available = pl.max_horizontal(period, announce)
-    projected = history.select(
-        pl.col("symbol").cast(pl.Utf8).alias("symbol"),
-        available.alias("_available"),
-        period.alias("_period_end"),
-        pl.col("total_shares").cast(pl.Float64, strict=False).alias("total_shares"),
-        announce.alias("_announce_date"),
-    )
-    requested = projected.filter(
-        pl.col("symbol").is_not_null() & pl.col("symbol").is_in(list(symbols))
-    )
-    dropped = requested.filter(pl.col("_announce_date").is_null())
-    dropped_rows = dropped.height
-    dropped_symbols = dropped.get_column("symbol").n_unique()
-    if dropped_rows > 0:
-        _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
-    events = (
-        requested.filter(
-            pl.col("_announce_date").is_not_null()
-            & pl.col("_available").is_not_null()
-            & pl.col("total_shares").is_not_null()
-            & (pl.col("total_shares") > 0)
-        )
-        .sort(["symbol", "_available", "_period_end"])
-        .unique(subset=["symbol", "_available"], keep="last")
-        .with_columns(pl.col("_available").dt.epoch("d").cast(pl.Int32).alias("_ord"))
-        .select("symbol", "_ord", "total_shares")
-        .sort(["symbol", "_ord"])
-    )
-    if events.is_empty():
-        _warn_empty_share_events_once(dropped_rows, dropped_symbols)
-        return None
-    return events
+    return _share_events(history, symbols, "total_shares")
 
 
 def _forward_fill_share_column(column: np.ndarray, start: int) -> None:
@@ -2830,6 +3060,9 @@ def _write_asof_total_shares(
     trading_dates: Sequence[date],
     history: pl.DataFrame,
     fallback: np.ndarray,
+    *,
+    value_column: str = "total_shares",
+    strict: bool = False,
 ) -> bool:
     """把当时已知的总股本前向填充进 ``out`` (time × asset)。
 
@@ -2844,8 +3077,12 @@ def _write_asof_total_shares(
     注意: 缺公告日被丢弃的早期行会把首条有效记录后移, 拉长
     「早于首条有效记录用最早已知值」的回填窗口, 最早已知值可能来自更晚的报告期。
     """
-    events = _total_share_events(history, symbols)
+    events = _share_events(history, symbols, value_column)
     if events is None:
+        if strict:
+            # 严格模式: 源不可用时不回退 instruments 当前股本, 全部留 NaN。
+            out.fill(np.nan)
+            return True
         return False
     epoch = date(1970, 1, 1)
     date_ords = np.asarray(
@@ -2853,10 +3090,15 @@ def _write_asof_total_shares(
         dtype=np.int32,
     )
     symbol_to_id = {symbol: index for index, symbol in enumerate(symbols)}
-    out[:] = fallback.reshape(1, -1)
+    if strict:
+        # 严格模式: 早于首条已公告记录的交易日没有可见股本, 保持 NaN,
+        # 既不回填最早已知值, 也不回退 instruments 当前值。
+        out.fill(np.nan)
+    else:
+        out[:] = fallback.reshape(1, -1)
     grouped = events.group_by("symbol", maintain_order=True).agg(
         pl.col("_ord"),
-        pl.col("total_shares"),
+        pl.col(value_column),
     )
     for symbol, ords, shares in grouped.iter_rows():
         asset_id = symbol_to_id.get(str(symbol))
@@ -2873,7 +3115,10 @@ def _write_asof_total_shares(
         positions = np.searchsorted(date_ords, ord_values, side="left")
         in_window = positions < date_ords.size
         if not np.any(in_window):
-            column[:] = share_values[0]
+            if strict:
+                column[:] = np.nan
+            else:
+                column[:] = share_values[0]
             continue
         column[:] = np.nan
         in_pos = positions[in_window]
@@ -2881,7 +3126,7 @@ def _write_asof_total_shares(
         for pos, value in zip(in_pos, in_shares, strict=True):
             column[int(pos)] = value
         first_idx = int(in_pos[0])
-        if first_idx > 0:
+        if not strict and first_idx > 0:
             column[:first_idx] = share_values[0]
         _forward_fill_share_column(column, first_idx)
     return True
@@ -2896,6 +3141,8 @@ def _instrument_axis_values(
     trading_dates: Sequence[date] | None = None,
     share_history: pl.DataFrame | None = None,
     total_shares_out: np.ndarray | None = None,
+    float_shares_out: np.ndarray | None = None,
+    strict: bool = False,
 ) -> tuple[list[str], dict[str, np.ndarray], dict[str, np.ndarray]]:
     names = [""] * len(symbols)
     fields: dict[str, np.ndarray] = {}
@@ -2903,17 +3150,25 @@ def _instrument_axis_values(
         "limit_up": np.full(len(symbols), np.nan, dtype=np.float32),
         "limit_down": np.full(len(symbols), np.nan, dtype=np.float32),
     }
-    if instruments is None or instruments.is_empty() or "symbol" not in instruments.columns:
+    instrument_columns = set(instruments.columns) if instruments is not None else set()
+    has_instruments = (
+        instruments is not None
+        and not instruments.is_empty()
+        and "symbol" in instrument_columns
+    )
+    if not has_instruments and not strict:
         return names, fields, limits
 
-    by_symbol = {
-        str(row["symbol"]): row
-        for row in instruments.unique(subset=["symbol"]).iter_rows(named=True)
-    }
+    by_symbol: dict[str, Any] = {}
+    if has_instruments:
+        by_symbol = {
+            str(row["symbol"]): row
+            for row in instruments.unique(subset=["symbol"]).iter_rows(named=True)
+        }
     numeric_fields = [
         name
         for name in sorted(wanted_fields)
-        if name in instruments.columns and instruments[name].dtype.is_numeric()
+        if name in instrument_columns and instruments[name].dtype.is_numeric()
     ]
     vectors = {
         name: np.full(len(symbols), np.nan, dtype=np.float32)
@@ -2933,44 +3188,76 @@ def _instrument_axis_values(
             if value is not None:
                 target[asset_id] = np.float32(value)
 
-    share_matrix: np.ndarray | None = None
-    if (
-        "total_shares" in vectors
-        and trading_dates is not None
-        and share_history is not None
-        and not share_history.is_empty()
-    ):
-        if len(trading_dates) != time_count:
-            logger.warning(
-                "share history date axis %s does not match matrix rows %s",
-                len(trading_dates),
-                time_count,
-            )
-        else:
-            target = total_shares_out
-            if (
-                target is None
-                or target.shape != (time_count, len(symbols))
-                or target.dtype != np.float32
-            ):
-                target = np.empty((time_count, len(symbols)), dtype=np.float32)
+    share_matrices: dict[str, np.ndarray] = {}
+
+    def _share_target(existing: np.ndarray | None) -> np.ndarray:
+        if (
+            existing is not None
+            and existing.shape == (time_count, len(symbols))
+            and existing.dtype == np.float32
+        ):
+            return existing
+        target = np.empty((time_count, len(symbols)), dtype=np.float32)
+        target.fill(np.nan)
+        return target
+
+    if trading_dates is not None and len(trading_dates) != time_count:
+        logger.warning(
+            "share history date axis %s does not match matrix rows %s",
+            len(trading_dates),
+            time_count,
+        )
+    dates_usable = trading_dates is not None and len(trading_dates) == time_count
+    share_columns = ("total_shares", "float_shares") if strict else ("total_shares",)
+    if strict:
+        for name in share_columns:
+            if name in wanted_fields and name not in vectors:
+                vectors[name] = np.full(len(symbols), np.nan, dtype=np.float32)
+    for column in share_columns:
+        if column not in vectors:
+            continue
+        existing = total_shares_out if column == "total_shares" else float_shares_out
+        history_available = (
+            dates_usable
+            and share_history is not None
+            and not share_history.is_empty()
+        )
+        if strict:
+            # 严格模式绝不把 instruments 当前股本广播到历史交易日: 一律走
+            # 公告日 PIT 日矩阵; 股本历史不可用时保持 NaN (fail-closed)。
+            target = _share_target(existing)
+            if history_available:
+                _write_asof_total_shares(
+                    target,
+                    symbols,
+                    trading_dates,
+                    share_history,
+                    vectors[column],
+                    value_column=column,
+                    strict=True,
+                )
+            else:
+                target.fill(np.nan)
+            vectors.pop(column)
+            share_matrices[column] = target
+        elif history_available:
+            target = _share_target(existing)
             if _write_asof_total_shares(
                 target,
                 symbols,
                 trading_dates,
                 share_history,
-                vectors["total_shares"],
+                vectors[column],
             ):
-                vectors.pop("total_shares")
-                share_matrix = target
+                vectors.pop(column)
+                share_matrices[column] = target
 
     shape = (1, len(symbols))
     fields.update({
         name: np.broadcast_to(values.reshape(shape), (time_count, len(symbols)))
         for name, values in vectors.items()
     })
-    if share_matrix is not None:
-        fields["total_shares"] = share_matrix
+    fields.update(share_matrices)
     return names, fields, limits
 
 
@@ -3347,6 +3634,7 @@ def slice_market_data_matrix(market: MarketDataMatrix, start: int, stop: int) ->
         st_point_in_time=market.st_point_in_time,
         listing_dates=market.listing_dates,
         trading_calendar=market.trading_calendar,
+        share_asof_mode=market.share_asof_mode,
     )
     _make_read_only(
         result.timestamps,
@@ -4538,7 +4826,8 @@ def build_basic_filter_mask(
             config,
             allow_close_fallback=allow_close_fallback,
         ),
-        key_parts=cache.market_token(market),
+        key_parts=cache.market_token(market)
+        + (str(getattr(market, "share_asof_mode", "display_compat")),),
     )
 
 
@@ -4551,6 +4840,11 @@ def _build_basic_filter_mask_uncached(
     if not config or not config.get("enabled", True):
         return np.ones(market.shape, dtype=bool)
 
+    strict = str(getattr(market, "share_asof_mode", "display_compat")) == "strict_pit"
+    if strict:
+        # 严格模式: raw_close 不回退复权 close; 缺 raw_close 时价格全 NaN,
+        # 由逐格有效性过滤把受影响股日全部剔除 (fail-closed)。
+        allow_close_fallback = False
     mask = np.ones(market.shape, dtype=bool)
     close = market.close
     # 价格带和总市值用当日不复权收盘。market.close 是前复权价, 除权后会把
@@ -4560,6 +4854,10 @@ def _build_basic_filter_mask_uncached(
         or config.get("price_max") is not None
         or config.get("market_cap_min") is not None
         or config.get("market_cap_max") is not None
+        or (strict and (
+            config.get("float_cap_min") is not None
+            or config.get("float_cap_max") is not None
+        ))
     )
     has_real_raw_close = (
         "raw_close" in market.fields
@@ -4574,24 +4872,44 @@ def _build_basic_filter_mask_uncached(
     else:
         price = np.full(market.shape, np.nan, dtype=np.float32)
 
-    if config.get("price_min") is not None:
-        mask &= price >= float(config["price_min"])
-    if config.get("price_max") is not None:
-        mask &= price <= float(config["price_max"])
+    if strict:
+        _apply_bound_strict(mask, price, config, "price")
+    else:
+        if config.get("price_min") is not None:
+            mask &= price >= float(config["price_min"])
+        if config.get("price_max") is not None:
+            mask &= price <= float(config["price_max"])
 
     total_shares = _optional_field(market, "total_shares")
-    if (
-        not has_real_raw_close
-        and not allow_close_fallback
-        and (config.get("market_cap_min") is not None or config.get("market_cap_max") is not None)
-        and np.isfinite(total_shares).any()
-    ):
-        mask &= False
+    float_shares = _optional_field(market, "float_shares")
+    if strict:
+        # 逐格有效性过滤: 缺列/全空/非有限值不参与「整块 any()」式短路,
+        # 每个启用 bound 都要求该格数值有限且落在区间内。
+        with np.errstate(invalid="ignore", over="ignore"):
+            market_cap = price * total_shares
+            float_cap = price * float_shares
+        _apply_bound_strict(mask, market_cap, config, "market_cap")
+        _apply_bound_strict(mask, float_cap, config, "float_cap")
+        _apply_bound_strict(mask, _optional_field(market, "amount"), config, "amount")
+        _apply_bound_strict(
+            mask,
+            _optional_field(market, "turnover_rate"),
+            config,
+            "turnover",
+        )
     else:
-        _apply_bound(mask, price * total_shares, config, "market_cap")
-    _apply_bound(mask, close * _optional_field(market, "float_shares"), config, "float_cap")
-    _apply_bound(mask, _required_field_for_bound(market, config, "amount"), config, "amount")
-    _apply_bound(mask, _optional_field(market, "turnover_rate"), config, "turnover")
+        if (
+            not has_real_raw_close
+            and not allow_close_fallback
+            and (config.get("market_cap_min") is not None or config.get("market_cap_max") is not None)
+            and np.isfinite(total_shares).any()
+        ):
+            mask &= False
+        else:
+            _apply_bound(mask, price * total_shares, config, "market_cap")
+        _apply_bound(mask, close * float_shares, config, "float_cap")
+        _apply_bound(mask, _required_field_for_bound(market, config, "amount"), config, "amount")
+        _apply_bound(mask, _optional_field(market, "turnover_rate"), config, "turnover")
 
     if config.get("exclude_st"):
         mask &= _st_exclusion_rows(market)
@@ -5318,6 +5636,26 @@ def _apply_bound(mask: np.ndarray, values: np.ndarray, config: dict, prefix: str
         mask &= values >= float(minimum)
     if maximum is not None and np.isfinite(values).any():
         mask &= values <= float(maximum)
+
+
+def _apply_bound_strict(
+    mask: np.ndarray,
+    values: np.ndarray,
+    config: dict,
+    prefix: str,
+) -> None:
+    """严格模式逐格过滤: 非有限值(含缺列/全空)一律不得放行。"""
+    minimum = config.get(f"{prefix}_min")
+    maximum = config.get(f"{prefix}_max")
+    if minimum is None and maximum is None:
+        return
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(values)
+        if minimum is not None:
+            valid &= values >= float(minimum)
+        if maximum is not None:
+            valid &= values <= float(maximum)
+    mask &= valid
 
 
 def _symbol_in_boards(symbol: str, boards: list[str]) -> bool:
