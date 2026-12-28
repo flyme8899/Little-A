@@ -5,7 +5,7 @@
  * - clear-draft：本地草案清理边界说明（护栏 1），仅清本地表单
  * 纯展示/受控组件：不直接发任何网络请求、不读写 localStorage。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, ShieldCheck, X } from 'lucide-react'
 import { Modal } from '@/components/Modal'
 import { cn } from '@/lib/cn'
@@ -18,7 +18,7 @@ import {
   type PriceAnomalyResult,
 } from '@/lib/paperPlanGuard'
 
-export type PlanGuardModalKind = 'submit-order' | 'auto-rule' | 'cancel-order' | 'delete-rule' | 'clear-draft'
+export type PlanGuardModalKind = 'submit-order' | 'auto-rule' | 'cancel-order' | 'delete-rule' | 'clear-draft' | 'freeze-account'
 
 export interface PlanGuardModalProps {
   kind: PlanGuardModalKind
@@ -30,6 +30,9 @@ export interface PlanGuardModalProps {
   side?: 'buy' | 'sell'
   orderType?: 'market' | 'next_open' | 'close'
   priceCheck?: PriceAnomalyResult | null
+  /** 非阻断预估提醒（P2-3 金额折算等） */
+  warnings?: string[]
+  confirmLabel?: string
   auditEntries?: PaperPlanAuditEntry[]
   onConfirm: (basisNote: string) => void
   onCancel: () => void
@@ -44,6 +47,7 @@ const CONFIRM_LABEL: Record<PlanGuardModalKind, string> = {
   'cancel-order': '确认撤销订单',
   'delete-rule': '确认删除规则',
   'clear-draft': '仅清空本地草案',
+  'freeze-account': '确认执行',
 }
 
 export function PlanGuardModal({
@@ -56,6 +60,8 @@ export function PlanGuardModal({
   side = 'buy',
   orderType = 'market',
   priceCheck,
+  warnings = [],
+  confirmLabel,
   auditEntries = [],
   onConfirm,
   onCancel,
@@ -63,11 +69,26 @@ export function PlanGuardModal({
 }: PlanGuardModalProps) {
   const [ackAbnormal, setAckAbnormal] = useState(false)
   const [basisNote, setBasisNote] = useState('')
+  // P2-1 同步提交锁：同帧双击在 setState 重渲染前即拦截第二次点击
+  const submittingRef = useRef(false)
+  const [confirming, setConfirming] = useState(false)
+
+  useEffect(() => {
+    submittingRef.current = false
+    setConfirming(false)
+  }, [kind, title, subjectLabel])
 
   const isSubmitLike = kind === 'submit-order' || kind === 'auto-rule'
   const abnormal = !!priceCheck?.abnormal
-  const confirmDisabled = abnormal && (!ackAbnormal || basisNote.trim().length === 0)
+  const confirmDisabled = (abnormal && (!ackAbnormal || basisNote.trim().length === 0)) || confirming
   const assumptions = isSubmitLike ? buildFeeFillAssumptions({ fees, side, orderType }) : null
+
+  const handleConfirm = () => {
+    if (confirmDisabled || submittingRef.current) return
+    submittingRef.current = true
+    setConfirming(true)
+    onConfirm(basisNote.trim())
+  }
 
   return (
     <Modal onClose={onCancel} ariaLabel={title} panelClassName="max-h-[88vh] w-[92vw] max-w-xl overflow-y-auto bg-surface border border-border rounded-card shadow-xl">
@@ -155,6 +176,19 @@ export function PlanGuardModal({
           </div>
         )}
 
+        {isSubmitLike && !abnormal && priceCheck?.notices && priceCheck.notices.length > 0 && (
+          <div data-testid="guard-info-notice" className="rounded-btn border border-accent/30 bg-accent/[0.05] px-3 py-2 text-[11px] leading-relaxed text-accent">
+            {priceCheck.notices.map(n => <div key={n}>提示：{n}</div>)}
+          </div>
+        )}
+
+        {isSubmitLike && warnings.length > 0 && (
+          <div data-testid="guard-draft-warnings" className="rounded-btn border border-warning/35 bg-warning/[0.06] px-3 py-2 text-[11px] leading-relaxed text-warning">
+            <div className="font-medium">预估提醒（不阻断提交，后端按实际行情口径复核）：</div>
+            {warnings.map(w => <div key={w}>· {w}</div>)}
+          </div>
+        )}
+
         {impactText && (
           <div data-testid="guard-impact" className="rounded-btn border border-warning/35 bg-warning/[0.06] px-3 py-2 text-[11px] leading-relaxed text-foreground">
             {impactText}
@@ -187,13 +221,13 @@ export function PlanGuardModal({
             type="button"
             data-testid="guard-confirm"
             disabled={confirmDisabled}
-            onClick={() => { if (!confirmDisabled) onConfirm(basisNote.trim()) }}
+            onClick={handleConfirm}
             className={cn(
               'rounded-btn px-3.5 py-1.5 text-xs font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40',
               abnormal || kind === 'cancel-order' || kind === 'delete-rule' ? 'bg-danger hover:bg-danger/90' : 'bg-accent hover:bg-accent/90',
             )}
           >
-            {CONFIRM_LABEL[kind]}
+            {confirmLabel ?? CONFIRM_LABEL[kind]}
           </button>
         </div>
       </div>

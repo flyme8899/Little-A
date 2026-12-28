@@ -56,7 +56,10 @@ describe('paperPlanGuard 纯函数护栏模型', () => {
   it('金额模式与委托核价校验：不足一手拦截、核价非正有限拦截', () => {
     const base = { symbol: '600519.SH', side: 'buy' as const, qtyMode: 'amount' as const, qty: '', orderType: 'market' as const }
     expect(validateOrderDraft({ ...base, amount: '10000' }, 10).valid).toBe(true)
-    expect(validateOrderDraft({ ...base, amount: '500' }, 10).errors.some(e => e.includes('不足一手'))).toBe(true)
+    const critical = validateOrderDraft({ ...base, amount: '500' }, 10)
+    expect(critical.valid).toBe(true)
+    expect(critical.warnings?.some(w => w.includes('不足一手'))).toBe(true)
+    expect(validateOrderDraft({ ...base, amount: '-100' }, 10).valid).toBe(false)
     expect(validateOrderDraft({ ...base, amount: '' }, 10).valid).toBe(false)
     expect(validateOrderDraft({ ...base, amount: '-20' }, 10).valid).toBe(false)
     expect(validateOrderDraft({ ...base, amount: 'NaN' }, 10).valid).toBe(false)
@@ -102,8 +105,15 @@ describe('paperPlanGuard 纯函数护栏模型', () => {
   })
 
   it('异常价格判断：缺参考价/0报价/非有限报价/超 ±10% 均判异常，恰 ±10% 不误报', () => {
-    expect(evaluatePriceAnomaly({ orderPrice: 10 }).refStatus).toBe('missing')
-    expect(evaluatePriceAnomaly({ orderPrice: 10 }).abnormal).toBe(true)
+    // P1-1: 未填委托核价且缺参考现价 → 信息提示非阻断；填了核价但缺参考价 → 异常阻断
+    const infoOnly = evaluatePriceAnomaly({ orderPrice: null, refPrice: null })
+    expect(infoOnly.refStatus).toBe('missing')
+    expect(infoOnly.abnormal).toBe(false)
+    expect(infoOnly.notices?.some(n => n.includes('未获取到参考现价，按所选撮合价模拟成交'))).toBe(true)
+    expect(evaluatePriceAnomaly({ orderPrice: 10, refPrice: null }).abnormal).toBe(true)
+    expect(evaluatePriceAnomaly({ orderPrice: 10, refPrice: undefined }).abnormal).toBe(true)
+    // 参考报价 0/非有限即使不填核价也异常
+    expect(evaluatePriceAnomaly({ orderPrice: null, refPrice: 0 }).abnormal).toBe(true)
     for (const bad of [0, -2, NaN, Infinity]) {
       const r = evaluatePriceAnomaly({ refPrice: bad, orderPrice: 10 })
       expect(r.abnormal).toBe(true)
@@ -154,5 +164,24 @@ describe('paperPlanGuard 纯函数护栏模型', () => {
     expect(loadAuditTrail(throwing)).toEqual([])
     expect(saveAuditTrail(list, throwing)).toBe(false)
     expect(() => clearAuditTrail(throwing)).not.toThrow()
+  })
+})
+
+describe('P2-2 / P1-1 对抗边界补测', () => {
+  it('±10% 恰边界浮点容差不误报，超出 1e-9 容差即报', () => {
+    expect(evaluatePriceAnomaly({ refPrice: 0.3, orderPrice: 0.33 }).abnormal).toBe(false)
+    expect(evaluatePriceAnomaly({ refPrice: 0.3, orderPrice: 0.27 }).abnormal).toBe(false)
+    expect(evaluatePriceAnomaly({ refPrice: 0.3, orderPrice: 0.3301 }).abnormal).toBe(true)
+    expect(evaluatePriceAnomaly({ refPrice: 0.3, orderPrice: 0.2699 }).abnormal).toBe(true)
+  })
+
+  it('持仓参考价 0/NaN/Infinity 一律严格异常，委托核价缺失参考价严格异常', () => {
+    for (const bad of [0, NaN, Infinity, -Infinity, -1]) {
+      expect(evaluatePriceAnomaly({ refPrice: bad, orderPrice: null }).abnormal).toBe(true)
+      expect(evaluatePriceAnomaly({ refPrice: bad, orderPrice: 12 }).abnormal).toBe(true)
+    }
+    const noRefWithPrice = evaluatePriceAnomaly({ refPrice: null, orderPrice: 15 })
+    expect(noRefWithPrice.abnormal).toBe(true)
+    expect(noRefWithPrice.reasons.some(r => r.includes('无法校验') || r.includes('无法比对'))).toBe(true)
   })
 })

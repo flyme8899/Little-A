@@ -213,6 +213,7 @@ import {
   resolvePaperPlanGuardEnabled,
   safeResolvePaperPlanGuardEnabled,
   usePaperPlanGuardFlag,
+  usePaperPlanGuardV9Flag,
 } from './uiV9Flags'
 
 function GuardProbe({ storeProp }: { storeProp: KVStoreLike | null }) {
@@ -340,5 +341,37 @@ describe('paper_plan_guard_v9_enabled 开关状态机', () => {
     vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
     await renderGuardAt('/paper?paper_guard=1&foo=bar')
     expect(readGuardState().enabled).toBe(true)
+  })
+})
+
+describe('P2-4 localStorage 异常不短路 sessionStorage 写入', () => {
+  it('localStorage 读写均抛 SecurityError：?paper_guard=1 进页点关闭写 session=0，刷新重挂载不反弹', async () => {
+    const badLocal: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await renderGuardAt('/paper?foo=1&paper_guard=1#x', badLocal)
+    expect(readGuardState().enabled).toBe(true)
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-disable')!.click() })
+    expect(readGuardState().enabled).toBe(false)
+    expect(window.sessionStorage.getItem(PAPER_PLAN_GUARD_SESSION_PREVIEW_KEY)).toBe('0')
+    expect(new URLSearchParams(readGuardState().search).get('paper_guard')).toBeNull()
+
+    // 模拟整页刷新重挂载（新 hook 实例 memRef=null，URL 已无 paper_guard）
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderGuardAt('/paper?foo=1#x', badLocal)
+    expect(readGuardState().enabled).toBe(false)
+
+    // 反向：localStorage 不可写时显式开启也应落 session='1'
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-enable')!.click() })
+    expect(readGuardState().enabled).toBe(true)
+    expect(window.sessionStorage.getItem(PAPER_PLAN_GUARD_SESSION_PREVIEW_KEY)).toBe('1')
+  })
+
+  it('usePaperPlanGuardV9Flag 别名与 usePaperPlanGuardFlag 同一状态机实现', () => {
+    expect(typeof usePaperPlanGuardV9Flag).toBe('function')
+    expect(usePaperPlanGuardV9Flag).toBe(usePaperPlanGuardFlag)
   })
 })

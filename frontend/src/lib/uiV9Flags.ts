@@ -15,7 +15,11 @@ export const V9_NAV_LOCAL_STORAGE_KEY = 'tf-ui-v9-workspace-nav'
 export const V9_NAV_SESSION_PREVIEW_KEY = 'tf-ui-v9-nav-tab-preview'
 export const UI_V9_NAV_URL_PARAM = 'ui_v9_nav'
 
-/** S2–S4 预留独立开关：S1 阶段业务代码 0 消费，恒锁定为关闭。 */
+/**
+ * S1 历史冻结常量快照（仅为 100% 兼容 S1 既有单测断言而原样保留，值不变）：
+ * 不代表当前 S4 实时运行态。S4 实际运行态由 `usePaperPlanGuardV9Flag`（即下方 `usePaperPlanGuardFlag`
+ * 的同源别名状态机）独立控制；`evidence_card_enabled` 与 `etf_center_v9_enabled` 仍锁定关闭。
+ */
 export const S2_S4_FLAGS_LOCKED_OFF = {
   evidence_card_enabled: false,
   etf_center_v9_enabled: false,
@@ -256,7 +260,9 @@ export function usePaperPlanGuardFlag(localStore: KVStoreLike | null): {
     } catch {
       localOk = false
     }
-    const persisted = localOk && writeGuardSessionPreview('0')
+    // 先无条件写 sessionStorage 再做持久合并，避免 localOk=false 短路跳过 session 写入导致刷新反弹
+    const sessionOk = writeGuardSessionPreview('0')
+    const persisted = localOk && sessionOk
     memRef.current = persisted ? null : false
     forceRender(n => n + 1)
     navigate(
@@ -272,7 +278,8 @@ export function usePaperPlanGuardFlag(localStore: KVStoreLike | null): {
     } catch {
       localOk = false
     }
-    const persisted = localOk && writeGuardSessionPreview('1')
+    const sessionOk = writeGuardSessionPreview('1')
+    const persisted = localOk && sessionOk
     memRef.current = persisted ? null : true
     forceRender(n => n + 1)
     if (readPaperGuardUrlParam(location.search) !== null) {
@@ -285,3 +292,6 @@ export function usePaperPlanGuardFlag(localStore: KVStoreLike | null): {
 
   return { enabled, enableGuard, disableGuard }
 }
+
+/** 别名：与 `usePaperPlanGuardFlag` 同源，供 P3-1 命名语义直接引用。 */
+export const usePaperPlanGuardV9Flag = usePaperPlanGuardFlag

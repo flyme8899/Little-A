@@ -50,6 +50,8 @@ interface GuardConfirmRequest {
   side?: 'buy' | 'sell'
   orderType?: 'market' | 'next_open' | 'close'
   priceCheck?: PriceAnomalyResult | null
+  warnings?: string[]
+  confirmLabel?: string
   auditMeta?: {
     account: string
     symbol: string
@@ -502,6 +504,7 @@ function OrderForm({
       side,
       orderType,
       priceCheck,
+      warnings: check.warnings ?? [],
       auditMeta: { account: acc, symbol: sym, side, orderType, orderPrice, refPrice },
       onConfirm: () => m.mutate(),
     })
@@ -1816,9 +1819,15 @@ export function Paper() {
   const guardFlag = usePaperPlanGuardFlag(guardLocalStore)
   const [pendingGuard, setPendingGuard] = useState<(GuardConfirmRequest & { seq: number }) | null>(null)
   const [auditEntries, setAuditEntries] = useState<PaperPlanAuditEntry[]>([])
+  const [auditSaveWarning, setAuditSaveWarning] = useState<string | null>(null)
 
   useEffect(() => {
-    if (guardFlag.enabled) setAuditEntries(loadAuditTrail())
+    if (guardFlag.enabled) {
+      setAuditEntries(loadAuditTrail())
+    } else {
+      // P2-5 关闭护栏立即丢弃未确认请求，防止再开启时旧弹窗复活
+      setPendingGuard(null)
+    }
   }, [guardFlag.enabled])
 
   const clearAudit = () => {
@@ -1840,7 +1849,9 @@ export function Paper() {
       })
       const next = appendAuditEntry(auditEntries, entry)
       setAuditEntries(next)
-      saveAuditTrail(next)
+      // P3-3 显式处理留痕持久化失败：轻提示且不阻断模拟提交流
+      const saved = saveAuditTrail(next)
+      setAuditSaveWarning(saved ? null : '浏览器存储不可用，本次异常定价留痕仅保留在当前页面会话中')
     }
     req.onConfirm()
   }
@@ -1853,19 +1864,31 @@ export function Paper() {
   return (
     <PlanGuardCtx.Provider value={ctxValue}>
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-5 py-1.5 text-[11px]">
-          <span className="text-muted" data-testid="paper-guard-status">
-            {guardFlag.enabled ? '计划护栏已开启（仅模拟盘与观察计划保护 · 与实盘持仓物理隔离）' : '计划护栏未开启（原模拟盘交互）'}
-          </span>
+        <div className={cn(
+          guardFlag.enabled
+            ? 'flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-5 py-1.5 text-[11px]'
+            : 'flex justify-end px-5 pt-1',
+        )}>
+          {guardFlag.enabled && (
+            <span className="text-muted" data-testid="paper-guard-status">
+              计划护栏已开启（仅模拟盘与观察计划保护 · 与实盘持仓物理隔离）
+            </span>
+          )}
           <button
             type="button"
             data-testid="paper-guard-toggle"
-            onClick={guardFlag.enabled ? guardFlag.disableGuard : guardFlag.enableGuard}
+            onClick={() => {
+              if (guardFlag.enabled) {
+                setPendingGuard(null)
+                guardFlag.disableGuard()
+              } else {
+                guardFlag.enableGuard()
+              }
+            }}
             className={cn(
-              'rounded-btn border px-2.5 py-0.5 text-[11px] transition-colors',
               guardFlag.enabled
-                ? 'border-accent/40 bg-accent/10 text-accent hover:bg-accent/20'
-                : 'border-border text-muted hover:border-accent/40 hover:text-accent',
+                ? 'rounded-btn border px-2.5 py-0.5 text-[11px] transition-colors border-accent/40 bg-accent/10 text-accent hover:bg-accent/20'
+                : 'rounded px-1.5 py-0.5 text-[11px] text-muted/70 transition-colors hover:text-accent',
             )}
           >
             {guardFlag.enabled ? '关闭计划护栏' : '开启计划护栏'}
@@ -1873,6 +1896,11 @@ export function Paper() {
         </div>
         {guardFlag.enabled && (
           <div className="border-b border-border/60 bg-base/40 px-5 py-2" data-testid="paper-guard-audit-panel">
+            {auditSaveWarning && (
+              <div data-testid="paper-guard-audit-warning" className="mb-1.5 rounded border border-warning/30 bg-warning/[0.06] px-2 py-1 text-[11px] text-warning">
+                {auditSaveWarning}
+              </div>
+            )}
             <PlanGuardAuditList entries={auditEntries} onClear={clearAudit} />
           </div>
         )}
@@ -1896,6 +1924,8 @@ export function Paper() {
           side={pendingGuard.side}
           orderType={pendingGuard.orderType}
           priceCheck={pendingGuard.priceCheck}
+          warnings={pendingGuard.warnings}
+          confirmLabel={pendingGuard.confirmLabel}
           auditEntries={auditEntries}
           onClearAudit={clearAudit}
           onConfirm={handleGuardConfirm}
@@ -2071,7 +2101,25 @@ function AccountPanel({ acc, name }: { acc: string; name?: string }) {
           佣金 {((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ · 印花税 {((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ · 滑点 {ov.fees?.slippage_bps ?? 0}bps
         </button>
         <button
-          onClick={() => api.paperFreeze(ov.status !== 'frozen', acc).then(invalidateAll)}
+          onClick={() => {
+            const nextFrozen = ov.status !== 'frozen'
+            if (!guard.enabled) { api.paperFreeze(nextFrozen, acc).then(invalidateAll); return }
+            guard.requestConfirm({
+              kind: 'freeze-account',
+              title: nextFrozen ? '冻结模拟账户确认' : '解冻模拟账户确认',
+              confirmLabel: nextFrozen ? '确认冻结账户' : '确认解冻账户',
+              subjectLabel: `${name || acc}（账户 ID：${acc}）`,
+              detailLines: [
+                `当前账户状态：${ov.status === 'frozen' ? '已冻结' : '正常'}`,
+                `操作后状态：${nextFrozen ? '已冻结' : '正常（解冻）'}`,
+              ],
+              impactText: nextFrozen
+                ? '影响范围：冻结后该模拟账户将被拒绝新建模拟委托（仅模拟盘账户状态，与实盘持仓物理隔离）；点击取消即保持原状态。'
+                : '影响范围：解冻后该模拟账户恢复模拟下单与跟单（仅模拟盘，与实盘物理隔离）；点击取消即保持原状态。',
+              fees: ov.fees,
+              onConfirm: () => { api.paperFreeze(nextFrozen, acc).then(invalidateAll) },
+            })
+          }}
           className="rounded-btn border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-warning/40 hover:text-warning"
         >
           {ov.status === 'frozen' ? '解冻账户' : '冻结账户'}

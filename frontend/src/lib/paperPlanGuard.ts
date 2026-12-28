@@ -31,6 +31,8 @@ export const PAPER_FEE_DEFAULTS: PaperFeeParams = {
 export interface DraftValidation {
   valid: boolean
   errors: string[]
+  /** 非阻断预估提醒（如按前端参考价估算不足一手，最终由后端最近日线收盘价折算） */
+  warnings?: string[]
 }
 
 export interface OrderDraftInput {
@@ -52,6 +54,7 @@ function parseStrictNumber(raw: string): { empty: boolean; num: number } {
 
 export function validateOrderDraft(input: OrderDraftInput, refPrice?: number | null): DraftValidation {
   const errors: string[] = []
+  const warnings: string[] = []
   const sym = (input.symbol ?? '').trim()
   if (!sym) errors.push('标的代码不能为空')
   else if (sym.length < 6) errors.push('标的代码格式非法（至少 6 位代码）')
@@ -70,7 +73,7 @@ export function validateOrderDraft(input: OrderDraftInput, refPrice?: number | n
     else if (!Number.isFinite(num)) errors.push('委托金额必须为有限数值（不能为 NaN/Infinity）')
     else if (num <= 0) errors.push('委托金额必须为正数')
     else if (refPrice != null && Number.isFinite(refPrice) && refPrice > 0 && num / refPrice < PAPER_GUARD_LOT_SIZE) {
-      errors.push(`按参考价 ${refPrice} 折算金额不足一手（${PAPER_GUARD_LOT_SIZE} 股）`)
+      warnings.push(`按当前参考价 ${refPrice} 预估金额折算不足一手（${PAPER_GUARD_LOT_SIZE} 股）；后端将按最近日线收盘价折算，若仍不足一手可能被拒`)
     }
   } else {
     errors.push('数量/金额模式非法')
@@ -81,7 +84,7 @@ export function validateOrderDraft(input: OrderDraftInput, refPrice?: number | n
     if (!Number.isFinite(num) || num <= 0) errors.push('委托核价必须为正有限数值')
   }
 
-  return { valid: errors.length === 0, errors }
+  return { valid: errors.length === 0, errors, warnings }
 }
 
 export interface AutoRuleDraftInput {
@@ -107,7 +110,7 @@ export function validateAutoRuleDraft(input: AutoRuleDraftInput): DraftValidatio
   if (cd.empty) errors.push('冷却天数不能为空')
   else if (!Number.isFinite(cd.num) || !Number.isInteger(cd.num) || cd.num < 0) errors.push('冷却天数必须为非负整数')
 
-  return { valid: errors.length === 0, errors }
+  return { valid: errors.length === 0, errors, warnings: [] }
 }
 
 export type PlanItemScope = 'local_draft' | 'server_persisted'
@@ -198,6 +201,8 @@ export interface PriceAnomalyResult {
   reasons: string[]
   deviationPct: number | null
   refStatus: RefPriceStatus
+  /** 非异常的信息提示（如未指定委托核价且缺参考现价时按撮合规则模拟成交） */
+  notices?: string[]
 }
 
 export function evaluatePriceAnomaly(params: {
@@ -209,24 +214,35 @@ export function evaluatePriceAnomaly(params: {
   const ref = params.refPrice
   const refStatus: RefPriceStatus = ref == null ? 'missing' : (!Number.isFinite(ref) || ref <= 0 ? 'invalid' : 'valid')
   const reasons: string[] = []
+  const notices: string[] = []
 
-  if (refStatus === 'missing') reasons.push('参考现价缺失，无法核对定价偏离')
-  if (refStatus === 'invalid') reasons.push('参考报价为 0 或非有限数值（报价异常）')
+  // ① 参考报价本身非法（0/负值/NaN/Infinity）：始终判异常
+  if (refStatus === 'invalid') reasons.push('参考报价为 0、负值或非有限数值（报价异常）')
 
-  let deviationPct: number | null = null
+  // ② 缺参考现价：区分「用户明确填了委托核价需比对」与「未填核价常规建仓按撮合规则成交」
+  if (refStatus === 'missing') {
+    if (params.orderPrice != null) {
+      reasons.push('已填写委托核价但无可用参考现价可比对，无法校验核价偏离')
+    } else {
+      notices.push('未获取到参考现价，按所选撮合价模拟成交')
+    }
+  }
+
   const op = params.orderPrice
+  let deviationPct: number | null = null
   if (op != null) {
     if (!Number.isFinite(op) || op <= 0) {
       reasons.push('委托核价为 0、负值或非有限数值')
     } else if (refStatus === 'valid' && ref != null) {
       deviationPct = ((op - ref) / ref) * 100
-      if (Math.abs(deviationPct) > threshold) {
+      // ③ 浮点容差 1e-9：避免 0.33/0.3 恰 ±10% 边界被浮点尾差误判
+      if (Math.abs(deviationPct) > threshold + 1e-9) {
         reasons.push(`委托价偏离参考现价 ${deviationPct > 0 ? '+' : ''}${deviationPct.toFixed(2)}%，超出 ±${threshold}% 阈值`)
       }
     }
   }
 
-  return { abnormal: reasons.length > 0, reasons, deviationPct, refStatus }
+  return { abnormal: reasons.length > 0, reasons, deviationPct, refStatus, notices }
 }
 
 export interface PaperPlanAuditEntry {

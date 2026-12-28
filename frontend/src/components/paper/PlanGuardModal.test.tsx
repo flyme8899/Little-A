@@ -186,3 +186,93 @@ describe('PlanGuardModal 护栏弹窗', () => {
     expect(onClearAudit).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('R2 对抗测试：P2-1 同步锁 / P1-1 信息提示 / P2-3 非阻断提醒', () => {
+  it('P2-1 同一同步回合连续两次点击确认仅触发 1 次 onConfirm', () => {
+    const onConfirm = vi.fn()
+    act(() => {
+      root.render(
+        <PlanGuardModal
+          kind="submit-order"
+          title="模拟委托护栏确认"
+          subjectLabel="买入 600519.SH"
+          fees={fees}
+          onConfirm={onConfirm}
+          onCancel={() => {}}
+        />,
+      )
+    })
+    const btn = confirmBtn()
+    act(() => {
+      btn.click()
+      btn.click()
+    })
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('P2-1 异常定价确认同样防同帧双击双提交', () => {
+    const onConfirm = vi.fn()
+    act(() => {
+      root.render(
+        <PlanGuardModal
+          kind="submit-order"
+          title="异常确认"
+          subjectLabel="买入 600519.SH"
+          priceCheck={{ abnormal: true, reasons: ['偏离超限'], deviationPct: 30, refStatus: 'valid' }}
+          onConfirm={onConfirm}
+          onCancel={() => {}}
+        />,
+      )
+    })
+    act(() => { host.querySelector<HTMLInputElement>('[data-testid="guard-abnormal-ack"]')!.click() })
+    setNativeValue(host.querySelector<HTMLTextAreaElement>('[data-testid="guard-basis-input"]')!, '依据')
+    const btn = confirmBtn()
+    expect(btn.disabled).toBe(false)
+    act(() => { btn.click(); btn.click() })
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('P1-1 无核价缺参考价降级为信息提示且确认可直接点击通过', () => {
+    const onConfirm = vi.fn()
+    act(() => {
+      root.render(
+        <PlanGuardModal
+          kind="submit-order"
+          title="模拟委托护栏确认"
+          subjectLabel="买入 000001.SZ"
+          priceCheck={{
+            abnormal: false, reasons: [], deviationPct: null, refStatus: 'missing',
+            notices: ['未获取到参考现价，按所选撮合价模拟成交'],
+          }}
+          onConfirm={onConfirm}
+          onCancel={() => {}}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-testid="guard-price-warning"]')).toBeNull()
+    expect(host.querySelector('[data-testid="guard-info-notice"]')?.textContent).toContain('未获取到参考现价，按所选撮合价模拟成交')
+    expect(confirmBtn().disabled).toBe(false)
+    act(() => confirmBtn().click())
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('P2-3 按金额临界不足一手 warnings 在弹窗展示且不阻断确认', () => {
+    const onConfirm = vi.fn()
+    act(() => {
+      root.render(
+        <PlanGuardModal
+          kind="submit-order"
+          title="金额单确认"
+          subjectLabel="买入 600519.SH"
+          warnings={['按当前参考价预估不足一手（100 股），后端将按最近收盘价折算']}
+          onConfirm={onConfirm}
+          onCancel={() => {}}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-testid="guard-draft-warnings"]')?.textContent).toContain('不足一手')
+    expect(confirmBtn().disabled).toBe(false)
+    act(() => confirmBtn().click())
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+})
