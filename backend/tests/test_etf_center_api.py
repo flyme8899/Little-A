@@ -312,3 +312,85 @@ def test_zero_writes_and_zero_network(tmp_path: Path, monkeypatch: pytest.Monkey
         assert client.get(url).status_code == 200
     after = {str(p.relative_to(tmp_path)): p.stat().st_mtime_ns for p in tmp_path.rglob("*") if p.is_file()}
     assert before == after
+
+def test_r3_missing_share_day_never_reuses_yesterday_inflow(tmp_path: Path):
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    for idx, day in enumerate(days):
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0 + idx * 0.1, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        if idx <= 3:  # 份额仅到 01-08，01-09 缺份额
+            ff_store.write_rows(tmp_path, "etf_shares", day, [{
+                "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+                "trade_date": day, "shares": 1e9 + idx * 1e6, "source": "exchange",
+            }])
+    news = tmp_path / "news"
+    news.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(news / "news.sqlite") as conn:
+        conn.execute("CREATE TABLE news_items (id INTEGER, title TEXT, published_at TEXT, source TEXT, raw_json TEXT)")
+        conn.execute("INSERT INTO news_items VALUES (1, 'ETF 资金 2026-01-09', '2026-01-09T17:00:00+08:00', 'etf_flow', ?)", (
+            json.dumps({"trade_date": "2026-01-09", "extracted": {"trade_date": "2026-01-09", "etfs": [{"code": "510300", "net_1d": 99.0}]}}),
+        ))
+    client = _client(tmp_path)
+    body = client.get("/api/etf-center/ranking", params={"trade_date": "2026-01-09"}).json()
+    _strict(body)
+    assert body["shares_as_of_trade_date"] is None
+    item = body["items"][0]
+    assert item["derived_estimate"]["inflow_1d_yi"] is None
+    assert item["derived_estimate"]["inflow_5d_yi"] is None
+    assert item["derived_estimate"]["inflow_20d_yi"] is None
+    assert item["derived_estimate"]["missing_reason"] == "no_derived_inflow_sample"
+    assert item["article_authoritative"]["flow_diverged"] is not True
+    # 历史缺份额日同样不沿用旧值
+    hist = client.get("/api/etf-center/ranking", params={"trade_date": "2026-01-05"}).json()
+    assert hist["items"][0]["derived_estimate"]["inflow_1d_yi"] is None
+
+
+def test_r3_compare_window_share_change_period_and_split(tmp_path: Path):
+    days = [f"2026-01-{d:02d}" for d in range(1, 13)]
+    for idx, day in enumerate(days):
+        close = 10.0 if idx < 10 else 5.0
+        _write_kline(tmp_path, day, [
+            {"symbol": "510300.SH", "code": "510300", "trade_date": day,
+             "close": close, "prev_close": close, "amount": 1e8, "volume": 1e5},
+            {"symbol": "159919.SZ", "code": "159919", "trade_date": day,
+             "close": 8.0, "prev_close": 8.0, "amount": 1e8, "volume": 1e5},
+        ])
+        shares = 1e9 * (2.0 if idx >= 9 else 1.0) + idx * 1e6
+        ff_store.write_rows(tmp_path, "etf_shares", day, [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": shares, "source": "exchange",
+        }])
+    adj = tmp_path / "adj_factor_etf"
+    adj.mkdir(parents=True, exist_ok=True)
+    # 除权日 01-11 对应份额登记日 01-10（份额自 01-10 起 2 倍）
+    pl.DataFrame([{"symbol": "510300.SH", "trade_date": "2026-01-11", "ex_factor": 2.0, "dividend": 0.0}]).write_parquet(adj / "all.parquet")
+    client = _client(tmp_path)
+    whole = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "days": 12}).json()
+    # 全窗口 01-01..01-12：20亿基数经 2:1 拆分还原为 10亿，差额 = 20亿+11e6 − 10亿×2 = 11e6
+    assert whole["summary"][0]["share_change_period"] == pytest.approx(11e6, rel=1e-6)
+    win5 = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "days": 5}).json()
+    # days=5 窗口 01-08..01-12：起止份额差 4e6（不含拆分还原时的窗口内份额变化）
+    assert win5["summary"][0]["share_change_period"] == pytest.approx(-3e6, rel=1e-6)
+
+
+def test_r3_coverage_window_bounded(tmp_path: Path):
+    days = [f"2026-01-{d:02d}" for d in range(1, 13)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        if day != "2026-01-03":
+            ff_store.write_rows(tmp_path, "etf_shares", day, [{
+                "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+                "trade_date": day, "shares": 1e9, "source": "exchange",
+            }])
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    assert body["datasets"]["kline_etf_daily"]["latest_trade_date"] == "2026-01-12"
+    for key in ("kline_etf_daily", "fund_flow/etf_shares", "fund_flow/etf_shares_sse", "fund_flow/etf_shares_szse", "kline_etf_minute"):
+        stat = body["datasets"][key]
+        assert 0 <= stat["covered_days"] <= stat["expected_days"] == 5
+        assert stat["coverage_ratio"] is None or 0.0 <= stat["coverage_ratio"] <= 1.0
