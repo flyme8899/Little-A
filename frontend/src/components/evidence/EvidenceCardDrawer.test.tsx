@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, useContext } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import type { EvidenceCardV1 } from '@/lib/api/monitor'
 import { EvidenceCardDrawer, EvidenceCardDrawerHost, EvidenceFlagStoreContext } from './EvidenceCardDrawer'
+import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
 import { finalizeFrontendExtensions } from '@/extensions/registry'
 import { S1_REGISTERED_ROUTE_PATHS } from '@/lib/uiV9WorkspaceMap'
 import { Layout } from '@/components/Layout'
@@ -534,5 +535,57 @@ describe('PR #328 R2 对抗测试（Grok R1 5 P2 + P3-3）', () => {
     await flush()
     expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
     expect(spy).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('R2.1 送审前补丁：Provider 须包在 Layout 根级覆盖 <Outlet />', () => {
+  beforeEach(() => {
+    finalizeFrontendExtensions(new Set(S1_REGISTERED_ROUTE_PATHS))
+    vi.stubGlobal('EventSource', class { close() {} addEventListener() {} removeEventListener() {} onmessage: null = null })
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: false, media: q, onchange: null, addListener: () => {}, removeListener: () => {}, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false }))
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+  })
+  it('真实 <Layout /> 下 <Outlet /> 内消费者读 EvidenceFlagStoreContext 非空且仅 localStorage=1 时 flag ON', async () => {
+    // 仅写 localStorage（无 URL evidence_card 参数、无 sessionStorage 预览），真实 window.localStorage 走 vi.stubGlobal fake
+    const data: Record<string, string> = { 'tf-ui-v9-evidence-card': '1' }
+    const fakeStore = {
+      getItem: (k: string) => (Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null),
+      setItem: (k: string, v: string) => { data[k] = String(v) },
+      removeItem: (k: string) => { delete data[k] },
+      clear: () => { Object.keys(data).forEach(k => delete data[k]) },
+    }
+    vi.stubGlobal('localStorage', fakeStore)
+    window.sessionStorage.clear()
+
+    function OutletConsumer() {
+      const store = useContext(EvidenceFlagStoreContext)
+      const flag = useEvidenceCardFlag(store)
+      return (
+        <div>
+          <span data-testid="outlet-has-store">{store ? 'yes' : 'no'}</span>
+          <span data-testid="outlet-flag-enabled">{flag.enabled ? 'true' : 'false'}</span>
+        </div>
+      )
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    act(() => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/stock-picker']}>
+            <Routes>
+              <Route element={<Layout />}>
+                <Route path="/stock-picker" element={<OutletConsumer />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+
+    expect(host.querySelector('[data-testid="outlet-has-store"]')!.textContent).toBe('yes')
+    expect(host.querySelector('[data-testid="outlet-flag-enabled"]')!.textContent).toBe('true')
+    expect(data['tf-ui-v9-evidence-card']).toBe('1')
   })
 })

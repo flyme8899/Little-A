@@ -662,6 +662,7 @@ export function Layout() {
   }
 
   return (
+    <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
     <div
       className="h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth"
       style={{ gridTemplateColumns: isDesktop && !overlayPreview ? (navState === 'expanded' ? '14rem 1fr' : navState === 'rail' ? '3.5rem 1fr' : '0 1fr') : '1fr' }}
@@ -1151,7 +1152,7 @@ export function Layout() {
       <AiReportBubble />
       <StockAnalysisHost />
       <StockAnalysisBubble />
-      <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}><EvidenceCardDrawerHost /></EvidenceFlagStoreContext.Provider>
+      <EvidenceCardDrawerHost />
 
       {/* 开启实时行情 + 排队中的挖掘任务 → 冲突确认 */}
       {miningQueuedWarning != null && (
@@ -1172,5 +1173,6 @@ export function Layout() {
         </div>
       )}
     </div>
+    </EvidenceFlagStoreContext.Provider>
   )
 }
