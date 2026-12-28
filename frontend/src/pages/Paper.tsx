@@ -9,7 +9,7 @@
  * docs/paper-trading-plan.md)。费用/滑点参数与回测引擎同名同默认值。
  * 多账户: 所有查询按账户隔离 (queryKey 前缀 'paper'), 切换即换一套数据。
  */
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as echarts from 'echarts'
 import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, PieChart, Plus, RefreshCw, Settings, TrendingUp, Wallet, X } from 'lucide-react'
@@ -21,6 +21,59 @@ import { fmtPct, priceColorClass } from '@/lib/format'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
+import {
+  DRAFT_BOUNDARY_MODEL,
+  RESET_DRAFT_IMPACT,
+  appendAuditEntry,
+  clearAuditTrail,
+  createAuditEntry,
+  evaluatePriceAnomaly,
+  loadAuditTrail,
+  saveAuditTrail,
+  validateAutoRuleDraft,
+  validateOrderDraft,
+  type PaperFeeParams,
+  type PaperPlanAuditEntry,
+  type PriceAnomalyResult,
+} from '@/lib/paperPlanGuard'
+import { usePaperPlanGuardFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { PlanGuardAuditList, PlanGuardModal, type PlanGuardModalKind } from '@/components/paper/PlanGuardModal'
+
+// ===== S4 护栏上下文：默认 OFF（无 Provider 或 flag OFF 时全部走原调用路径） =====
+interface GuardConfirmRequest {
+  kind: PlanGuardModalKind
+  title: string
+  subjectLabel: string
+  detailLines?: string[]
+  impactText?: string
+  fees?: PaperFeeParams | null
+  side?: 'buy' | 'sell'
+  orderType?: 'market' | 'next_open' | 'close'
+  priceCheck?: PriceAnomalyResult | null
+  auditMeta?: {
+    account: string
+    symbol: string
+    side: string
+    orderType: string
+    orderPrice: number | null
+    refPrice: number | null
+  }
+  onConfirm: () => void
+}
+
+interface PlanGuardCtxValue {
+  enabled: boolean
+  requestConfirm: (req: GuardConfirmRequest) => void
+}
+
+const PlanGuardCtx = createContext<PlanGuardCtxValue>({
+  enabled: false,
+  requestConfirm: () => {},
+})
+
+function usePlanGuardCtx() {
+  return useContext(PlanGuardCtx)
+}
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
@@ -373,7 +426,17 @@ function SuggestInput({
 }
 
 /** 下单面板 */
-function OrderForm({ acc, onDone }: { acc: string; onDone: () => void }) {
+function OrderForm({
+  acc,
+  onDone,
+  fees,
+  getRefPrice,
+}: {
+  acc: string
+  onDone: () => void
+  fees?: PaperFeeParams | null
+  getRefPrice?: (symbol: string) => number | null
+}) {
   const [symbol, setSymbol] = useState('')
   const [side, setSide] = useState<'buy' | 'sell'>('buy')
   const [qty, setQty] = useState('100')
@@ -381,6 +444,11 @@ function OrderForm({ acc, onDone }: { acc: string; onDone: () => void }) {
   const [qtyMode, setQtyMode] = useState<'qty' | 'amount'>('qty')
   const [orderType, setOrderType] = useState<'market' | 'next_open' | 'close'>('market')
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const guard = usePlanGuardCtx()
+  const [guardPriceText, setGuardPriceText] = useState('')
+  const [guardRefPriceText, setGuardRefPriceText] = useState('')
+  const [guardErrors, setGuardErrors] = useState<string[] | null>(null)
+  const [resetNotice, setResetNotice] = useState<string | null>(null)
 
   const m = useMutation({
     mutationFn: () =>
@@ -399,6 +467,55 @@ function OrderForm({ acc, onDone }: { acc: string; onDone: () => void }) {
 
   const canSubmit = symbol.trim().length >= 6
     && (qtyMode === 'qty' ? Number(qty) > 0 && Number(qty) % 100 === 0 : Number(amount) > 0)
+
+  const runGuardedOrderSubmit = () => {
+    const sym = symbol.trim().toUpperCase()
+    let refPrice: number | null
+    if (guardRefPriceText.trim() !== '') {
+      refPrice = Number(guardRefPriceText.trim())
+    } else {
+      refPrice = getRefPrice?.(sym) ?? null
+    }
+    const check = validateOrderDraft(
+      { symbol: sym, side, qtyMode, qty, amount, orderType, orderPriceText: guardPriceText },
+      refPrice,
+    )
+    if (!check.valid) {
+      setGuardErrors(check.errors)
+      setResetNotice(null)
+      return
+    }
+    setGuardErrors(null)
+    setResetNotice(null)
+    const orderPrice = guardPriceText.trim() !== '' ? Number(guardPriceText) : null
+    const priceCheck = evaluatePriceAnomaly({ orderPrice, refPrice })
+    guard.requestConfirm({
+      kind: 'submit-order',
+      title: '模拟委托护栏确认',
+      subjectLabel: `${side === 'buy' ? '买入' : '卖出'} ${sym}`,
+      detailLines: [
+        `委托规模：${qtyMode === 'qty' ? `${qty.trim()} 股` : `${amount.trim()} 元（按参考价折算整手）`}`,
+        `订单类型：${ORDER_TYPE_LABEL[orderType]}（确认后按原 payload 字段透传，不增改字段）`,
+        `参考现价状态：${priceCheck.refStatus === 'valid' ? `${refPrice}` : priceCheck.refStatus === 'missing' ? '缺失（无参考现价）' : '异常（0 或非有限报价）'}`,
+      ],
+      fees,
+      side,
+      orderType,
+      priceCheck,
+      auditMeta: { account: acc, symbol: sym, side, orderType, orderPrice, refPrice },
+      onConfirm: () => m.mutate(),
+    })
+  }
+
+  const openClearDraftConfirm = (applyReset: () => void) => {
+    guard.requestConfirm({
+      kind: 'clear-draft',
+      title: '清空本地草案确认',
+      subjectLabel: DRAFT_BOUNDARY_MODEL.localDraft.label,
+      impactText: undefined,
+      onConfirm: applyReset,
+    })
+  }
 
   // 标的联想: 代码 / 中文名 / 拼音首字母, 与自选搜索同一后端 (ETF 可一并搜出)
   const symbolSearch = useQuery({
@@ -491,9 +608,66 @@ function OrderForm({ acc, onDone }: { acc: string; onDone: () => void }) {
             ))}
           </div>
         </div>
+        {guard.enabled && (
+          <div data-testid="order-guard-fields" className="space-y-2 rounded-btn border border-accent/25 bg-accent/[0.03] p-2.5 text-[11px]">
+            <div className="font-medium text-accent">计划护栏核价（仅本地校验，不写入下单 payload）</div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[10px] text-muted">委托核价（可选）</label>
+                <input
+                  type="number"
+                  aria-label="委托核价"
+                  value={guardPriceText}
+                  onChange={e => setGuardPriceText(e.target.value)}
+                  placeholder="留空按撮合规则"
+                  className="mt-0.5 w-full rounded-btn border border-border bg-base px-2 py-1 font-mono text-xs outline-none focus:border-accent/50"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] text-muted">参考现价覆盖（可选）</label>
+                <input
+                  type="number"
+                  aria-label="参考现价覆盖"
+                  value={guardRefPriceText}
+                  onChange={e => setGuardRefPriceText(e.target.value)}
+                  placeholder="默认持仓现价"
+                  className="mt-0.5 w-full rounded-btn border border-border bg-base px-2 py-1 font-mono text-xs outline-none focus:border-accent/50"
+                />
+              </div>
+            </div>
+            {guardErrors && guardErrors.length > 0 && (
+              <ul data-testid="order-guard-errors" className="space-y-0.5 rounded border border-danger/30 bg-danger/[0.06] p-1.5 text-danger">
+                {guardErrors.map(e => <li key={e}>· {e}</li>)}
+              </ul>
+            )}
+            <button
+              type="button"
+              data-testid="order-clear-draft"
+              onClick={() => openClearDraftConfirm(() => {
+                setSymbol('')
+                setSide('buy')
+                setQty('100')
+                setAmount('10000')
+                setQtyMode('qty')
+                setOrderType('market')
+                setGuardPriceText('')
+                setGuardRefPriceText('')
+                setGuardErrors(null)
+                setMsg(null)
+                setResetNotice(RESET_DRAFT_IMPACT.notice)
+              })}
+              className="w-full rounded border border-border py-1 text-[11px] text-muted hover:text-foreground"
+            >
+              清空本地草案
+            </button>
+            {resetNotice && (
+              <div data-testid="order-reset-notice" className="rounded bg-elevated px-2 py-1 text-accent">{resetNotice}</div>
+            )}
+          </div>
+        )}
         <button
-          onClick={() => canSubmit && m.mutate()}
-          disabled={!canSubmit || m.isPending}
+          onClick={() => (guard.enabled ? runGuardedOrderSubmit() : (canSubmit && m.mutate()))}
+          disabled={guard.enabled ? m.isPending : (!canSubmit || m.isPending)}
           className={cn(
             'w-full rounded-btn py-2 text-sm font-medium text-white transition-all duration-150 ease-smooth disabled:opacity-40 disabled:cursor-not-allowed',
             side === 'buy' ? 'bg-bull hover:bg-bull/85' : 'bg-bear hover:bg-bear/85',
@@ -750,11 +924,12 @@ function CompareChart({ rows }: { rows: PaperCompareRow[] }) {
   return <div ref={elRef} className="h-56 w-full" />
 }
 
-function AutoRulesPanel({ acc }: { acc: string }) {
+function AutoRulesPanel({ acc, fees }: { acc: string; fees?: PaperFeeParams | null }) {
   const qc = useQueryClient()
   const rulesQ = useQuery({ queryKey: QK.paperAutoRules(acc), queryFn: () => api.paperAutoRules(acc) })
   const rules = rulesQ.data?.rules ?? []
   const [creating, setCreating] = useState(false)
+  const guard = usePlanGuardCtx()
 
   const invalidate = () => qc.invalidateQueries({ queryKey: QK.paperAutoRules(acc) })
 
@@ -768,7 +943,7 @@ function AutoRulesPanel({ acc }: { acc: string }) {
   })
 
   if (creating) {
-    return <AutoRuleForm acc={acc} onDone={() => { setCreating(false); invalidate() }} onCancel={() => setCreating(false)} />
+    return <AutoRuleForm acc={acc} fees={fees} onDone={() => { setCreating(false); invalidate() }} onCancel={() => setCreating(false)} />
   }
   return (
     <div className="rounded-card border border-border bg-surface p-4">
@@ -803,7 +978,25 @@ function AutoRulesPanel({ acc }: { acc: string }) {
               >
                 {r.enabled ? '停用' : '启用'}
               </button>
-              <button onClick={() => deleteM.mutate(r.id)} className="shrink-0 rounded p-0.5 text-muted hover:text-danger" title="删除规则">
+              <button
+                onClick={() => {
+                  if (!guard.enabled) { deleteM.mutate(r.id); return }
+                  guard.requestConfirm({
+                    kind: 'delete-rule',
+                    title: '删除自动跟单规则确认',
+                    subjectLabel: `${r.name}（规则 ID：${r.id}）`,
+                    detailLines: [
+                      `跟单目标：${r.match_kind === 'strategy' ? '策略' : '监控规则'} ${r.match_id}`,
+                      `方向与仓位：${r.side === 'buy' ? '买入' : '卖出'} ${r.size_mode === 'fixed_amount' ? `${r.size_value} 元/笔` : `${r.size_value}% 权益/笔`}`,
+                    ],
+                    impactText: '影响范围：将从服务端删除该模拟盘自动跟单规则，后续触发信号不再生成模拟委托；不影响已成交记录、现有持仓或其他规则。点击取消即完整保留该规则。',
+                    fees,
+                    onConfirm: () => deleteM.mutate(r.id),
+                  })
+                }}
+                className="shrink-0 rounded p-0.5 text-muted hover:text-danger"
+                title="删除规则"
+              >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
@@ -814,7 +1007,7 @@ function AutoRulesPanel({ acc }: { acc: string }) {
   )
 }
 
-function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => void; onCancel: () => void }) {
+function AutoRuleForm({ acc, fees, onDone, onCancel }: { acc: string; fees?: PaperFeeParams | null; onDone: () => void; onCancel: () => void }) {
   const [name, setName] = useState('')
   const [matchKind, setMatchKind] = useState<'strategy' | 'rule'>('strategy')
   const [matchId, setMatchId] = useState('')
@@ -824,6 +1017,9 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
   const [orderType, setOrderType] = useState<'market' | 'next_open' | 'close'>('next_open')
   const [cooldown, setCooldown] = useState('5')
   const [msg, setMsg] = useState<string | null>(null)
+  const guard = usePlanGuardCtx()
+  const [guardErrors, setGuardErrors] = useState<string[] | null>(null)
+  const [resetNotice, setResetNotice] = useState<string | null>(null)
 
   const m = useMutation({
     mutationFn: () =>
@@ -843,6 +1039,32 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
   })
 
   const valid = name.trim() && matchId.trim() && Number(sizeValue) > 0
+
+  const runGuardedRuleSubmit = () => {
+    const check = validateAutoRuleDraft({ name, matchId, sizeMode, sizeValue, cooldownDays: cooldown })
+    if (!check.valid) {
+      setGuardErrors(check.errors)
+      setResetNotice(null)
+      return
+    }
+    setGuardErrors(null)
+    setResetNotice(null)
+    guard.requestConfirm({
+      kind: 'auto-rule',
+      title: '自动计划规则护栏确认',
+      subjectLabel: name.trim(),
+      detailLines: [
+        `匹配目标：${matchKind === 'strategy' ? '策略' : '监控规则'} ${matchId.trim()}`,
+        `方向与仓位：${side === 'buy' ? '买入' : '卖出'} ${sizeMode === 'fixed_amount' ? `${sizeValue} 元/笔` : `${sizeValue}% 权益/笔`}`,
+        `执行方式：${ORDER_TYPE_LABEL[orderType]} · 冷却 ${cooldown} 天`,
+        `持久化边界：${DRAFT_BOUNDARY_MODEL.serverPlan.description}`,
+      ],
+      fees,
+      side,
+      orderType,
+      onConfirm: () => m.mutate(),
+    })
+  }
 
   // ID 联想: 跟策略 → 策略引擎列表; 跟监控规则 → 监控规则列表。本地按中文名/ID 过滤。
   const strategiesQ = useQuery({
@@ -954,12 +1176,50 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
             className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50" />
         </div>
       </div>
+      {guard.enabled && guardErrors && guardErrors.length > 0 && (
+        <ul data-testid="rule-guard-errors" className="mt-3 space-y-0.5 rounded-btn border border-danger/30 bg-danger/[0.06] p-2 text-[11px] text-danger">
+          {guardErrors.map(e => <li key={e}>· {e}</li>)}
+        </ul>
+      )}
+      {guard.enabled && resetNotice && (
+        <div data-testid="rule-reset-notice" className="mt-3 rounded-btn bg-elevated px-2 py-1.5 text-[11px] text-accent">{resetNotice}</div>
+      )}
       <div className="mt-3 flex gap-2">
-        <button onClick={() => valid && m.mutate()} disabled={!valid || m.isPending}
-          className="flex-1 rounded-btn bg-accent py-2 text-sm font-medium text-white transition-opacity disabled:opacity-40">
+        <button
+          onClick={() => (guard.enabled ? runGuardedRuleSubmit() : (valid && m.mutate()))}
+          disabled={guard.enabled ? m.isPending : (!valid || m.isPending)}
+          className="flex-1 rounded-btn bg-accent py-2 text-sm font-medium text-white transition-opacity disabled:opacity-40"
+        >
           {m.isPending ? '创建中…' : '创建规则'}
         </button>
         <button onClick={onCancel} className="rounded-btn border border-border px-4 py-2 text-sm text-secondary transition-colors hover:text-foreground">取消</button>
+        {guard.enabled && (
+          <button
+            type="button"
+            data-testid="rule-clear-draft"
+            onClick={() => guard.requestConfirm({
+              kind: 'clear-draft',
+              title: '清空规则本地草案确认',
+              subjectLabel: name.trim() ? `规则草案「${name.trim()}」` : DRAFT_BOUNDARY_MODEL.localDraft.label,
+              onConfirm: () => {
+                setName('')
+                setMatchKind('strategy')
+                setMatchId('')
+                setSide('buy')
+                setSizeMode('fixed_amount')
+                setSizeValue('10000')
+                setOrderType('next_open')
+                setCooldown('5')
+                setMsg(null)
+                setGuardErrors(null)
+                setResetNotice(RESET_DRAFT_IMPACT.notice)
+              },
+            })}
+            className="rounded-btn border border-border px-3 py-2 text-xs text-secondary hover:text-foreground"
+          >
+            清空本地草案
+          </button>
+        )}
       </div>
       {msg && <div className="mt-2 rounded-btn bg-danger/10 px-2 py-1.5 text-[11px] text-danger">{msg}</div>}
     </div>
@@ -1548,15 +1808,101 @@ export function Paper() {
   // 取消/返回即丢弃, 不写任何持久状态。
   const [draftId, setDraftId] = useState<string | null>(null)
 
-  if (view === 'compare') {
-    return <CompareView onCreateSingle={() => { setDraftId(genAccountId()); setView('setup') }} />
+  // S4 计划护栏独立开关（默认 OFF；localStore 注入以遵循集中存储规范）
+  const guardLocalStore = useMemo<KVStoreLike>(() => ({
+    getItem: k => localStorage.getItem(k),
+    setItem: (k, v) => localStorage.setItem(k, v),
+  }), [])
+  const guardFlag = usePaperPlanGuardFlag(guardLocalStore)
+  const [pendingGuard, setPendingGuard] = useState<(GuardConfirmRequest & { seq: number }) | null>(null)
+  const [auditEntries, setAuditEntries] = useState<PaperPlanAuditEntry[]>([])
+
+  useEffect(() => {
+    if (guardFlag.enabled) setAuditEntries(loadAuditTrail())
+  }, [guardFlag.enabled])
+
+  const clearAudit = () => {
+    clearAuditTrail()
+    setAuditEntries([])
   }
+
+  const handleGuardConfirm = (basisNote: string) => {
+    if (!pendingGuard) return
+    const req = pendingGuard
+    setPendingGuard(null)
+    if (req.priceCheck?.abnormal && req.auditMeta) {
+      const entry = createAuditEntry({
+        ...req.auditMeta,
+        refStatus: req.priceCheck.refStatus,
+        deviationPct: req.priceCheck.deviationPct,
+        reasons: req.priceCheck.reasons,
+        basisNote,
+      })
+      const next = appendAuditEntry(auditEntries, entry)
+      setAuditEntries(next)
+      saveAuditTrail(next)
+    }
+    req.onConfirm()
+  }
+
+  const ctxValue = useMemo<PlanGuardCtxValue>(() => ({
+    enabled: guardFlag.enabled,
+    requestConfirm: (req: GuardConfirmRequest) => setPendingGuard({ ...req, seq: Date.now() }),
+  }), [guardFlag.enabled])
+
   return (
-    <SetupView
-      draftId={draftId}
-      setDraftId={setDraftId}
-      onBack={() => setView('compare')}
-    />
+    <PlanGuardCtx.Provider value={ctxValue}>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-5 py-1.5 text-[11px]">
+          <span className="text-muted" data-testid="paper-guard-status">
+            {guardFlag.enabled ? '计划护栏已开启（仅模拟盘与观察计划保护 · 与实盘持仓物理隔离）' : '计划护栏未开启（原模拟盘交互）'}
+          </span>
+          <button
+            type="button"
+            data-testid="paper-guard-toggle"
+            onClick={guardFlag.enabled ? guardFlag.disableGuard : guardFlag.enableGuard}
+            className={cn(
+              'rounded-btn border px-2.5 py-0.5 text-[11px] transition-colors',
+              guardFlag.enabled
+                ? 'border-accent/40 bg-accent/10 text-accent hover:bg-accent/20'
+                : 'border-border text-muted hover:border-accent/40 hover:text-accent',
+            )}
+          >
+            {guardFlag.enabled ? '关闭计划护栏' : '开启计划护栏'}
+          </button>
+        </div>
+        {guardFlag.enabled && (
+          <div className="border-b border-border/60 bg-base/40 px-5 py-2" data-testid="paper-guard-audit-panel">
+            <PlanGuardAuditList entries={auditEntries} onClear={clearAudit} />
+          </div>
+        )}
+        <div className="flex min-h-0 flex-1 flex-col">
+          {view === 'compare' ? (
+            <CompareView onCreateSingle={() => { setDraftId(genAccountId()); setView('setup') }} />
+          ) : (
+            <SetupView draftId={draftId} setDraftId={setDraftId} onBack={() => setView('compare')} />
+          )}
+        </div>
+      </div>
+      {guardFlag.enabled && pendingGuard && (
+        <PlanGuardModal
+          key={pendingGuard.seq}
+          kind={pendingGuard.kind}
+          title={pendingGuard.title}
+          subjectLabel={pendingGuard.subjectLabel}
+          detailLines={pendingGuard.detailLines}
+          impactText={pendingGuard.impactText}
+          fees={pendingGuard.fees}
+          side={pendingGuard.side}
+          orderType={pendingGuard.orderType}
+          priceCheck={pendingGuard.priceCheck}
+          auditEntries={auditEntries}
+          onClearAudit={clearAudit}
+          onConfirm={handleGuardConfirm}
+          onCancel={() => setPendingGuard(null)}
+        />
+      )}
+    </PlanGuardCtx.Provider>
   )
 }
 
@@ -1610,6 +1956,7 @@ function AccountPanel({ acc, name }: { acc: string; name?: string }) {
   const qc = useQueryClient()
   const [tab, setTab] = useState<'orders' | 'trades'>('orders')
   const [feeOpen, setFeeOpen] = useState(false)
+  const guard = usePlanGuardCtx()
 
   const overviewQ = useQuery({ queryKey: QK.paperOverview(acc), queryFn: () => api.paperOverview(acc) })
   const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc) })
@@ -1664,6 +2011,13 @@ function AccountPanel({ acc, name }: { acc: string; name?: string }) {
   }
 
   const holdings = ov.holdings ?? []
+  const getRefPriceForSymbol = (symRaw: string): number | null => {
+    const q = symRaw.trim().toUpperCase()
+    const hit = holdings.find(h => h.symbol.toUpperCase() === q || h.symbol.split('.')[0] === q)
+    if (!hit) return null
+    const p = hit.last_price
+    return p == null || !Number.isFinite(p) ? (p ?? null) : p
+  }
   const orders = (ordersQ.data?.orders ?? []).filter(o => o.status === 'pending' || o.status === 'expired' || o.status === 'cancelled').slice(0, 20)
   const trades: PaperFill[] = (tradesQ.data?.fills ?? []).slice(0, 30)
   const allFills: PaperFill[] = tradesQ.data?.fills ?? []
@@ -1848,7 +2202,25 @@ function AccountPanel({ acc, name }: { acc: string; name?: string }) {
                         {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 3)}` : o.reason ?? ''}
                       </span>
                       {o.status === 'pending' && (
-                        <button onClick={() => cancelM.mutate(o.id)} className="shrink-0 rounded p-0.5 text-muted hover:text-foreground" title="撤单">
+                        <button
+                          onClick={() => {
+                            if (!guard.enabled) { cancelM.mutate(o.id); return }
+                            guard.requestConfirm({
+                              kind: 'cancel-order',
+                              title: '撤销模拟订单护栏确认',
+                              subjectLabel: `${o.symbol} ${o.side === 'buy' ? '买入' : '卖出'} ${o.qty} 股（订单号 ${o.id}）`,
+                              detailLines: [
+                                `订单类型：${ORDER_TYPE_LABEL[o.order_type]} · 状态：待成交`,
+                                `服务端持久化对象 ID：${o.id}`,
+                              ],
+                              impactText: '影响范围：将通过原撤单接口撤销这一笔服务端待成交模拟订单，撤单后不可恢复；不影响其他订单、已有持仓或历史成交。点击取消即中止撤单并完整保留该订单。',
+                              fees: ov.fees,
+                              onConfirm: () => cancelM.mutate(o.id),
+                            })
+                          }}
+                          className="shrink-0 rounded p-0.5 text-muted hover:text-foreground"
+                          title="撤单"
+                        >
                           <X className="h-3.5 w-3.5" />
                         </button>
                       )}
@@ -1883,8 +2255,8 @@ function AccountPanel({ acc, name }: { acc: string; name?: string }) {
 
           {/* 右列: 下单 + 自动跟单 + 策略对比 */}
           <div className="space-y-4">
-            <OrderForm acc={acc} onDone={invalidateAll} />
-            <AutoRulesPanel acc={acc} />
+            <OrderForm acc={acc} onDone={invalidateAll} fees={ov.fees} getRefPrice={getRefPriceForSymbol} />
+            <AutoRulesPanel acc={acc} fees={ov.fees} />
             <CandidateCompareCard paper={{
               total_return_pct: nav.length >= 2 && nav[0].nav > 0 ? (nav[nav.length - 1].nav / nav[0].nav - 1) * 100 : null,
               annual_pct: nav.length >= 2 && nav[0].nav > 0

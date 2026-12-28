@@ -7,10 +7,17 @@
  */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Paper } from './Paper'
+import { PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY } from '@/lib/uiV9Flags'
+import { loadAuditTrail } from '@/lib/paperPlanGuard'
+
+function LocationProbe() {
+  const loc = useLocation()
+  return <output data-testid="router-loc">{`${loc.pathname}${loc.search}${loc.hash}`}</output>
+}
 
 const mocks = vi.hoisted(() => {
   const asyncFn = () => vi.fn(async (..._args: any[]): Promise<any> => ({}))
@@ -145,7 +152,7 @@ let container: HTMLDivElement
 let root: Root
 let client: QueryClient
 
-function mount() {
+function mount(initialEntry = '/paper') {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -155,8 +162,9 @@ function mount() {
   act(() => {
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/paper']}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Paper />
+          <LocationProbe />
         </MemoryRouter>
       </QueryClientProvider>,
     )
@@ -173,8 +181,19 @@ function findButton(text: string): HTMLButtonElement | undefined {
   return [...container.querySelectorAll('button')].find(b => b.textContent?.includes(text)) as HTMLButtonElement | undefined
 }
 
+const fakeLocal = {
+  data: {} as Record<string, string>,
+  getItem(k: string) { return Object.prototype.hasOwnProperty.call(this.data, k) ? this.data[k] : null },
+  setItem(k: string, v: string) { this.data[k] = String(v) },
+  removeItem(k: string) { delete this.data[k] },
+  clear() { this.data = {} },
+}
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  fakeLocal.clear()
+  vi.stubGlobal('localStorage', fakeLocal)
+  window.sessionStorage.clear()
   resetApiMocks()
 })
 
@@ -182,6 +201,10 @@ afterEach(() => {
   act(() => root?.unmount())
   container?.remove()
   client?.clear()
+  fakeLocal.clear()
+  window.sessionStorage.clear()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 describe('Paper 冒烟', () => {
@@ -279,5 +302,351 @@ describe('Paper 冒烟', () => {
     await flush()
     expect(container.textContent).toContain('暂无成交')
     expect(findButton('导出 CSV')).toBeTruthy()
+  })
+})
+
+function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+  act(() => {
+    setter.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+function inputByLabel(labelFragment: string): HTMLInputElement {
+  const label = [...container.querySelectorAll('label')].find(l => l.textContent?.includes(labelFragment)) as HTMLLabelElement | undefined
+  expect(label, `label ${labelFragment}`).toBeTruthy()
+  return (label!.parentElement!.querySelector('input') ?? label!.parentElement!.parentElement!.querySelector('input')) as HTMLInputElement
+}
+
+async function expandAccA() {
+  const row = [...container.querySelectorAll('tbody tr')].find(tr => tr.textContent?.includes('账户A')) as HTMLElement
+  await act(async () => { row.click() })
+  await flush()
+}
+
+function seedGuardAccountData() {
+  mocks.api.paperCompare.mockResolvedValue({ accounts: [compareRow('acc_a', '账户A', 1.5)] })
+  mocks.api.paperOverview.mockResolvedValue({
+    initialized: true,
+    status: 'active',
+    queue_limit_orders: false,
+    total: 1_010_000,
+    cash: 500_000,
+    market_value: 510_000,
+    total_pnl: 10_000,
+    initial_cash: 1_000_000,
+    fees: { commission_pct: 0.00025, stamp_tax_pct: 0.0005, slippage_bps: 5 },
+    holdings: [{
+      symbol: '600519.SH', asset_type: 'stock', qty: 200, avg_cost: 10, last_price: 10,
+      market_value: 2000, pnl: 0, pnl_pct: 0, available_qty: 200,
+    }],
+  })
+  mocks.api.paperOrders.mockResolvedValue({
+    orders: [{
+      id: 'o1', symbol: '600519.SH', asset_type: 'stock', side: 'buy', qty: 100,
+      order_type: 'market', status: 'pending', postponed: 0, source: 'manual', created_at: '2026-01-03T01:00:00Z',
+    }],
+  })
+  mocks.api.paperAutoRules.mockResolvedValue({
+    rules: [{
+      id: 'r1', name: '跟单突破', match_kind: 'strategy', match_id: 's1', side: 'buy',
+      size_mode: 'fixed_amount', size_value: 10000, order_type: 'next_open', cooldown_days: 5,
+      enabled: true, created_at: '2026-01-03',
+    }],
+  })
+}
+
+describe('Paper S4 模拟盘计划护栏（paper_plan_guard_v9_enabled）', () => {
+  it('OFF（默认）：0 弹窗 0 阻断 0 额外 UI，下单/撤单/建规则/删规则 payload 与调用原样透传', async () => {
+    seedGuardAccountData()
+    mount('/paper')
+    await flush()
+    expect(container.querySelector('[data-testid="order-guard-fields"]')).toBeNull()
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')).toBeNull()
+    expect(container.querySelector('[data-testid="paper-guard-toggle"]')!.textContent).toContain('开启计划护栏')
+
+    await expandAccA()
+    expect(container.querySelector('[data-testid="order-guard-fields"]')).toBeNull()
+
+    // OFF 撤单直接透传
+    const cancelBtn = container.querySelector('button[title="撤单"]') as HTMLButtonElement
+    await act(async () => { cancelBtn.click() })
+    await flush()
+    expect(mocks.api.paperOrderCancel).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperOrderCancel).toHaveBeenCalledWith('o1', 'acc_a')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+    // OFF 下单直接透传原 payload
+    setInputValue(container.querySelector('input[placeholder="600519.SH / 茅台 / MZ"]') as HTMLInputElement, '600519.SH')
+    const submitOrder = findButton('买入 600519.SH')!
+    expect(submitOrder.disabled).toBe(false)
+    await act(async () => { submitOrder.click() })
+    await flush()
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledWith(
+      { symbol: '600519.SH', side: 'buy', qty: 100, order_type: 'market' },
+      'acc_a',
+    )
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+    // OFF 删除规则直接透传
+    const delBtn = container.querySelector('button[title="删除规则"]') as HTMLButtonElement
+    await act(async () => { delBtn.click() })
+    await flush()
+    expect(mocks.api.paperAutoRuleDelete).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperAutoRuleDelete).toHaveBeenCalledWith('r1', 'acc_a')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+    // OFF 新建规则直接透传原 payload
+    await act(async () => { findButton('新建规则')!.click() })
+    await flush()
+    setInputValue(inputByLabel('规则名称'), '原样规则')
+    setInputValue(container.querySelector('input[placeholder="如: 前高突破 / sg_..."]') as HTMLInputElement, 's1')
+    await act(async () => { findButton('创建规则')!.click() })
+    await flush()
+    expect(mocks.api.paperAutoRuleCreate).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperAutoRuleCreate).toHaveBeenCalledWith({
+      name: '原样规则',
+      match_kind: 'strategy',
+      match_id: 's1',
+      side: 'buy',
+      size_mode: 'fixed_amount',
+      size_value: 10000,
+      order_type: 'next_open',
+      cooldown_days: 5,
+      enabled: true,
+    }, 'acc_a')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('URL ?paper_guard=1 临时预览不污染 localStorage，ON 态拦截非法草案并支持仅清本地草案', async () => {
+    seedGuardAccountData()
+    mount('/paper?paper_guard=1&foo=bar')
+    await flush()
+    expect(fakeLocal.getItem(PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY)).not.toBe('1')
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')).not.toBeNull()
+    await expandAccA()
+
+    // 非整手拦截
+    setInputValue(container.querySelector('input[placeholder="600519.SH / 茅台 / MZ"]') as HTMLInputElement, '600519.SH')
+    const qtyEl = inputByLabel('数量 (股')
+    setInputValue(qtyEl, '150')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="order-guard-errors"]')!.textContent).toContain('整数倍')
+    expect(mocks.api.paperOrderCreate).not.toHaveBeenCalled()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+    // 负值/非有限拦截
+    setInputValue(qtyEl, '-100')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="order-guard-errors"]')!.textContent).toContain('正数')
+    setInputValue(qtyEl, '')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="order-guard-errors"]')!.textContent).toContain('不能为空')
+    expect(mocks.api.paperOrderCreate).not.toHaveBeenCalled()
+
+    // 清空本地草案：先确认弹窗说明边界，确认后仅清本地并提示，0 服务端写
+    await act(async () => { (container.querySelector('[data-testid="order-clear-draft"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="guard-draft-boundary"]')!.textContent).toContain('不影响服务端已保存')
+    expect(mocks.api.paperOrderCancel).not.toHaveBeenCalled()
+    expect(mocks.api.paperAutoRuleDelete).not.toHaveBeenCalled()
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(container.querySelector('[data-testid="order-reset-notice"]')!.textContent).toContain('不影响服务端已保存')
+    expect((container.querySelector('input[placeholder="600519.SH / 茅台 / MZ"]') as HTMLInputElement).value).toBe('')
+  })
+
+  it('ON 态护栏 2：正常下单/规则先弹费率成交确认，确认后原 payload 深度相等透传，取消不发送', async () => {
+    seedGuardAccountData()
+    mount('/paper?paper_guard=1')
+    await flush()
+    await expandAccA()
+
+    setInputValue(container.querySelector('input[placeholder="600519.SH / 茅台 / MZ"]') as HTMLInputElement, '600519.SH')
+    setInputValue(inputByLabel('数量 (股'), '200')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    const dialog = container.querySelector('[role="dialog"]')!
+    expect(dialog).not.toBeNull()
+    expect(dialog.querySelector('[data-testid="guard-fee-assumptions"]')!.textContent).toContain('最低 5 元')
+    expect(mocks.api.paperOrderCreate).not.toHaveBeenCalled()
+
+    // 取消确认不发送
+    await act(async () => { (container.querySelector('[data-testid="guard-cancel"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperOrderCreate).not.toHaveBeenCalled()
+
+    // 再开并确认
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledWith(
+      { symbol: '600519.SH', side: 'buy', qty: 200, order_type: 'market' },
+      'acc_a',
+    )
+    // 正常定价不产生异常留痕
+    expect(loadAuditTrail()).toHaveLength(0)
+
+    // 自动规则 ON：空草案拦截，合法规则经确认后原 payload 透传
+    await act(async () => { findButton('新建规则')!.click() })
+    await flush()
+    await act(async () => { findButton('创建规则')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="rule-guard-errors"]')).not.toBeNull()
+    expect(mocks.api.paperAutoRuleCreate).not.toHaveBeenCalled()
+
+    setInputValue(inputByLabel('规则名称'), '护栏规则A')
+    setInputValue(container.querySelector('input[placeholder="如: 前高突破 / sg_..."]') as HTMLInputElement, 's1')
+    setInputValue(inputByLabel('每笔金额'), '5000')
+    setInputValue(inputByLabel('冷却天数'), '3')
+    await act(async () => { findButton('创建规则')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="guard-fee-assumptions"]')).not.toBeNull()
+    expect(mocks.api.paperAutoRuleCreate).not.toHaveBeenCalled()
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperAutoRuleCreate).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperAutoRuleCreate).toHaveBeenCalledWith({
+      name: '护栏规则A',
+      match_kind: 'strategy',
+      match_id: 's1',
+      side: 'buy',
+      size_mode: 'fixed_amount',
+      size_value: 5000,
+      order_type: 'next_open',
+      cooldown_days: 3,
+      enabled: true,
+    }, 'acc_a')
+  })
+
+  it('ON 态护栏 3：偏离超 ±10% 与异常报价必须勾选+填写依据才可提交，留痕可审计并可清空', async () => {
+    seedGuardAccountData()
+    mount('/paper?paper_guard=1')
+    await flush()
+    await expandAccA()
+
+    setInputValue(container.querySelector('input[placeholder="600519.SH / 茅台 / MZ"]') as HTMLInputElement, '600519.SH')
+    // 持仓现价 10，委托核价 12 → +20% 偏离
+    setInputValue(container.querySelector('input[aria-label="委托核价"]') as HTMLInputElement, '12')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+
+    expect(container.querySelector('[data-testid="guard-price-warning"]')!.textContent).toContain('+20.00%')
+    expect((container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).disabled).toBe(true)
+    await act(async () => { (container.querySelector('[data-testid="guard-abnormal-ack"]') as HTMLInputElement).click() })
+    expect((container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(mocks.api.paperOrderCreate).not.toHaveBeenCalled()
+
+    setInputValue(container.querySelector('[data-testid="guard-basis-input"]') as HTMLTextAreaElement, '盘口深度不足人工核价')
+    expect((container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledWith(
+      { symbol: '600519.SH', side: 'buy', qty: 100, order_type: 'market' },
+      'acc_a',
+    )
+    expect(loadAuditTrail()).toHaveLength(1)
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')!.textContent).toContain('盘口深度不足人工核价')
+
+    // 报价为 0 异常：覆盖参考现价为 0 → 触发异常提示与依据快捷选择
+    setInputValue(container.querySelector('input[aria-label="参考现价覆盖"]') as HTMLInputElement, '0')
+    setInputValue(container.querySelector('input[aria-label="委托核价"]') as HTMLInputElement, '')
+    await act(async () => { findButton('买入 600519.SH')!.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="guard-price-warning"]')!.textContent).toContain('报价异常')
+    await act(async () => { (container.querySelector('[data-testid="guard-abnormal-ack"]') as HTMLInputElement).click() })
+    await act(async () => { (Array.from(container.querySelectorAll('button')).find(b => b.textContent === '流动性不足采用限价保护') as HTMLButtonElement).click() })
+    await flush()
+    expect((container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(loadAuditTrail()).toHaveLength(2)
+    expect(mocks.api.paperOrderCreate).toHaveBeenCalledTimes(2)
+
+    // 清空留痕：本地与 sessionStorage 同步清空
+    await act(async () => { (container.querySelector('[data-testid="guard-audit-clear"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(loadAuditTrail()).toHaveLength(0)
+    expect(container.querySelector('[data-testid="guard-audit-list"]')!.textContent).toContain('暂无异常定价留痕记录')
+  })
+
+  it('ON 态护栏 4：撤单与删除规则二次确认，取消 0 调用原状态保留，确认后按原参数调用', async () => {
+    seedGuardAccountData()
+    mount('/paper?paper_guard=1')
+    await flush()
+    await expandAccA()
+
+    const cancelBtn = container.querySelector('button[title="撤单"]') as HTMLButtonElement
+    await act(async () => { cancelBtn.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="guard-impact"]')!.textContent).toContain('撤销')
+    expect(mocks.api.paperOrderCancel).not.toHaveBeenCalled()
+    await act(async () => { (container.querySelector('[data-testid="guard-cancel"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(mocks.api.paperOrderCancel).not.toHaveBeenCalled()
+    expect(container.querySelector('button[title="撤单"]')).not.toBeNull()
+
+    await act(async () => { cancelBtn.click() })
+    await flush()
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperOrderCancel).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperOrderCancel).toHaveBeenCalledWith('o1', 'acc_a')
+
+    const delBtn = container.querySelector('button[title="删除规则"]') as HTMLButtonElement
+    await act(async () => { delBtn.click() })
+    await flush()
+    expect(container.querySelector('[data-testid="guard-impact"]')!.textContent).toContain('删除')
+    expect(mocks.api.paperAutoRuleDelete).not.toHaveBeenCalled()
+    await act(async () => { (container.querySelector('[data-testid="guard-cancel"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperAutoRuleDelete).not.toHaveBeenCalled()
+
+    await act(async () => { delBtn.click() })
+    await flush()
+    await act(async () => { (container.querySelector('[data-testid="guard-confirm"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(mocks.api.paperAutoRuleDelete).toHaveBeenCalledTimes(1)
+    expect(mocks.api.paperAutoRuleDelete).toHaveBeenCalledWith('r1', 'acc_a')
+  })
+
+  it('显式按钮开启写 localStorage=1，一键关闭 replace 清 paper_guard 保留其它 query 且刷新不反弹', async () => {
+    seedGuardAccountData()
+    mount('/paper?foo=bar#keep')
+    await flush()
+    const toggle = container.querySelector('[data-testid="paper-guard-toggle"]') as HTMLButtonElement
+    await act(async () => { toggle.click() })
+    await flush()
+    expect(fakeLocal.getItem(PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY)).toBe('1')
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')).not.toBeNull()
+
+    // 开启态切换 view（单账户再返回），再关闭护栏，验证状态仍在原 Paper 树内
+    await act(async () => { toggle.click() })
+    await flush()
+    expect(fakeLocal.getItem(PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY)).toBe('0')
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')).toBeNull()
+    const locText = container.querySelector('[data-testid="router-loc"]')!.textContent!
+    expect(locText).toContain('foo=bar')
+    expect(locText).not.toContain('paper_guard')
+    expect(locText).toContain('#keep')
+
+    // 模拟刷新重挂载：仍为 OFF
+    act(() => root.unmount())
+    client.clear()
+    mount('/paper?foo=bar#keep')
+    await flush()
+    expect(container.querySelector('[data-testid="paper-guard-audit-panel"]')).toBeNull()
   })
 })

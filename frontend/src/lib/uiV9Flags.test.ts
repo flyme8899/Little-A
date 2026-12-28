@@ -205,3 +205,140 @@ describe('useUiV9WorkspaceNavFlag 交互与刷新不反弹', () => {
     expect(readState().enabled).toBe(false)
   })
 })
+
+import {
+  PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY,
+  PAPER_PLAN_GUARD_SESSION_PREVIEW_KEY,
+  readPaperGuardUrlParam,
+  resolvePaperPlanGuardEnabled,
+  safeResolvePaperPlanGuardEnabled,
+  usePaperPlanGuardFlag,
+} from './uiV9Flags'
+
+function GuardProbe({ storeProp }: { storeProp: KVStoreLike | null }) {
+  const { enabled, enableGuard, disableGuard } = usePaperPlanGuardFlag(storeProp)
+  const location = useLocation()
+  const [draft, setDraft] = useState('guard-draft-keep')
+  return createElement(
+    'div',
+    null,
+    createElement('output', { id: 'guard-state' }, JSON.stringify({ enabled, path: location.pathname, search: location.search, hash: location.hash, draft })),
+    createElement('input', {
+      id: 'guard-draft-input',
+      value: draft,
+      onChange: (e: { target: { value: string } }) => setDraft(e.target.value),
+    }),
+    createElement('button', { id: 'guard-enable', type: 'button', onClick: enableGuard }, '开启护栏'),
+    createElement('button', { id: 'guard-disable', type: 'button', onClick: disableGuard }, '关闭护栏'),
+  )
+}
+
+function readGuardState() {
+  return JSON.parse(host.querySelector('#guard-state')?.textContent ?? '{}') as {
+    enabled: boolean; path: string; search: string; hash: string; draft: string
+  }
+}
+
+async function renderGuardAt(entry: string, storeProp: KVStoreLike | null = store.api) {
+  await act(async () => {
+    root.render(createElement(MemoryRouter, { initialEntries: [entry] }, createElement(GuardProbe, { storeProp })))
+  })
+}
+
+describe('paper_plan_guard_v9_enabled 开关状态机', () => {
+  it('纯函数：默认 OFF，URL > session 预览 > 本地显式偏好；仅认 1/0；存储异常安全回 false', () => {
+    expect(readPaperGuardUrlParam('?paper_guard=1')).toBe(true)
+    expect(readPaperGuardUrlParam('?paper_guard=0')).toBe(false)
+    expect(readPaperGuardUrlParam('?paper_guard=yes')).toBeNull()
+    expect(readPaperGuardUrlParam('?paper_guard=2')).toBeNull()
+    expect(resolvePaperPlanGuardEnabled('', null, null)).toBe(false)
+    expect(resolvePaperPlanGuardEnabled('', '1', null)).toBe(true)
+    expect(resolvePaperPlanGuardEnabled('', '0', '1')).toBe(true)
+    expect(resolvePaperPlanGuardEnabled('', '1', '0')).toBe(false)
+    expect(resolvePaperPlanGuardEnabled('?paper_guard=0', '1', '1')).toBe(false)
+    expect(resolvePaperPlanGuardEnabled('?paper_guard=1', '0', '0')).toBe(true)
+
+    const throwingLocal: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    expect(safeResolvePaperPlanGuardEnabled('', throwingLocal)).toBe(false)
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
+    expect(safeResolvePaperPlanGuardEnabled('?paper_guard=1', store.api)).toBe(false)
+  })
+
+  it('URL ?paper_guard=1 只写本标签页 sessionStorage 预览、不污染 localStorage；刷新本标签保持、新标签不串', async () => {
+    store = makeMemStore({ [PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]: '0' })
+    await renderGuardAt('/paper?foo=bar&paper_guard=1#sec')
+    expect(readGuardState().enabled).toBe(true)
+    expect(store.data[PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]).toBe('0')
+    expect(window.sessionStorage.getItem(PAPER_PLAN_GUARD_SESSION_PREVIEW_KEY)).toBe('1')
+
+    // 模拟本标签刷新（重新挂载但 sessionStorage 仍在）
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderGuardAt('/paper?foo=bar')
+    expect(readGuardState().enabled).toBe(true)
+
+    // 模拟新标签页（清空 sessionStorage）：按本地显式偏好 '0' 回 OFF
+    window.sessionStorage.clear()
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderGuardAt('/paper?foo=bar')
+    expect(readGuardState().enabled).toBe(false)
+  })
+
+  it('显式开启/一键关闭：replace 仅移除 paper_guard 保留路径/其他 query/hash/表单，localStorage 写入且刷新不反弹', async () => {
+    store = makeMemStore()
+    await renderGuardAt('/paper?foo=bar&paper_guard=1#tab1')
+    expect(readGuardState().enabled).toBe(true)
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-disable')!.click() })
+    const st = readGuardState()
+    expect(st.enabled).toBe(false)
+    expect(st.path).toBe('/paper')
+    expect(new URLSearchParams(st.search).get('foo')).toBe('bar')
+    expect(new URLSearchParams(st.search).get('paper_guard')).toBeNull()
+    expect(st.hash).toBe('#tab1')
+    expect(st.draft).toBe('guard-draft-keep')
+    expect(store.data[PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]).toBe('0')
+    expect(window.sessionStorage.getItem(PAPER_PLAN_GUARD_SESSION_PREVIEW_KEY)).toBe('0')
+
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    window.sessionStorage.clear()
+    await renderGuardAt('/paper?foo=bar')
+    expect(readGuardState().enabled).toBe(false)
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-enable')!.click() })
+    expect(readGuardState().enabled).toBe(true)
+    expect(store.data[PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]).toBe('1')
+  })
+
+  it('?paper_guard=0 覆盖 localStorage=1 且不覆写本地持久值；存储全抛 SecurityError 不白屏且内存兜底可切', async () => {
+    store = makeMemStore({ [PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]: '1' })
+    await renderGuardAt('/paper?paper_guard=0')
+    expect(readGuardState().enabled).toBe(false)
+    expect(store.data[PAPER_PLAN_GUARD_LOCAL_STORAGE_KEY]).toBe('1')
+
+    const badStore: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    window.sessionStorage.clear()
+    await renderGuardAt('/paper', badStore)
+    expect(readGuardState().enabled).toBe(false)
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-enable')!.click() })
+    expect(readGuardState().enabled).toBe(true)
+    await act(async () => { host.querySelector<HTMLButtonElement>('#guard-disable')!.click() })
+    expect(readGuardState().enabled).toBe(false)
+  })
+
+  it('仅 sessionStorage 抛 SecurityError 时 ?paper_guard=1 仍开启且不崩', async () => {
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
+    await renderGuardAt('/paper?paper_guard=1&foo=bar')
+    expect(readGuardState().enabled).toBe(true)
+  })
+})
