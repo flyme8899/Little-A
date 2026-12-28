@@ -83,38 +83,59 @@ def test_event_snapshot_fields_and_alert_store_passthrough(tmp_path):
         assert stored[0][key] == ev[key]
 
 
-def test_validation_recorded_for_strategy_but_not_inherited_after_param_change():
-    eng = MonitorRuleEngine()
+def _strategy_engine(meta: dict):
+    return SimpleNamespace(get=lambda sid: SimpleNamespace(meta=meta))
+
+
+def test_strategy_validation_only_trusted_for_baseline_or_explicit_version():
+    from app.strategy import monitor_rules
+    from app.strategy.evidence_snapshot import strategy_baseline_rule
+
     meta = {
         "id": "demo",
+        "name": "示例策略",
         "validation_status": "reverse",
         "validation_note": "历史上该信号后 20 日显著跑输行业",
     }
-    eng._strategy_engine = SimpleNamespace(get=lambda sid: SimpleNamespace(meta=meta))
+    baseline = strategy_baseline_rule({"strategy_id": "demo"}, meta)
+    assert baseline["id"] == monitor_rules.strategy_rule_id("demo")
 
-    rule = {
-        "id": "sr1",
-        "name": "策略监控",
-        "type": "strategy",
-        "strategy_id": "demo",
-        "conditions": [],
-        "cooldown_seconds": 60,
-    }
-    first = eng._evidence_snapshot_fields(rule, "strategy", now=1_700_000_000.0)
+    eng = MonitorRuleEngine()
+    eng._strategy_engine = _strategy_engine(meta)
+    # 未改参 (参数指纹 == 默认基准) → 采信策略级验证状态
+    first = eng._evidence_snapshot_fields(baseline, "strategy", now=1_700_000_000.0)
     assert first["validation_status"] == "reverse"
-    assert first["rule_version"] == rule_version(rule)
+    assert first["rule_version"] == rule_version(baseline)
 
-    # 规则关键参数变化 → rule_version 变 → 旧验证状态不继承
-    changed = dict(rule, cooldown_seconds=120)
-    assert rule_version(changed) != rule_version(rule)
+    # 改任一语义参数 → rule_version 变 → 旧验证状态不继承
+    changed = dict(baseline, cooldown_seconds=120)
+    assert rule_version(changed) != rule_version(baseline)
     second = eng._evidence_snapshot_fields(changed, "strategy", now=1_700_000_100.0)
     assert second["validation_status"] == UNKNOWN
     assert second["validation_note"] == UNKNOWN
-    assert second["rule_version"] == rule_version(changed)
 
-    # 参数改回原值: 旧登记仍绑定原 rule_version (不按新参数自动重录)
-    third = eng._evidence_snapshot_fields(dict(rule), "strategy", now=1_700_000_200.0)
-    assert third["validation_status"] == "reverse"
+    # 模拟进程重启: 新引擎上改参规则首次触发仍是 unknown (不对任意参数自动绑定)
+    eng2 = MonitorRuleEngine()
+    eng2._strategy_engine = _strategy_engine(meta)
+    restarted = eng2._evidence_snapshot_fields(changed, "strategy", now=1_700_000_200.0)
+    assert restarted["validation_status"] == UNKNOWN
+
+    # 显式 validated_rule_version == 当前指纹 → 采信
+    explicit = dict(changed, validated_rule_version=rule_version(changed))
+    assert (
+        eng2._evidence_snapshot_fields(explicit, "strategy", now=1_700_000_300.0)[
+            "validation_status"
+        ]
+        == "reverse"
+    )
+    # 显式版本滞后 (参数又被改) → 回落 unknown
+    stale_explicit = dict(explicit, cooldown_seconds=999)
+    assert (
+        eng2._evidence_snapshot_fields(stale_explicit, "strategy", now=1_700_000_400.0)[
+            "validation_status"
+        ]
+        == UNKNOWN
+    )
 
 
 def test_registry_reason_codes():

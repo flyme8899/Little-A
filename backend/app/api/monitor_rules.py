@@ -519,23 +519,34 @@ def get_evidence_card(
     source: str | None = Query(None),
     event_type: str | None = Query(None, alias="type"),
 ):
-    """只读信号证据卡: 读既有告警与规则, 旧记录缺失字段显式 unknown, 绝不落盘。"""
+    """只读信号证据卡: 读既有告警与规则, 旧记录缺失字段显式 unknown, 绝不落盘。
+
+    - ``rule_id`` 不过 ``monitor_rules.ID_RE`` → 400;
+    - 规则与关联事件都不存在 → 404 (不返回 200 + rule_id: unknown 的假卡);
+    - 仅事件存在 (规则已删除) → 200 且保留事件里的真实 rule_id。
+    """
     from app.services import alert_store
 
+    rid = (rule_id or "").strip()
+    if not monitor_rules.ID_RE.match(rid):
+        raise HTTPException(status_code=400, detail="规则标识不合法")
+
     data_dir = _data_dir(request)
-    rule = monitor_rules.load_one(data_dir, rule_id)
+    rule = monitor_rules.load_one(data_dir, rid)
     events = alert_store.list_recent(
         data_dir, days=alert_store.MAX_DAYS, limit=alert_store.MAX_RECORDS
     )
     matched = _find_evidence_event(
         events,
-        rule_id=rule_id,
+        rule_id=rid,
         event_uid=event_uid,
         event_ts=event_ts,
         symbol=symbol,
         source=source,
         event_type=event_type,
     )
+    if rule is None and matched is None:
+        raise HTTPException(status_code=404, detail="规则与关联告警均不存在")
     return build_evidence_card(matched, rule, now_ms=int(time.time() * 1000))
 
 

@@ -43,15 +43,21 @@ export function safeResolveEvidenceCardEnabled(
   search: string,
   localStore: KVStoreLike | null,
 ): boolean {
+  // localStore 与 sessionStorage 分开 try/catch: localStore 抛 SecurityError 时
+  // 不得连坐吞掉合法的 ?evidence_card=1 或本标签页 sessionStorage 预览态。
+  let localPref: string | null = null
   try {
-    return resolveEvidenceCardEnabled(
-      search,
-      localStore ? localStore.getItem(EVIDENCE_CARD_LOCAL_STORAGE_KEY) : null,
-      window.sessionStorage.getItem(EVIDENCE_CARD_SESSION_PREVIEW_KEY),
-    )
+    localPref = localStore ? localStore.getItem(EVIDENCE_CARD_LOCAL_STORAGE_KEY) : null
   } catch {
-    return false
+    localPref = null
   }
+  let sessionPreview: string | null = null
+  try {
+    sessionPreview = window.sessionStorage.getItem(EVIDENCE_CARD_SESSION_PREVIEW_KEY)
+  } catch {
+    sessionPreview = null
+  }
+  return resolveEvidenceCardEnabled(search, localPref, sessionPreview)
 }
 
 function readSessionPreview(): string | null {
@@ -120,7 +126,10 @@ export function useEvidenceCardFlag(localStore: KVStoreLike | null): {
     } catch {
       localOk = false
     }
-    const persisted = localOk && writeSessionPreview('0')
+    // sessionStorage 无条件先写: localStorage 抛 SecurityError 短路不得连带跳过本标签页
+    // 预览态写入, 否则带 ?evidence_card=1 的分享链接关闭后会刷新反弹。
+    const sessionOk = writeSessionPreview('0')
+    const persisted = localOk && sessionOk
     memRef.current = persisted ? null : false
     forceRender(n => n + 1)
     if (readEvidenceCardUrlParam(location.search) !== null) {
@@ -142,7 +151,8 @@ export function useEvidenceCardFlag(localStore: KVStoreLike | null): {
     } catch {
       localOk = false
     }
-    const persisted = localOk && writeSessionPreview('1')
+    const sessionOk = writeSessionPreview('1')
+    const persisted = localOk && sessionOk
     memRef.current = persisted ? null : true
     forceRender(n => n + 1)
     if (readEvidenceCardUrlParam(location.search) !== null) {

@@ -113,14 +113,19 @@ describe('evidenceCardFlag 纯函数', () => {
     expect(stripEvidenceCardParam('')).toBe('')
   })
 
-  it('safeResolve 在存储抛异常时安全回 false', () => {
+  it('P3-1: safeResolve 分开捕获 localStore 与 sessionStorage, localStore 抛错不连坐 URL/预览态', () => {
     expect(safeResolveEvidenceCardEnabled('?evidence_card=1', null)).toBe(true)
     const broken: KVStoreLike = {
-      getItem: () => { throw new Error('denied') },
-      setItem: () => { throw new Error('denied') },
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
     }
-    // 与 uiV9Flags.safeResolve* 同口径: 存储读取抛异常时整条链路安全回 false。
-    expect(safeResolveEvidenceCardEnabled('?evidence_card=1', broken)).toBe(false)
+    // localStore 抛 SecurityError 仍尊重合法的 ?evidence_card=1
+    expect(safeResolveEvidenceCardEnabled('?evidence_card=1', broken)).toBe(true)
+    // sessionStorage 预览态同样不被连坐
+    window.sessionStorage.setItem(EVIDENCE_CARD_SESSION_PREVIEW_KEY, '1')
+    expect(safeResolveEvidenceCardEnabled('', broken)).toBe(true)
+    // 都没有 → 默认 false
+    window.sessionStorage.clear()
     expect(safeResolveEvidenceCardEnabled('', broken)).toBe(false)
   })
 })
@@ -184,5 +189,42 @@ describe('useEvidenceCardFlag', () => {
     expect(readState().enabled).toBe(false)
     await clickBtn('enable')
     expect(readState().enabled).toBe(true)
+  })
+
+  it('P1-1: localStore 抛 SecurityError 时仍写 sessionStorage, 回退后重挂载不反弹', async () => {
+    const denied: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await renderAt('/monitor?evidence_card=1', denied)
+    expect(readState().enabled).toBe(true)
+    expect(window.sessionStorage.getItem(EVIDENCE_CARD_SESSION_PREVIEW_KEY)).toBe('1')
+
+    await clickBtn('disable')
+    // sessionStorage 未被 localStore 短路跳过: 已写入 '0', URL 参数已清
+    expect(window.sessionStorage.getItem(EVIDENCE_CARD_SESSION_PREVIEW_KEY)).toBe('0')
+    expect(readState().search).toBe('')
+    expect(readState().enabled).toBe(false)
+
+    // 模拟刷新/重挂载: 全新 root + 新 hook 实例 (memRef=null, 无 URL 参数) 仍为 false, 不反弹
+    const host2 = document.createElement('div')
+    document.body.append(host2)
+    const root2 = createRoot(host2)
+    try {
+      await act(async () => {
+        root2.render(
+          createElement(
+            MemoryRouter,
+            { initialEntries: ['/monitor'] },
+            createElement(Probe, { storeProp: denied }),
+          ),
+        )
+      })
+      const raw = host2.querySelector('#state')?.textContent ?? '{}'
+      expect((JSON.parse(raw) as { enabled: boolean }).enabled).toBe(false)
+    } finally {
+      act(() => root2.unmount())
+      host2.remove()
+    }
   })
 })

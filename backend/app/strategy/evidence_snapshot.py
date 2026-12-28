@@ -27,6 +27,7 @@ MODE_INTRADAY = "intraday_forming"
 MODE_EOD = "eod_snapshot"
 MODE_CALENDAR = "calendar_only"
 OBSERVATION_MODES: tuple[str, ...] = (MODE_INTRADAY, MODE_EOD, MODE_CALENDAR, UNKNOWN)
+MARKET_DATA_STATUSES: tuple[str, ...] = ("fresh", "stale", UNKNOWN)
 
 #: 事件快照字段 (全部随事件 dict 落盘, 并经 GET /api/alerts 原样透传)。
 SNAPSHOT_FIELDS: tuple[str, ...] = (
@@ -38,6 +39,8 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "validation_note",
     "episode",
     "episode_id",
+    "market_data_status",
+    "data_freshness_recovered",
 )
 
 #: 规则里随运行/展示变化的易变键: 不进参数指纹 (改它们不该改 rule_version)。
@@ -49,6 +52,7 @@ _VOLATILE_RULE_KEYS = frozenset(
         "resolved_symbol_count",
         "last_triggered_at",
         "intraday_pool_status",
+        "validated_rule_version",
     }
 )
 
@@ -82,6 +86,25 @@ def _text(value: Any) -> str:
 def data_as_unknown(value: Any) -> Any:
     """公开版 ``_json_safe``: 非有限浮点等不可序列化值显式收敛为 ``unknown``。"""
     return _json_safe(value)
+
+
+def _market_status(value: Any) -> str:
+    """行情新鲜度状态: 只接受 fresh/stale/unknown, 其余一律 unknown。"""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if text in MARKET_DATA_STATUSES else UNKNOWN
+
+
+def _recovered_flag(value: Any) -> bool | str:
+    """陈旧恢复标记: 只接受 bool 或显式布尔字面量, 其余 unknown。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes"}:
+            return True
+        if text in {"false", "0", "no"}:
+            return False
+    return UNKNOWN
 
 
 def _timestamp(value: Any) -> int | str:
@@ -146,6 +169,8 @@ def build_event_snapshot(
     validation_note: Any = None,
     episode: Any = None,
     episode_id: Any = None,
+    market_status: Any = None,
+    freshness_recovered: Any = None,
 ) -> dict[str, Any]:
     """构造单个事件的只读证据快照字段 (缺失一律显式 unknown)。"""
     return {
@@ -157,6 +182,8 @@ def build_event_snapshot(
         "validation_note": _text(validation_note),
         "episode": _episode_no(episode),
         "episode_id": _text(episode_id),
+        "market_data_status": _market_status(market_status),
+        "data_freshness_recovered": _recovered_flag(freshness_recovered),
     }
 
 
@@ -170,6 +197,10 @@ def _normalize_field(field: str, value: Any) -> Any:
         return _timestamp(value)
     if field == "episode":
         return _episode_no(value)
+    if field == "market_data_status":
+        return _market_status(value)
+    if field == "data_freshness_recovered":
+        return _recovered_flag(value)
     return _text(value)
 
 
@@ -244,6 +275,93 @@ def resolve_rule_validation(
     return resolve_validation(registry, rule_id, rule_version(rule))
 
 
+def strategy_baseline_rule(
+    rule: Mapping[str, Any] | None,
+    strategy_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """策略监控规则的「默认基准」参数 (与 ``migrate_strategy_monitors`` 新建规则同形)。
+
+    用于判定用户是否改动过策略规则的任意语义参数: 只有当前 rule_version 与该基准
+    指纹精确一致时, 才采信策略级验证状态。
+    """
+    meta = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    sid = str((rule or {}).get("strategy_id") or meta.get("id") or "").strip()
+    if not sid:
+        return {}
+    name = str(meta.get("name") or sid)
+    from app.strategy import monitor_rules
+
+    return monitor_rules.normalize(
+        {
+            "id": monitor_rules.strategy_rule_id(sid),
+            "name": f"策略监控 · {name}",
+            "type": "strategy",
+            "scope": "all",
+            "strategy_id": sid,
+            "direction": "entry",
+            "notify_events": ["pool_entry", "pool_exit"],
+            "conditions": [],
+            "cooldown_seconds": 3600,
+            "enabled": True,
+        }
+    )
+
+
+def strategy_baseline_version(
+    rule: Mapping[str, Any] | None,
+    strategy_meta: Mapping[str, Any] | None = None,
+) -> str:
+    """策略默认基准规则的参数指纹; 无 strategy_id 时 ``unknown``。"""
+    baseline = strategy_baseline_rule(rule, strategy_meta)
+    return rule_version(baseline) if baseline else UNKNOWN
+
+
+def resolve_strategy_validation(
+    rule: Mapping[str, Any] | None,
+    strategy_meta: Mapping[str, Any] | None = None,
+    *,
+    registry: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """strategy 规则的验证状态是否可采信 (改参/重启后首触一律不继承)。
+
+    只有两条路能采信策略级 ``validation_status``:
+      1. 规则显式携带 ``validated_rule_version`` 且等于当前 rule_version;
+      2. 当前 rule_version 精确等于该策略「默认基准参数」指纹 (即没改过语义参数)。
+    其它情况回落 ``unknown``: 曾采信过但参数被改 → ``rule_version_changed``;
+    从未匹配基准 (含重启后首次触发) → ``rule_version_unmatched``。
+    """
+    if not isinstance(rule, Mapping) or rule.get("type") != "strategy":
+        return UNKNOWN, UNKNOWN, "not_strategy_rule"
+    meta = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    current = rule_version(rule)
+    if current == UNKNOWN:
+        return UNKNOWN, UNKNOWN, "rule_version_unknown"
+    status = _text(meta.get("validation_status"))
+    note = _text(meta.get("validation_note"))
+    if status == UNKNOWN:
+        return UNKNOWN, UNKNOWN, "no_strategy_validation"
+
+    explicit = _text(rule.get("validated_rule_version"))
+    if explicit != UNKNOWN:
+        if explicit != current:
+            return UNKNOWN, UNKNOWN, "rule_version_changed"
+        accepted = True
+    else:
+        accepted = current == strategy_baseline_version(rule, meta)
+
+    if accepted:
+        if registry is not None:
+            record_validation(registry, rule, status, note)
+        return status, note, "ok"
+
+    rule_id = str(rule.get("id") or "").strip()
+    recorded = registry.get(rule_id) if isinstance(registry, dict) else None
+    recorded_version = recorded.get("rule_version") if isinstance(recorded, Mapping) else None
+    if recorded_version is not None and _text(recorded_version) != current:
+        return UNKNOWN, UNKNOWN, "rule_version_changed"
+    return UNKNOWN, UNKNOWN, "rule_version_unmatched"
+
+
 def market_data_status(
     asof_ts: Any,
     now_ms: Any,
@@ -272,8 +390,38 @@ class EpisodeTracker:
       ``episode_id`` 与旧 episode 不同 (不沿用旧已解除快照)。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_states: int = 4096) -> None:
         self._state: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._max_states = max(1, int(max_states))
+        self._seq = 0
+
+    def __len__(self) -> int:
+        return len(self._state)
+
+    def tracked_rules(self) -> set[str]:
+        """当前仍持有状态的规则 id 集合 (观测/测试用)。"""
+        return {key[0] for key in self._state}
+
+    def prune_rules(self, active_ids: Iterable[Any]) -> int:
+        """丢弃不在 ``active_ids`` 内的规则状态 (删规则/停用/改参时调用)。"""
+        alive = {str(x) for x in active_ids}
+        dropped = [key for key in self._state if key[0] not in alive]
+        for key in dropped:
+            self._state.pop(key, None)
+        return len(dropped)
+
+    def clear_rule(self, rule_id: Any) -> int:
+        """丢弃单条规则的全部 episode 状态。"""
+        rid = str(rule_id or "")
+        dropped = [key for key in self._state if key[0] == rid]
+        for key in dropped:
+            self._state.pop(key, None)
+        return len(dropped)
+
+    def _evict_overflow(self) -> None:
+        while len(self._state) > self._max_states:
+            oldest = min(self._state, key=lambda k: self._state[k].get("touched", 0))
+            self._state.pop(oldest, None)
 
     @staticmethod
     def _episode_id(rule_id: str, subject: str, namespace: str, episode: int) -> str:
@@ -308,6 +456,7 @@ class EpisodeTracker:
         rid, sub, ns = str(rule_id or ""), str(subject or ""), str(namespace or "alert")
         key = (rid, sub, ns)
         state = self._state.get(key)
+        self._seq += 1
         if active:
             if state is None:
                 state = {
@@ -324,6 +473,8 @@ class EpisodeTracker:
                 state["recurred"] = True
                 state["opened_at"] = now
                 state["resolved_at"] = None
+            state["touched"] = self._seq
+            self._evict_overflow()
             return self._view(rid, sub, ns, state)
         if state is None:
             return {
@@ -337,6 +488,8 @@ class EpisodeTracker:
         if state.get("active"):
             state["active"] = False
             state["resolved_at"] = now
+        state["touched"] = self._seq
+        self._evict_overflow()
         return self._view(rid, sub, ns, state)
 
     def resolve_missing(
@@ -374,9 +527,43 @@ class EventReplayLedger:
     symbol, message)`` 规范化指纹。入账时只做只读归一化 (缺字段 → unknown)。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 2048) -> None:
         self._seen: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
+        self._max_entries = max(1, int(max_entries))
+
+    def _evict_overflow(self) -> None:
+        while len(self._order) > self._max_entries:
+            oldest = self._order.pop(0)
+            self._seen.pop(oldest, None)
+
+    def prune_rules(self, active_ids: Iterable[Any]) -> int:
+        """丢弃不在 ``active_ids`` 内规则的事件 (删规则/停用/改参时调用)。"""
+        alive = {str(x) for x in active_ids}
+        drop = {
+            ident
+            for ident in self._order
+            if str(self._seen.get(ident, {}).get("rule_id") or "") not in alive
+        }
+        if drop:
+            self._order = [ident for ident in self._order if ident not in drop]
+            for ident in drop:
+                self._seen.pop(ident, None)
+        return len(drop)
+
+    def clear_rule(self, rule_id: Any) -> int:
+        """丢弃单条规则的全部账本条目。"""
+        rid = str(rule_id or "")
+        drop = {
+            ident
+            for ident in self._order
+            if str(self._seen.get(ident, {}).get("rule_id") or "") == rid
+        }
+        if drop:
+            self._order = [ident for ident in self._order if ident not in drop]
+            for ident in drop:
+                self._seen.pop(ident, None)
+        return len(drop)
 
     @staticmethod
     def identity(event: Mapping[str, Any]) -> str:
@@ -408,6 +595,7 @@ class EventReplayLedger:
             }
         self._seen[ident] = normalized
         self._order.append(ident)
+        self._evict_overflow()
         return {
             "accepted": True,
             "duplicate": False,
@@ -421,6 +609,10 @@ class EventReplayLedger:
     def __len__(self) -> int:
         return len(self._order)
 
+    def tracked_rules(self) -> set[str]:
+        """账本条目覆盖到的规则 id 集合 (观测/测试用)。"""
+        return {str(ev.get("rule_id") or "") for ev in self._seen.values()}
+
     def __contains__(self, event: Mapping[str, Any]) -> bool:
         return self.identity(event) in self._seen
 
@@ -428,9 +620,38 @@ class EventReplayLedger:
 class DataFreshnessTracker:
     """陈旧数据恢复状态机: 陈旧/不可判 → 恢复新鲜 → 正常重新判定且不继承旧陈旧态。"""
 
-    def __init__(self, *, max_age_seconds: float = 900.0) -> None:
+    def __init__(self, *, max_age_seconds: float = 900.0, max_keys: int = 1024) -> None:
         self._max_age_seconds = float(max_age_seconds)
         self._state: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._max_keys = max(1, int(max_keys))
+        self._seq = 0
+
+    def __len__(self) -> int:
+        return len(self._state)
+
+    def tracked_rules(self) -> set[str]:
+        """当前仍持有状态的 rule_id 集合 (观测/测试用)。"""
+        return {key[0] for key in self._state if key}
+
+    def prune_rules(self, active_ids: Iterable[Any]) -> int:
+        """丢弃首段不是存活 rule_id 的新鲜度状态。"""
+        alive = {str(x) for x in active_ids}
+        dropped = [key for key in self._state if not key or key[0] not in alive]
+        for key in dropped:
+            self._state.pop(key, None)
+        return len(dropped)
+
+    def clear_rule(self, rule_id: Any) -> int:
+        rid = str(rule_id or "")
+        dropped = [key for key in self._state if key and key[0] == rid]
+        for key in dropped:
+            self._state.pop(key, None)
+        return len(dropped)
+
+    def _evict_overflow(self) -> None:
+        while len(self._state) > self._max_keys:
+            oldest = min(self._state, key=lambda k: self._state[k].get("touched", 0))
+            self._state.pop(oldest, None)
 
     def observe(
         self,
@@ -452,8 +673,13 @@ class DataFreshnessTracker:
             "undecidable": status == UNKNOWN,
             "recovered": recovered,
         }
+        self._seq += 1
+        entry["touched"] = self._seq
         self._state[state_key] = entry
-        return dict(entry)
+        self._evict_overflow()
+        view = dict(entry)
+        view.pop("touched", None)
+        return view
 
     def state_of(self, key: tuple[str, ...] | str) -> str:
         state_key = (key,) if isinstance(key, str) else tuple(str(k) for k in key)

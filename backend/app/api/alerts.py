@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.services import alert_store
+from app.strategy.evidence_snapshot import EventReplayLedger
 
 router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 
@@ -35,6 +36,18 @@ def list_alerts(
     events = alert_store.list_recent(
         _data_dir(request), days=days, limit=limit, source=source, type=type,
     )
+    # 历史读取兼容 (只读): 旧记录缺失的证据快照字段显式还原为 unknown (浅拷贝,
+    # 绝不回写磁盘); 同一响应内按事件身份去重 (旧事件重放幂等, 不重复叠加)。
+    ledger = EventReplayLedger(max_entries=max(1, limit))
+    normalized: list[dict] = []
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        ingested = ledger.ingest(item)
+        if ingested["duplicate"]:
+            continue
+        normalized.append(ingested["event"])
+    events = normalized
     if ext_columns and events:
         try:
             from app.api.screener import _load_ext_value_maps, _rows_with_ext

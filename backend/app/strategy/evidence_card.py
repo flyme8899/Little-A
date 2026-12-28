@@ -27,6 +27,7 @@ from app.strategy.evidence_snapshot import (
     normalize_event_evidence,
     observation_mode,
     resolve_rule_validation,
+    resolve_strategy_validation,
     rule_version,
 )
 
@@ -139,9 +140,15 @@ def build_evidence_card(
     if norm is not None:
         validation_status = norm["validation_status"]
         validation_note = norm["validation_note"]
-    elif validation_registry is not None:
+    elif isinstance(rule, Mapping) and rule.get("type") == "strategy":
+        registry = validation_registry if isinstance(validation_registry, dict) else None
+        resolved_status, resolved_note, _reason = resolve_strategy_validation(
+            rule, None, registry=registry
+        )
+        validation_status, validation_note = resolved_status, resolved_note
+    elif isinstance(rule, Mapping):
         resolved_status, resolved_note, _reason = resolve_rule_validation(
-            validation_registry, rule
+            validation_registry if isinstance(validation_registry, Mapping) else {}, rule
         )
         validation_status, validation_note = resolved_status, resolved_note
     else:
@@ -173,12 +180,19 @@ def build_evidence_card(
     if expired:
         blocks.append(BLOCK_EVIDENCE_EXPIRED)
 
-    missing: list[str] = []
+    # 统一源: 六个核心证据字段先按同一规则解析 (extra 优先, 回退 event, 经 _evidence_value
+    # 规范化), 卡片主体与 blocks_and_missing.missing 共用同一份 resolved, 杜绝
+    # 「字段是 unknown 但 missing 漏列」的分裂。
+    resolved_fields: dict[str, Any] = {}
     for field in REQUIRED_EVIDENCE_FIELDS:
         raw = extra.get(field)
-        if raw is None and event is not None and isinstance(event, Mapping):
+        if raw is None and isinstance(event, Mapping):
             raw = event.get(field)
-        if _evidence_value(raw) == UNKNOWN:
+        resolved_fields[field] = _evidence_value(raw)
+
+    missing: list[str] = []
+    for field in REQUIRED_EVIDENCE_FIELDS:
+        if resolved_fields[field] == UNKNOWN:
             missing.append(field)
     if asof is None:
         missing.append("market_asof_ts")
@@ -208,23 +222,33 @@ def build_evidence_card(
         "evidence_schema_version": (
             norm["evidence_schema_version"] if norm is not None else UNKNOWN
         ),
-        "sample_purpose": _evidence_value(extra.get("sample_purpose")),
-        "pool": _evidence_value(extra.get("pool")),
-        "time_window": _evidence_value(extra.get("time_window")),
-        "executable_at": _evidence_value(extra.get("executable_at")),
+        "sample_purpose": resolved_fields["sample_purpose"],
+        "pool": resolved_fields["pool"],
+        "time_window": resolved_fields["time_window"],
+        "executable_at": resolved_fields["executable_at"],
         "blocks_and_missing": {"blocks": blocks, "missing": missing},
-        "cost_assumption": _evidence_value(extra.get("cost_assumption")),
-        "benchmark_comparison": _evidence_value(extra.get("benchmark_comparison")),
+        "cost_assumption": resolved_fields["cost_assumption"],
+        "benchmark_comparison": resolved_fields["benchmark_comparison"],
         "status": status,
         "expires_at": expires_at,
         "validation_status": validation_status,
         "validation_note": validation_note,
         "episode": norm["episode"] if norm is not None else UNKNOWN,
         "episode_id": norm["episode_id"] if norm is not None else UNKNOWN,
-        "event_ts": norm.get("ts") if (norm is not None and norm.get("ts") is not None) else UNKNOWN,
+        "event_ts": _event_ts(norm),
         "stale": stale,
     }
-    return card
+    # 返回前递归兜底清洗: 任何非有限浮点/不可序列化值都收敛为 unknown,
+    # 保证 json.dumps(allow_nan=False) 与 FastAPI 响应永不因 NaN/Inf 抛 500。
+    return data_as_unknown(card)
+
+
+def _event_ts(norm: Mapping[str, Any] | None) -> int | str:
+    """事件时间戳: 仅有限数值可用, 非法/NaN/Inf 一律 unknown (不穿透到响应)。"""
+    if norm is None:
+        return UNKNOWN
+    ts = _as_ts(norm.get("ts"))
+    return ts if ts is not None else UNKNOWN
 
 
 def card_to_json(card: Mapping[str, Any]) -> str:

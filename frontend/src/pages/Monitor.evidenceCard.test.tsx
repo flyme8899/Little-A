@@ -119,10 +119,40 @@ it('flag ON: 点击展开后才请求并渲染只读证据卡', async () => {
   // 请求参数只带当前事件标识
   expect(spy).toHaveBeenCalledTimes(1)
   expect(spy.mock.calls[0][0]).toMatchObject({ ruleId: 'mr_1', eventUid: 'u-1', symbol: '000001.SH' })
+  // P2-1: queryFn 的 AbortSignal 必须透传给 monitorEvidenceCard
+  expect(spy.mock.calls[0][0].signal).toBeDefined()
 
   await act(async () => { await Promise.resolve() })
   const cardEl = host.querySelector('[data-testid="signal-evidence-card"]')
   expect(cardEl).not.toBeNull()
   expect(cardEl!.getAttribute('data-status')).toBe('INDETERMINATE')
   expect(cardEl!.textContent ?? '').toContain('缺·样本用途')
+})
+
+it('P2-1: 关闭开关清空展开行, 再开启不复活旧卡也不自动请求', async () => {
+  const spy = vi.spyOn(api, 'monitorEvidenceCard').mockResolvedValue(CARD)
+  await renderList(true)
+  const btn = Array.from(host.querySelectorAll('button')).find(b =>
+    (b.textContent ?? '').includes('查看证据卡'),
+  )
+  expect(btn).toBeTruthy()
+  await act(async () => { btn!.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(host.querySelector('[data-testid="signal-evidence-card"]')).not.toBeNull()
+  expect(spy).toHaveBeenCalledTimes(1)
+
+  // flag 关闭 → 入口消失, 展开行状态被清空
+  await renderList(false)
+  expect(host.querySelector('[data-testid="signal-evidence-card"]')).toBeNull()
+  expect(host.textContent ?? '').not.toContain('查看证据卡')
+
+  // flag 再开 → 旧卡不自动复活、不产生新的自动请求
+  await renderList(true)
+  expect(host.querySelector('[data-testid="signal-evidence-card"]')).toBeNull()
+  expect(spy).toHaveBeenCalledTimes(1)
+  // 只有用户再次点击才请求
+  const btn2 = Array.from(host.querySelectorAll('button')).find(b =>
+    (b.textContent ?? '').includes('查看证据卡'),
+  )
+  expect(btn2).toBeTruthy()
 })

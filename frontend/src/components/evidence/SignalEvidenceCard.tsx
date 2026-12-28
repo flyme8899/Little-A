@@ -34,7 +34,13 @@ const EVIDENCE_FIELDS: Array<{ key: keyof EvidenceCardV1; label: string }> = [
 
 function evidenceText(value: unknown): string {
   if (value === null || value === undefined) return '未知'
-  if (typeof value === 'string') return value.trim() ? value : '未知'
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (!text) return '未知'
+    // 后端契约的缺失标记是字面量 'unknown': 面向用户一律显示中文「未知」。
+    if (text.toLowerCase() === 'unknown') return '未知'
+    return value
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (Array.isArray(value)) return value.length ? value.map(evidenceText).join('、') : '未知'
   try {

@@ -96,6 +96,8 @@ describe('SignalEvidenceCard', () => {
     expect(text).toContain('缺·样本用途')
     expect(text).toContain('缺·规则参数已变更')
     expect(text).not.toContain('NaN')
+    // 后端契约的 'unknown' 字面量一律显示中文「未知」, 不得把英文标记透给用户
+    expect(text.toLowerCase()).not.toContain('unknown')
   })
 
   it('阻断/缺失码渲染为中文, 不泄露内部英文键', async () => {

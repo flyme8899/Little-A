@@ -542,13 +542,14 @@ function AlertEvidenceCardPanel({ ev }: { ev: AlertEvent }) {
     enabled: ruleId.length > 0,
     staleTime: 60_000,
     retry: false,
-    queryFn: () => api.monitorEvidenceCard({
+    queryFn: ({ signal }) => api.monitorEvidenceCard({
       ruleId,
       eventUid: typeof ev.uid === 'string' ? ev.uid : undefined,
       eventTs: typeof ev.ts === 'number' ? ev.ts : undefined,
       symbol: typeof ev.symbol === 'string' ? ev.symbol : undefined,
       source: typeof ev.source === 'string' ? ev.source : undefined,
       type: typeof ev.type === 'string' ? ev.type : undefined,
+      signal,
     }),
   })
   if (!ruleId) return null
@@ -571,6 +572,10 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
   const navigate = useNavigate()
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [evidenceCardRowKey, setEvidenceCardRowKey] = useState<string | null>(null)
+  // flag 关闭时清掉已展开行: 再次开启不自动复活旧卡, 也不产生自动请求。
+  useEffect(() => {
+    if (!evidenceCardEnabled) setEvidenceCardRowKey(null)
+  }, [evidenceCardEnabled])
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [previewEv, setPreviewEv] = useState<AlertEvent | null>(null)
   const [memberPreview, setMemberPreview] = useState<{ symbol: string; name?: string } | null>(null)
