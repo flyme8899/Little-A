@@ -93,9 +93,13 @@ export function Auth() {
         {/* Logo */}
         <div className="mb-6 flex flex-col items-center gap-1.5 text-center">
           <Logo className="h-10 w-10 text-[#8B5CF6]" label={brand.ariaLabel} />
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">{brand.name}</h1>
+          <h1 className="max-w-full truncate text-lg font-semibold tracking-tight text-foreground" title={brand.name}>
+            {brand.name}
+          </h1>
           {brand.zhName && (
-            <p className="text-xs text-muted">{brand.zhName}</p>
+            <p className="max-w-full truncate text-xs text-muted" title={brand.zhName}>
+              {brand.zhName}
+            </p>
           )}
         </div>
 

@@ -51,6 +51,7 @@ const HIGHLIGHTS = [
 export function Onboarding() {
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const brand = resolveAppBrand()
 
   const [step, setStep] = useState(0)
 
@@ -99,17 +100,17 @@ export function Onboarding() {
 
       {/* 顶栏:logo + 进度指示 */}
       <header className="relative z-10 flex items-center justify-between px-6 py-4 border-b border-border">
-        <div className="flex items-center gap-2.5 text-foreground">
+        <div className="flex items-center gap-2.5 text-foreground min-w-0">
           <Logo
             size={24}
-            label={resolveAppBrand().ariaLabel}
+            label={brand.ariaLabel}
             className="shrink-0"
             style={{ color: BRAND, filter: `drop-shadow(0 0 8px ${BRAND}55)` }}
           />
           <div className="flex items-baseline gap-1.5 min-w-0">
-            <span className="text-sm font-semibold tracking-tight truncate">{resolveAppBrand().name}</span>
-            {resolveAppBrand().zhName && (
-              <span className="text-[11px] text-muted truncate">{resolveAppBrand().zhName}</span>
+            <span className="text-sm font-semibold tracking-tight truncate">{brand.name}</span>
+            {brand.zhName && (
+              <span className="text-[11px] text-muted truncate">{brand.zhName}</span>
             )}
           </div>
         </div>
@@ -217,6 +218,7 @@ function DisclaimerStep({ onNext }: { onNext: () => void }) {
 // ===== Step 1: 欢迎 =====
 
 function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => void }) {
+  const brand = resolveAppBrand()
   return (
     <div className="text-center">
       {/* 品牌 badge */}
@@ -231,10 +233,10 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
       </motion.div>
 
       <h1 className="mt-6 text-3xl font-bold text-foreground tracking-tight">
-        欢迎使用 {resolveAppBrand().ariaLabel}
+        欢迎使用 {brand.ariaLabel}
       </h1>
       <p className="mt-3 text-sm text-secondary leading-relaxed max-w-md mx-auto">
-        {resolveAppBrand().tagline} —— 行情看板、条件选股、异动监控、个股分析、盘后复盘与量化回测一体化。
+        {brand.tagline} —— 行情看板、条件选股、异动监控、个股分析、盘后复盘与量化回测一体化。
         花一分钟配置，即可开始使用。
       </p>
 

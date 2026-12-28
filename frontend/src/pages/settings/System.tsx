@@ -38,6 +38,7 @@ export function SettingsSystemPanel() {
       qc.setQueryData(QK.newsMxHot, data)
     },
   })
+  const brand = resolveAppBrand()
   const [extTpl, setExtTpl] = useState(() => loadStockExternalTemplate())
   const [clearing, setClearing] = useState(false)
 
@@ -463,8 +464,8 @@ export function SettingsSystemPanel() {
 
         <div className="flex items-center justify-between gap-4 py-2">
           <div className="min-w-0">
-            <div className="text-sm text-foreground">{resolveAppBrand().ariaLabel}</div>
-            <div className="text-[11px] text-muted truncate">{resolveAppBrand().tagline}</div>
+            <div className="text-sm text-foreground truncate">{brand.ariaLabel}</div>
+            <div className="text-[11px] text-muted truncate">{brand.tagline}</div>
           </div>
           <a
             href={REPO_URL}
