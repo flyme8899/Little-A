@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, timedelta
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ import polars as pl
 
 from app.fund_flow import etf_inflow, etf_meta
 from app.fund_flow import query as ff_query
+from app.market_time import cn_today
 from app.services.json_safe import json_safe
 
 SCHEMA_VERSION = "etf_center_v1"
@@ -646,7 +647,7 @@ def coverage(*, root: Path, days: int = 30) -> dict[str, Any]:
     share_dates = _partition_dates(root, "fund_flow/etf_shares")
     all_dates = sorted(set(kline_dates) | set(share_dates))
     trading_dates = all_dates[-days:] if all_dates else []
-    today = date.today()
+    today = cn_today()
     calendar = [
         (today - timedelta(days=offset)).isoformat()
         for offset in range(days - 1, -1, -1)
