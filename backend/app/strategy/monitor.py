@@ -1920,8 +1920,10 @@ class MonitorRuleEngine:
         else:
             return []  # 非默认手数/已知金额口径 fail-closed, 不静默回退
 
-        if _finite_threshold(threshold) is None:
+        th_val = _finite_threshold(threshold)
+        if th_val is None or th_val < 1:
             return []
+        threshold = th_val
 
         cooldown = rule.get("cooldown_seconds", 300)
         severity = rule.get("severity", "warn")

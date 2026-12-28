@@ -421,7 +421,11 @@ def normalize(rule: dict) -> dict:
     if r.get("type") == "volume_delta":
         if r.get("cooldown_seconds") is None:
             r["cooldown_seconds"] = 300
-        r["metric"] = r["metric"] if r.get("metric") in VD_METRICS else "volume"
+        # 仅在 metric 缺失/None/空字符串时补默认 volume; 显式非空未知值保留原样交由 validate 拒绝
+        if "metric" not in rule or rule.get("metric") is None or rule.get("metric") == "":
+            r["metric"] = "volume"
+        else:
+            r["metric"] = rule["metric"]
         r.setdefault("threshold_volume", 9000)
         r.setdefault("threshold_amount", 1e6)
         r["basic_filter"] = {**VD_BASIC_FILTER_DEFAULTS, **(r.get("basic_filter") or {})}

@@ -32,6 +32,8 @@ def _qs(monkeypatch, *, continuous: bool = True):
 
     qs = QuoteService.__new__(QuoteService)
     qs._prev_stock_volume = None
+    qs._vol_regress_counts = {}
+    qs._amt_regress_counts = {}
     qs._prev_volume_fetched_at = None
     qs._prev_volume_date = None
     qs._volume_delta = {}
@@ -419,3 +421,166 @@ def test_strategy_validate_rejects_bool_and_non_finite(bad, kind):
         rule["cooldown_seconds"] = bad
     with pytest.raises(ValueError):
         monitor_rules.validate(rule)
+
+
+
+# ── R2 对抗测试: Grok R1 2 P2 + 3 P3 清零验证 ──────────────────
+
+def _vd_seq(qs, rows_seq):
+    out = []
+    for i, rec in enumerate(rows_seq, start=1):
+        qs._update_volume_delta([rec], 1_000_000.0 + i * 6_000.0)
+        out.append(dict(qs._volume_delta))
+    return out
+
+
+def test_r2_p2_1_single_round_volume_and_amount_regression_no_fake_spike(monkeypatch):
+    qs = _qs(monkeypatch)
+    seq = _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 0, "amount": 0.0},
+        {"symbol": SYM_A, "volume": 500_100, "amount": 5_002_500.0},
+    ])
+    assert seq[0] == {}  # 首轮仅建基线
+    assert SYM_A not in seq[1], f"第2轮回退不得产生假增量: {seq[1]}"
+    assert seq[2].get(SYM_A) == (100.0, 2500.0), f"第3轮恢复须精确输出增量 (100, 2500): {seq[2]}"
+
+
+def test_r2_p2_1_volume_regression_independent_from_amount(monkeypatch):
+    qs = _qs(monkeypatch)
+    seq = _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 0, "amount": 5_001_000.0},  # 仅量回退, 额正常增
+        {"symbol": SYM_A, "volume": 500_100, "amount": 5_003_000.0},
+    ])
+    assert SYM_A not in seq[1]
+    # 第3轮量基线仍是 500_000 -> dv=100; 额基线未被第2轮量回退污染 (第2轮额正常累进时基线可更新为 5_001_000 或保留, 均不得算出全额假突增)
+    dv, da = seq[2][SYM_A]
+    assert dv == 100.0
+    assert da is not None and 0 <= da < 10_000.0
+
+
+def test_r2_p2_1_consecutive_two_rounds_regression_accepts_new_baseline(monkeypatch):
+    qs = _qs(monkeypatch)
+    seq = _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 1_000, "amount": 10_000.0},   # 第1轮回退: 无增量, 保旧基线
+        {"symbol": SYM_A, "volume": 1_100, "amount": 10_500.0},   # 仍低于旧基线 (连续第2轮): 接受新基线, 本轮不输出增量
+        {"symbol": SYM_A, "volume": 1_300, "amount": 12_000.0},   # 新基线上正常增量
+    ])
+    assert SYM_A not in seq[1], seq[1]
+    assert SYM_A not in seq[2], seq[2]
+    assert seq[3].get(SYM_A) == (200.0, 1500.0), seq[3]
+
+
+def test_r2_p2_1_reset_clears_regression_counters(monkeypatch):
+    qs = _qs(monkeypatch)
+    _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 0, "amount": 0.0},  # 累计 1 次回退计数
+    ])
+    assert getattr(qs, "_vol_regress_counts", {}) == {SYM_A: 1}
+    qs.stop()
+    assert getattr(qs, "_vol_regress_counts", {}) == {}
+    assert getattr(qs, "_amt_regress_counts", {}) == {}
+    # stop 后计数与基线均已清零: 新基线上正常增量后首轮回退仍只计第 1 次 (保基线不输出), 恢复后正常差值
+    seq = _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 1_000, "amount": 10_000.0},
+        {"symbol": SYM_A, "volume": 1_200, "amount": 12_000.0},
+        {"symbol": SYM_A, "volume": 800, "amount": 8_000.0},
+        {"symbol": SYM_A, "volume": 1_300, "amount": 13_000.0},
+    ])
+    assert seq[1].get(SYM_A) == (200.0, 2000.0)
+    assert SYM_A not in seq[2]
+    assert seq[3].get(SYM_A) == (100.0, 1000.0)
+
+
+@pytest.mark.parametrize("bad_metric", ["Amount", "foo", "VOLUME", "turnover"], ids=["Amount", "foo", "VOLUME", "turnover"])
+def test_r2_p2_2_post_and_upsert_unknown_metric_rejected_422_zero_saved(tmp_path, bad_metric):
+    client = _build_client(tmp_path)
+    payload = {
+        "id": "vd_bad_m", "name": "坏metric", "type": "volume_delta", "scope": "all",
+        "metric": bad_metric, "threshold_amount": 5_000_000,
+    }
+    r = client.post("/api/monitor-rules", json=payload)
+    assert r.status_code == 422, f"期望422实得 {r.status_code}: {r.text[:200]}"
+    assert "Traceback" not in r.text
+    assert monitor_rules.load_all(tmp_path) == []
+    # 先存合法规则再 upsert 同 id 坏 metric 也不得覆盖
+    ok = dict(payload, metric="volume", threshold_volume=9000)
+    assert client.post("/api/monitor-rules", json=ok).status_code == 200
+    r2 = client.post("/api/monitor-rules", json=payload)
+    assert r2.status_code == 422
+    saved = monitor_rules.load_all(tmp_path)
+    assert len(saved) == 1 and saved[0]["metric"] == "volume"
+
+
+def test_r2_p2_2_normalize_default_only_for_missing_or_blank_metric():
+    for r_in in (
+        {"id": "v1", "name": "量增", "type": "volume_delta"},
+        {"id": "v1", "name": "量增", "type": "volume_delta", "metric": None},
+        {"id": "v1", "name": "量增", "type": "volume_delta", "metric": ""},
+    ):
+        r = monitor_rules.normalize(r_in)
+        assert r["metric"] == "volume", r
+        monitor_rules.validate(r)  # 补默认后应可合法通过
+    for bad in ("Amount", "unknown", "turnover"):
+        r = monitor_rules.normalize({"id": "v1", "name": "量增", "type": "volume_delta", "metric": bad})
+        assert r["metric"] == bad, f"未知 metric 不得被静默改写: {r['metric']}"
+        with pytest.raises(ValueError):
+            monitor_rules.validate(r)
+
+
+def test_r2_p2_2_corrupted_disk_rule_unknown_metric_runtime_fail_closed(monkeypatch, tmp_path):
+    from app.strategy import monitor_rules as mr_mod
+    mr_dir = tmp_path / "user_data" / "monitor_rules"
+    mr_dir.mkdir(parents=True)
+    (mr_dir / "corrupt_vd.json").write_text(
+        json.dumps({"id": "corrupt_vd", "type": "volume_delta", "scope": "all", "metric": "Amount", "threshold_amount": 100}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    loaded = mr_mod.load_all(tmp_path)
+    assert len(loaded) == 1 and loaded[0]["metric"] == "Amount", loaded
+    eng = MonitorRuleEngine.__new__(MonitorRuleEngine)
+    eng._name_map = {}
+    eng._last_fire = {}
+    df = pl.DataFrame({"symbol": [SYM_A], "close": [10.0], "amount": [5e8], "total_mv": [1e9], "_volume_delta": [999_999.0], "_volume_delta_amount": [10.0]})
+    # 直接送入 _evaluate_volume_delta: 未知 metric 返回 []
+    assert eng._evaluate_volume_delta(df, loaded[0], 1_700_000_000.0) == []
+
+
+@pytest.mark.parametrize("int_key", ["cooldown_seconds", "lead_days", "window_minutes"])
+@pytest.mark.parametrize("lit", ["NaN", "Infinity", "-Infinity"], ids=["nan", "inf", "-inf"])
+def test_r2_p3_1_int_fields_nonfinite_json_literal_return_422(tmp_path, int_key, lit):
+    client = _build_client(tmp_path)
+    base = json.loads(json.dumps(_base_price_rule()))
+    if int_key == "cooldown_seconds":
+        raw = json.dumps(base).replace('"cooldown_seconds": 300', f'"cooldown_seconds": {lit}')
+    else:
+        raw = json.dumps(base)[:-1] + f', "{int_key}": {lit}}}'
+    assert f'"{int_key}": {lit}' in raw
+    resp = client.post("/api/monitor-rules", content=raw.encode("utf-8"), headers={"Content-Type": "application/json"})
+    assert resp.status_code == 422, f"{int_key}={lit} 期望422实得 {resp.status_code}: {resp.text[:200]}"
+    assert "Traceback" not in resp.text
+    assert monitor_rules.load_all(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"metric": "volume", "threshold_volume": 0, "threshold_amount": 1e6},
+        {"metric": "volume", "threshold_volume": -5, "threshold_amount": 1e6},
+        {"metric": "amount", "threshold_volume": 9000, "threshold_amount": 0},
+        {"metric": "amount", "threshold_volume": 9000, "threshold_amount": -100},
+    ],
+)
+def test_r2_p3_3_runtime_threshold_below_1_fail_closed(extra):
+    eng = MonitorRuleEngine.__new__(MonitorRuleEngine)
+    eng._name_map = {}
+    eng._last_fire = {}
+    df = pl.DataFrame({
+        "symbol": [SYM_A], "close": [10.0], "amount": [5e8], "total_mv": [1e9],
+        "_volume_delta": [5_000.0], "_volume_delta_amount": [50_000.0],
+    })
+    rule = {"id": "vd_low", "type": "volume_delta", "scope": "all", "basic_filter": {}, **extra}
+    assert eng._evaluate_volume_delta(df, rule, 1_700_000_000.0) == []

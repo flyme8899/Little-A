@@ -331,15 +331,33 @@ class RuleModel(BaseModel):
     def _validate_raw_numeric_inputs(cls, data):
         if not isinstance(data, dict):
             return data
-        # 整数计数字段: 在 Pydantic 强转前显式拒绝 bool (bool 是 int 子类)
+        # 先清洗副本中的非有限 float 为字符串: 避免后续 ValueError 的 ValidationError.errors()
+        # 把原始 NaN/±inf 作为 input 传给 FastAPI JSON 序列化而抛 500
+        safe_data = dict(data)
+        for k, v in data.items():
+            if isinstance(v, float) and not math.isfinite(v):
+                safe_data[k] = str(v)
+        conds = data.get("conditions")
+        if isinstance(conds, list):
+            safe_data["conditions"] = [
+                {k: (str(v) if isinstance(v, float) and not math.isfinite(v) else v) for k, v in c.items()} if isinstance(c, dict) else c
+                for c in conds
+            ]
+        bf_raw = data.get("basic_filter")
+        if isinstance(bf_raw, dict):
+            safe_data["basic_filter"] = {
+                k: (str(v) if isinstance(v, float) and not math.isfinite(v) else v)
+                for k, v in bf_raw.items()
+            }
+        data = safe_data
+        # 整数计数字段: 在 Pydantic 强转前显式拒绝 bool 与非有限浮点
         for int_key in ("cooldown_seconds", "lead_days", "window_minutes", "min_valid_count"):
-            if int_key in data and isinstance(data[int_key], bool):
+            val = data.get(int_key)
+            if isinstance(val, bool):
                 raise ValueError(f"{int_key} 不能是布尔值")
-        bf = data.get("basic_filter")
-        if isinstance(bf, dict):
-            for key in _BASIC_FILTER_NUMERIC_KEYS:
-                if key in bf and bf[key] is not None and not (isinstance(bf[key], float) and not math.isfinite(bf[key])):
-                    _finite_number(bf[key], f"basic_filter.{key}")
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"{int_key} 必须是有限整数")
+
         return data
 
 
@@ -581,6 +599,8 @@ def list_rules(request: Request):
 @router.post("")
 def save_rule(req: RuleModel, request: Request):
     _assert_rule_thresholds_finite(req)
+    if req.type == "volume_delta" and req.metric is not None and req.metric != "" and req.metric not in ("volume", "amount"):
+        raise HTTPException(status_code=422, detail="volume_delta metric 必须是 volume 或 amount")
     rule = monitor_rules.normalize(req.model_dump())
     rule = _reconcile_index_asset_type(rule, request.app.state.repo)
     # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。

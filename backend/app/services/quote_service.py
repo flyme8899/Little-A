@@ -302,6 +302,9 @@ class QuoteService:
         self._prev_stock_volume: dict[str, tuple[float, float | None]] | None = None
         self._prev_volume_fetched_at: float | None = None   # epoch 毫秒
         self._prev_volume_date: date | None = None
+        # 单轮累计值回退连续计数 (防止单轮回 0/重传把 0 写成新 prev 导致次轮全额假突增)
+        self._vol_regress_counts: dict[str, int] = {}
+        self._amt_regress_counts: dict[str, int] = {}
         # 最近一轮的有效差值 (vol_delta[手], amt_delta[元] 或 None) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float | None]] = {}
@@ -346,6 +349,8 @@ class QuoteService:
         self._prev_volume_date = None
         self._volume_delta = {}
         self._volume_delta_span_s = 0.0
+        self._vol_regress_counts = {}
+        self._amt_regress_counts = {}
 
     def enable(self) -> bool:
         """开启自动行情 (不立即启动线程，等下一个交易时段)。
@@ -1730,14 +1735,23 @@ class QuoteService:
         - prev 每轮都更新 (含非连续竞价时段); 差值只在连续竞价时段内计算
         - 开盘保护: prev 早于本时段起点 (9:30/13:00) 时本轮差值无效 -- 避免
           9:25 集合竞价撮合量 / 午休缺口被当成"突然放量"
-        - cur < prev (数据源重置/口径跳变) 的个股丢弃差值; 跨交易日清空
+        - cur < prev (单轮回落/源站回 0): 本轮丢弃差值并保留较高旧基线; 连续 2 轮仍低于
+          旧基线才认定为真实重置、接受新基线 (该轮仍不输出增量); 一旦恢复 >= 基线即清零计数
+        - 跨交易日 / stop / pause / resume 清空基线与全部回退计数
         """
         today = cn_today()
         if self._prev_volume_date != today:
             self._reset_volume_delta_state()
             self._prev_volume_date = today
 
-        cur: dict[str, tuple[float, float | None]] = {}
+        vol_reg = getattr(self, "_vol_regress_counts", None)
+        if vol_reg is None:
+            vol_reg = self._vol_regress_counts = {}
+        amt_reg = getattr(self, "_amt_regress_counts", None)
+        if amt_reg is None:
+            amt_reg = self._amt_regress_counts = {}
+
+        raw_cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
             sym = r.get("symbol")
             if not sym:
@@ -1745,30 +1759,61 @@ class QuoteService:
             vol_v = self._clean_snapshot_num(r.get("volume"))
             if vol_v is None:
                 continue
-            cur[str(sym)] = (vol_v, self._clean_snapshot_num(r.get("amount")))
+            raw_cur[str(sym)] = (vol_v, self._clean_snapshot_num(r.get("amount")))
 
         prev = self._prev_stock_volume
         prev_ts = self._prev_volume_fetched_at
-        if (
+        in_session = bool(
             prev is not None
             and prev_ts is not None
             and self._is_continuous_trading()
             and prev_ts >= self._continuous_session_start_ms()
-        ):
-            delta: dict[str, tuple[float, float | None]] = {}
-            for sym, (v, a) in cur.items():
-                p = prev.get(sym)
-                if p is None or v < p[0] or v - p[0] <= 0:
-                    continue
-                pa = p[1]
-                da = (a - pa) if (a is not None and pa is not None and a >= pa) else None
-                delta[sym] = (v - p[0], da)
-            self._volume_delta = delta
-            self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
-        else:
-            self._volume_delta = {}
+        )
+        delta: dict[str, tuple[float, float | None]] = {}
+        next_prev: dict[str, tuple[float, float | None]] = {}
+        for sym, (v, a) in raw_cur.items():
+            p = prev.get(sym) if prev is not None else None
+            vol_regressed = False
+            if p is not None and v < p[0]:
+                cnt_v = vol_reg.get(sym, 0) + 1
+                if cnt_v >= 2:
+                    v_base_out = v
+                    vol_reg.pop(sym, None)
+                else:
+                    v_base_out = p[0]
+                    vol_reg[sym] = cnt_v
+                vol_regressed = True
+            else:
+                v_base_out = v
+                vol_reg.pop(sym, None)
 
-        self._prev_stock_volume = cur
+            if a is None:
+                a_base_out = None
+                amt_reg.pop(sym, None)
+            elif p is not None and p[1] is not None and a < p[1]:
+                cnt_a = amt_reg.get(sym, 0) + 1
+                if cnt_a >= 2:
+                    a_base_out = a
+                    amt_reg.pop(sym, None)
+                else:
+                    a_base_out = p[1]
+                    amt_reg[sym] = cnt_a
+            else:
+                a_base_out = a
+                amt_reg.pop(sym, None)
+
+            next_prev[sym] = (v_base_out, a_base_out)
+
+            if not in_session or p is None or vol_regressed or v <= p[0]:
+                continue
+            pa = p[1]
+            da = (a - pa) if (a is not None and pa is not None and a >= pa) else None
+            delta[sym] = (v - p[0], da)
+
+        self._volume_delta = delta if in_session else {}
+        if in_session:
+            self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
+        self._prev_stock_volume = next_prev
         self._prev_volume_fetched_at = fetched_at_ms
 
     @staticmethod
