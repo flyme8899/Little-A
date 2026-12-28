@@ -23,6 +23,7 @@ from app.api import (
     buy_sell_signals_hits,
     chip,
     data,
+    etf_center,
     ext_data,
     events,
     factors,
@@ -898,6 +899,7 @@ app.include_router(stock_analysis.router)
 app.include_router(market_recap.router)
 app.include_router(news.router)
 app.include_router(fund_flow.router)
+app.include_router(etf_center.router)
 app.include_router(limit_board.router)
 app.include_router(research.router)
 app.include_router(settings_api.router)
