@@ -1,10 +1,8 @@
-"""V9-S3a ETF 中心日频版独立只读路由（/api/etf-center）。
-
-全部 GET，零写盘、零外部请求、零合成数据；缺失一律 null 绝不补零。
-"""
+"""V9-S3a ETF 中心日频版独立只读路由（/api/etf-center）。"""
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -23,6 +21,18 @@ def _data_dir(request: Request):
     return etf_center._data_dir(getattr(store, "data_dir", None))
 
 
+def _validated_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not _DATE_RE.fullmatch(value):
+        raise HTTPException(status_code=422, detail="trade_date must be YYYY-MM-DD")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="trade_date is not a valid calendar date") from exc
+    return value
+
+
 @router.get("/ranking")
 def ranking(
     request: Request,
@@ -34,21 +44,14 @@ def ranking(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
-    if trade_date is not None and not _DATE_RE.fullmatch(trade_date):
-        raise HTTPException(status_code=422, detail="trade_date must be YYYY-MM-DD")
+    day = _validated_date(trade_date)
     if sort_by not in etf_center._SORT_FIELDS:
         raise HTTPException(status_code=422, detail="invalid sort_by")
     if order not in ("desc", "asc"):
         raise HTTPException(status_code=422, detail="invalid order")
     return etf_center.ranking(
-        root=_data_dir(request),
-        trade_date=trade_date,
-        sort_by=sort_by,
-        order=order,
-        category=category,
-        q=q,
-        limit=limit,
-        offset=offset,
+        root=_data_dir(request), trade_date=day, sort_by=sort_by, order=order,
+        category=category, q=q, limit=limit, offset=offset,
     )
 
 
@@ -59,13 +62,9 @@ def hot(
     window_days: Annotated[int, Query(ge=5, le=60)] = 20,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
 ) -> dict:
-    if trade_date is not None and not _DATE_RE.fullmatch(trade_date):
-        raise HTTPException(status_code=422, detail="trade_date must be YYYY-MM-DD")
+    day = _validated_date(trade_date)
     return etf_center.hot(
-        root=_data_dir(request),
-        trade_date=trade_date,
-        window_days=window_days,
-        limit=limit,
+        root=_data_dir(request), trade_date=day, window_days=window_days, limit=limit,
     )
 
 
@@ -76,8 +75,9 @@ def _parse_symbols(raw: str) -> list[str]:
         code = item.split(".")[0] if "." in item else item
         if not _ETF_CODE_RE.fullmatch(code):
             raise HTTPException(status_code=400, detail="invalid ETF symbol")
-        if code not in out:
-            out.append(code)
+        if code in out:
+            raise HTTPException(status_code=400, detail="duplicate ETF symbol")
+        out.append(code)
     if not 2 <= len(out) <= 8:
         raise HTTPException(status_code=400, detail="symbols must contain 2..8 unique ETF codes")
     return out
@@ -95,10 +95,15 @@ def _parse_weights(raw: str | None, count: int) -> list[float] | None:
             value = float(part)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid weight") from exc
-        if value <= 0 or value != value or value in (float("inf"), float("-inf")):
+        if value <= 0 or not math_isfinite(value):
             raise HTTPException(status_code=400, detail="weights must be positive finite numbers")
         out.append(value)
     return out
+
+
+def math_isfinite(value: float) -> bool:
+    import math
+    return math.isfinite(value)
 
 
 @router.get("/compare")
@@ -111,10 +116,7 @@ def compare(
     codes = _parse_symbols(symbols)
     parsed_weights = _parse_weights(weights, len(codes))
     return etf_center.compare(
-        root=_data_dir(request),
-        symbols=codes,
-        weights=parsed_weights,
-        days=days,
+        root=_data_dir(request), symbols=codes, weights=parsed_weights, days=days,
     )
 
 

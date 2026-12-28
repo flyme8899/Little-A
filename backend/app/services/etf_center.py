@@ -1,29 +1,27 @@
 """V9-S3a ETF 中心日频版纯只读查询与聚合服务。
 
-只读取本地既有落盘数据（kline_etf_daily / fund_flow/etf_shares / adj_factor_etf /
-etf_meta / news.sqlite 的 etf_flow），复用 fund_flow.query / etf_inflow / etf_meta /
-store 的只读口径；零写盘、零外部网络请求、零新增外部依赖。
+严格复用主仓真实落盘路径与口径：
+- 份额：`app.fund_flow.store`（list_dates / read_partition / partition_file）读
+  `{data}/fund_flow/etf_shares/date=*/part.parquet`；
+- 派生估算与拆分折算：`app.fund_flow.etf_inflow.latest_inflows` /
+  `flows_diverged` / `confirmed_rebase_factors`；
+- ETF 元数据：`app.fund_flow.etf_meta.load_index`；
+- 折算因子：`adj_factor_etf/all.parquet`；
+- 日 K：`kline_etf_daily/date=*/part.parquet`。
 
-三个资金/份额口径物理分列，绝不混列或相互覆盖：
-- exchange_reported_shares: 交易所实披份额变动（份）
-- derived_estimate: 份额 × 收盘价派生估算净流入（亿元）
-- article_authoritative: 领航者稿件权威净流入（亿元）
-缺失一律 None，绝不补零。
+零写盘、零外部网络请求、零新增外部依赖；三个资金/份额口径物理分列，缺失一律 None。
 """
 from __future__ import annotations
 
 import math
 import re
-from datetime import timedelta
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from app.fund_flow import etf_inflow, etf_meta
-from app.fund_flow import query as ff_query
-from app.market_time import cn_today
+from app.fund_flow import store as ff_store
 from app.services.json_safe import json_safe
 
 SCHEMA_VERSION = "etf_center_v1"
@@ -37,7 +35,6 @@ _ETF_CODE_RE = re.compile(r"^\d{6}$")
 _SORT_FIELDS = frozenset({
     "amount", "pct_chg", "shares", "change_1d", "change_5d", "change_20d",
 })
-_SHARE_WINDOWS = (1, 5, 20)
 
 
 def _data_dir(data_dir: Path | None) -> Path:
@@ -65,45 +62,26 @@ def _meta(root: Path) -> dict[str, dict]:
     return etf_meta.load_index(root)
 
 
-def _display_name(code: str, stored: Any, meta: dict[str, dict]) -> str:
+def _display_name(code: str, meta: dict[str, dict]) -> str:
     info = meta.get(code) or {}
-    return (
-        str(info.get("short_name") or info.get("full_name") or "")
-        or (str(stored).strip() if stored is not None else "")
-        or code
-    )
+    return str(info.get("short_name") or info.get("full_name") or "") or code
 
 
 def _category(code: str, meta: dict[str, dict]) -> str | None:
     info = meta.get(code) or {}
-    idx = str(info.get("index_code") or "").strip()
-    return idx or None
+    return str(info.get("index_code") or "").strip() or None
 
 
-def _partition_path(root: Path, dataset: str, day: str) -> Path:
-    if dataset == "fund_flow/etf_shares":
-        return root / "fund_flow" / dataset / f"date={day}" / "part.parquet"
-    return root / dataset / f"date={day}" / "part.parquet"
-
-
-def _partition_dir(root: Path, dataset: str) -> Path:
-    if dataset == "fund_flow/etf_shares":
-        return root / "fund_flow" / dataset
-    return root / dataset
-
-
-def _partition(root: Path, dataset: str, day: str) -> pl.DataFrame | None:
-    path = _partition_path(root, dataset, day)
+def _read_parquet(path: Path) -> pl.DataFrame | None:
     if not path.is_file():
         return None
     try:
         return pl.read_parquet(path)
-    except Exception:  # noqa: BLE001 - 坏分区不可把只读接口打成 500
+    except Exception:  # noqa: BLE001 - 坏分区不把只读接口打成 500
         return None
 
 
-def _partition_dates(root: Path, dataset: str) -> list[str]:
-    base = _partition_dir(root, dataset)
+def _partition_dates(base: Path) -> list[str]:
     if not base.is_dir():
         return []
     out: list[str] = []
@@ -115,8 +93,20 @@ def _partition_dates(root: Path, dataset: str) -> list[str]:
     return sorted(out)
 
 
+def _kline_dates(root: Path) -> list[str]:
+    return _partition_dates(root / "kline_etf_daily")
+
+
+def _minute_dates(root: Path) -> list[str]:
+    return _partition_dates(root / "kline_etf_minute")
+
+
+def _share_dates(root: Path) -> list[str]:
+    return ff_store.list_dates(root, "etf_shares")
+
+
 def _kline_map(root: Path, day: str) -> dict[str, dict[str, Any]]:
-    frame = _partition(root, "kline_etf_daily", day)
+    frame = _read_parquet(root / "kline_etf_daily" / f"date={day}" / "part.parquet")
     if frame is None or frame.is_empty():
         return {}
     sym_col = "symbol" if "symbol" in frame.columns else ("code" if "code" in frame.columns else None)
@@ -145,8 +135,8 @@ def _kline_map(root: Path, day: str) -> dict[str, dict[str, Any]]:
 
 
 def _shares_map(root: Path, day: str) -> dict[str, float | None]:
-    frame = _partition(root, "fund_flow/etf_shares", day)
-    if frame is None or frame.is_empty() or "code" not in frame.columns or "shares" not in frame.columns:
+    frame = ff_store.read_partition(root, "etf_shares", day)
+    if frame.is_empty() or "code" not in frame.columns or "shares" not in frame.columns:
         return {}
     out: dict[str, float | None] = {}
     for code, shares in frame.select("code", "shares").iter_rows():
@@ -157,25 +147,58 @@ def _shares_map(root: Path, day: str) -> dict[str, float | None]:
 
 
 def _baseline_days(root: Path, day: str) -> dict[int, str | None]:
-    """份额窗口基准日：按已落盘份额日序列取前 1 / 5 / 20 份，缺窗口显式 None。"""
-    dates = _partition_dates(root, "fund_flow/etf_shares")
-    dates = [d for d in dates if d <= day]
+    dates = [d for d in _share_dates(root) if d <= day]
     return {
-        1: dates[-2] if len(dates) >= 2 else None,
-        5: dates[-6] if len(dates) >= 6 else None,
-        20: dates[-21] if len(dates) >= 21 else None,
+        window: (dates[index - window] if index - window >= 0 else None)
+        for window in (1, 5, 20)
+        for index in [dates.index(day) if day in dates else -1]
     }
 
 
-def _shares_payload(
+def _confirmed_rebase(root: Path, baseline_days: dict[int, str | None], end_day: str) -> dict[str, list[tuple[str, float]]]:
+    """复用主仓 confirmed_rebase_factors；回看锚点前移 2 个交易日覆盖登记日 vs 除权日偏移。"""
+    earliest_base = min((v for v in baseline_days.values() if v is not None), default="")
+    calendar = etf_inflow._trading_calendar(root)
+    after = etf_inflow._previous_trading_day(calendar, earliest_base) if earliest_base else None
+    if after:
+        after = etf_inflow._previous_trading_day(calendar, after) or after
+    return (
+        etf_inflow.confirmed_rebase_factors(root, after=after, on_or_before=end_day)
+        if after and end_day > after else {}
+    )
+
+
+def _share_change_code(
     code: str,
+    shares: float | None,
+    baselines: dict[int, dict[str, float]],
+    baseline_days: dict[int, str | None],
+    rebase: dict[str, list[tuple[str, float]]],
+    day: str,
+) -> dict[int, float | None]:
+    """份额差，跨已确认拆分/缩股登记日按 Πf 还原（对齐主仓 fund_flow/query.py）。"""
+    out: dict[int, float | None] = {}
+    for window in (1, 5, 20):
+        base = baselines.get(window, {}).get(code)
+        base_day = baseline_days.get(window)
+        if shares is None or base is None or base_day is None:
+            out[window] = None
+            continue
+        scale = 1.0
+        for record_day, factor in rebase.get(code, []):
+            if base_day < record_day <= day and factor > 0:
+                scale *= factor
+        out[window] = shares - base * scale
+    return out
+
+
+def _shares_payload(
     shares: float | None,
     changes: dict[int, float | None],
     as_of: str | None,
 ) -> dict[str, Any]:
     missing = (
-        "no_etf_shares_partition"
-        if as_of is None
+        "no_etf_shares_partition" if as_of is None
         else ("shares_value_missing" if shares is None else None)
     )
     return {
@@ -187,33 +210,6 @@ def _shares_payload(
         "source_kind": "exchange_reported_shares",
         "missing_reason": missing,
     }
-
-
-def _derived_inflows(root: Path, day: str) -> dict[str, dict[str, float | None]]:
-    """份额×收盘价派生估算净流入（亿元）；按已落盘相邻份额日计算，缺日/缺收盘留空。"""
-    dates = [d for d in _partition_dates(root, "fund_flow/etf_shares") if d <= day]
-    if len(dates) < 2:
-        return {}
-    steps: list[tuple[str, str, float | None]] = []
-    for prev, cur in pairwise(dates):
-        prev_shares = _shares_map(root, prev)
-        cur_shares = _shares_map(root, cur)
-        closes = _kline_map(root, cur)
-        for code, now in cur_shares.items():
-            before = prev_shares.get(code)
-            close = closes.get(code, {}).get("close")
-            if before is None or now is None or close is None or close <= 0:
-                continue
-            steps.append((code, cur, (now - before) * close / 1e8))
-    out: dict[str, dict[str, float | None]] = {}
-    for code in {s[0] for s in steps}:
-        series = [value for c, _, value in steps if c == code]
-        out[code] = {
-            "net_inflow_1d": series[-1] if series else None,
-            "net_inflow_5d": sum(series[-5:]) if len(series) >= 5 else None,
-            "net_inflow_20d": sum(series[-20:]) if len(series) >= 20 else None,
-        }
-    return out
 
 
 def _derived_payload(inflows: dict[str, float | None], as_of: str | None) -> dict[str, Any]:
@@ -228,13 +224,14 @@ def _derived_payload(inflows: dict[str, float | None], as_of: str | None) -> dic
     }
 
 
-def _article_payload(article: dict[str, float | None]) -> dict[str, Any]:
-    has_any = any(article.get(key) is not None for key in ("flow_net", "flow_net_5d", "flow_net_20d"))
+def _article_payload(article: dict[str, float | None], computed: float | None) -> dict[str, Any]:
+    flow_net = article.get("net_1d")
+    has_any = any(article.get(key) is not None for key in ("net_1d", "net_5d", "net_20d"))
     return {
-        "flow_net": article.get("flow_net"),
-        "flow_net_5d": article.get("flow_net_5d"),
-        "flow_net_20d": article.get("flow_net_20d"),
-        "flow_diverged": article.get("flow_diverged") if has_any else None,
+        "flow_net": flow_net,
+        "flow_net_5d": article.get("net_5d"),
+        "flow_net_20d": article.get("net_20d"),
+        "flow_diverged": bool(etf_inflow.flows_diverged(computed, flow_net)) if has_any else None,
         "source_kind": "article_authoritative",
         "missing_reason": None if has_any else "no_article_authoritative_flow",
     }
@@ -249,29 +246,6 @@ def _common_meta(as_of_trade_date: str | None) -> dict[str, Any]:
     }
 
 
-def _share_change_code(
-    code: str,
-    shares: float | None,
-    baselines: dict[int, dict[str, float]],
-    baseline_days: dict[int, str | None],
-    rebase: dict[str, list[tuple[str, float]]],
-    day: str,
-) -> dict[int, float | None]:
-    out: dict[int, float | None] = {}
-    for window in _SHARE_WINDOWS:
-        base = baselines.get(window, {}).get(code)
-        base_day = baseline_days.get(window)
-        if shares is None or base is None or base_day is None:
-            out[window] = None
-            continue
-        scale = 1.0
-        for record_day, factor in rebase.get(code, []):
-            if base_day < record_day <= day and factor > 0:
-                scale *= factor
-        out[window] = shares - base * scale
-    return out
-
-
 def ranking(
     *,
     root: Path,
@@ -283,111 +257,100 @@ def ranking(
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
-    kline_dates = _partition_dates(root, "kline_etf_daily")
-    share_dates = _partition_dates(root, "fund_flow/etf_shares")
+    kline_dates = _kline_dates(root)
+    share_dates = _share_dates(root)
     all_dates = sorted(set(kline_dates) | set(share_dates))
     if not all_dates:
         return {
-            **_common_meta(None),
-            "total": 0,
-            "covered_etf_count": 0,
-            "items": [],
+            **_common_meta(None), "total": 0, "covered_etf_count": 0,
+            "categories": [], "kline_as_of_trade_date": None,
+            "shares_as_of_trade_date": None, "items": [],
         }
     day = trade_date or all_dates[-1]
-    if trade_date is not None and trade_date not in all_dates:
-        return {**_common_meta(day), "total": 0, "covered_etf_count": 0, "items": []}
-
-    klines = _kline_map(root, day)
-    shares = _shares_map(root, day)
+    kline_day = day if day in kline_dates else None
+    share_day = day if day in share_dates else None
+    klines = _kline_map(root, day) if kline_day else {}
+    shares = _shares_map(root, day) if share_day else {}
     codes = sorted(set(klines) | set(shares))
     if not codes:
-        return {**_common_meta(day), "total": 0, "covered_etf_count": 0, "items": []}
+        return {
+            **_common_meta(day), "total": 0, "covered_etf_count": 0,
+            "categories": [], "kline_as_of_trade_date": kline_day,
+            "shares_as_of_trade_date": share_day, "items": [],
+        }
 
     meta = _meta(root)
-    share_day = day if day in share_dates else None
-    baseline_days: dict[int, str | None] = {}
-    baselines: dict[int, dict[str, float]] = {}
-    rebase: dict[str, list[tuple[str, float]]] = {}
-    if share_day is not None:
-        baseline_days = _baseline_days(root, day)
-        baselines = {w: (_shares_map(root, base_day) if base_day else {}) for w, base_day in baseline_days.items()}
-        rebase = ff_query._rebase_factors_for_windows(root, baseline_days, day)
-    inflows = _derived_inflows(root, day)
-    raw_articles = etf_inflow.navigator_by_code(root, day)
-    articles = {
-        code: {
-            "flow_net": vals.get("net_1d"),
-            "flow_net_5d": vals.get("net_5d"),
-            "flow_net_20d": vals.get("net_20d"),
-            "flow_diverged": None,
-        }
-        for code, vals in raw_articles.items()
+    baseline_days = _baseline_days(root, day)
+    baselines = {
+        window: (_shares_map(root, base_day) if base_day else {})
+        for window, base_day in baseline_days.items()
     }
+    rebase = _confirmed_rebase(root, baseline_days, day)
+    inflows = etf_inflow.latest_inflows(root, as_of=day)
+    articles = etf_inflow.navigator_by_code(root, day)
 
-    items: list[dict[str, Any]] = []
+    all_items: list[dict[str, Any]] = []
     for code in codes:
         bar = klines.get(code, {})
-        name = _display_name(code, None, meta)
-        cat = _category(code, meta)
         current_shares = shares.get(code) if share_day is not None else None
         changes = (
             _share_change_code(code, current_shares, baselines, baseline_days, rebase, day)
             if share_day is not None else {1: None, 5: None, 20: None}
         )
-        items.append({
+        derived = inflows.get(code) or {}
+        all_items.append({
             "symbol": code,
-            "name": name,
-            "category": cat,
+            "name": _display_name(code, meta),
+            "category": _category(code, meta),
             "close": bar.get("close"),
             "pct_chg": bar.get("pct_chg"),
             "amount": bar.get("amount"),
             "volume": bar.get("volume"),
             "kline_trade_date": bar.get("kline_trade_date"),
-            "exchange_reported_shares": _shares_payload(code, current_shares, changes, share_day),
-            "derived_estimate": _derived_payload(inflows.get(code) or {}, share_day),
-            "article_authoritative": _article_payload(articles.get(code) or {}),
+            "exchange_reported_shares": _shares_payload(current_shares, changes, share_day),
+            "derived_estimate": _derived_payload(derived, share_day),
+            "article_authoritative": _article_payload(articles.get(code) or {}, derived.get("net_inflow_1d")),
         })
 
+    categories = sorted({item["category"] for item in all_items if item["category"]})
     if category:
         needle = category.strip().lower()
-        items = [item for item in items if needle in (item["category"] or "").lower()]
+        all_items = [item for item in all_items if needle in (item["category"] or "").lower()]
     if q:
         needle = q.strip().lower()
-        items = [
-            item for item in items
+        all_items = [
+            item for item in all_items
             if needle in item["symbol"].lower() or needle in (item["name"] or "").lower()
         ]
 
     def sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
-        def raw_value() -> float | None:
-            if sort_by in ("amount", "pct_chg", "shares"):
-                return item.get(sort_by)
-            return item["exchange_reported_shares"].get(sort_by)
-        val = _finite(raw_value())
-        # nulls last 无论 asc / desc；次级键 symbol 升序保证确定性
+        if sort_by in ("amount", "pct_chg"):
+            val = _finite(item.get(sort_by))
+        else:
+            field = "shares" if sort_by == "shares" else sort_by
+            val = _finite(item["exchange_reported_shares"].get(field))
         if val is None:
             return (1, 0.0, item["symbol"])
-        primary = -val if order == "desc" else val
-        return (0, primary, item["symbol"])
+        return (0, -val if order == "desc" else val, item["symbol"])
 
-    items.sort(key=sort_key)
-    total = len(items)
+    all_items.sort(key=sort_key)
+    total = len(all_items)
     return _safe({
         **_common_meta(day),
         "total": total,
         "covered_etf_count": total,
-        "items": items[offset:offset + limit],
+        "categories": categories,
+        "kline_as_of_trade_date": kline_day,
+        "shares_as_of_trade_date": share_day,
+        "items": all_items[offset:offset + limit],
     })
 
 
 def _percentile(values: list[float], current: float) -> float:
-    """经验分位 0..1：小于等于当前值的样本比例（并列取中点）。"""
     ordered = sorted(values)
     below = sum(1 for value in ordered if value < current)
     equal = sum(1 for value in ordered if value == current)
-    if not ordered:
-        return 0.0
-    return (below + 0.5 * equal) / len(ordered)
+    return (below + 0.5 * equal) / len(ordered) if ordered else 0.0
 
 
 def hot(
@@ -397,43 +360,26 @@ def hot(
     window_days: int = 20,
     limit: int = 30,
 ) -> dict[str, Any]:
-    dates = _partition_dates(root, "kline_etf_daily")
+    methodology = {
+        "formula": "0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct",
+        "weights": {"amount_percentile": 0.6, "share_change_abs_rank_pct": 0.4},
+        "min_history_days": 5,
+        "missing_policy": "任一核心分项缺失则 hot_score=null 且 unobservable_reason=UNOBSERVABLE_SAMPLING_GAP，绝不补零",
+        "sources": ["kline_etf_daily", "fund_flow/etf_shares"],
+        "forbidden_sources": ["/api/news/hot", "/api/news/mx-hot"],
+    }
+    dates = _kline_dates(root)
     if not dates:
         return _safe({
-            **_common_meta(None),
-            "sample_window_days": window_days,
-            "covered_etf_count": 0,
-            "minute_hot_status": "UNOBSERVABLE_SAMPLING_GAP",
-            "methodology": {
-                "formula": "0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct",
-                "weights": {"amount_percentile": 0.6, "share_change_abs_rank_pct": 0.4},
-                "min_history_days": 5,
-                "missing_policy": "任一核心分项缺失则 hot_score=null 且 unobservable_reason=UNOBSERVABLE_SAMPLING_GAP，绝不补零",
-                "sources": ["kline_etf_daily", "fund_flow/etf_shares"],
-                "forbidden_sources": ["/api/news/hot", "/api/news/mx-hot"],
-            },
-            "items": [],
+            **_common_meta(None), "sample_window_days": window_days,
+            "covered_etf_count": 0, "minute_hot_status": "UNOBSERVABLE_SAMPLING_GAP",
+            "methodology": methodology, "items": [],
         })
     day = trade_date or dates[-1]
-    if trade_date is not None and trade_date not in dates:
-        return _safe({
-            **_common_meta(day),
-            "sample_window_days": window_days,
-            "covered_etf_count": 0,
-            "minute_hot_status": "UNOBSERVABLE_SAMPLING_GAP",
-            "methodology": {
-                "formula": "0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct",
-                "weights": {"amount_percentile": 0.6, "share_change_abs_rank_pct": 0.4},
-                "min_history_days": 5,
-                "sources": ["kline_etf_daily", "fund_flow/etf_shares"],
-            },
-            "items": [],
-        })
     history = [d for d in dates if d <= day][-window_days:]
     history_klines = {d: _kline_map(root, d) for d in history}
     current = history_klines.get(day, {})
     meta = _meta(root)
-
     amount_hist: dict[str, list[float]] = {}
     for d in history:
         for code, bar in history_klines.get(d, {}).items():
@@ -441,17 +387,17 @@ def hot(
             if amount is not None:
                 amount_hist.setdefault(code, []).append(amount)
 
-    share_dates = _partition_dates(root, "fund_flow/etf_shares")
+    share_dates = _share_dates(root)
     share_day = day if day in share_dates else None
-    current_shares = _shares_map(root, day) if share_day else {}
-    baseline_days: dict[int, str | None] = {}
-    baselines: dict[int, dict[str, float]] = {}
-    rebase: dict[str, list[tuple[str, float]]] = {}
     changes: dict[str, float | None] = {}
     if share_day is not None:
         baseline_days = _baseline_days(root, day)
-        baselines = {w: (_shares_map(root, base_day) if base_day else {}) for w, base_day in baseline_days.items()}
-        rebase = ff_query._rebase_factors_for_windows(root, baseline_days, day)
+        baselines = {
+            w: (_shares_map(root, base_day) if base_day else {})
+            for w, base_day in baseline_days.items()
+        }
+        rebase = _confirmed_rebase(root, baseline_days, day)
+        current_shares = _shares_map(root, day)
         changes = {
             code: _share_change_code(code, current_shares.get(code), baselines, baseline_days, rebase, day).get(1)
             for code in current_shares
@@ -462,20 +408,14 @@ def hot(
     for code in sorted(current):
         values = amount_hist.get(code, [])
         amount = current[code].get("amount")
-        pct = (
-            _percentile(values, amount)
-            if len(values) >= 3 and amount is not None
-            else None
-        )
+        pct = _percentile(values, amount) if len(values) >= 5 and amount is not None else None
         change_1d = changes.get(code)
-        abs_pct = None
-        if change_1d is not None and abs_values:
-            abs_pct = _percentile(abs_values, abs(change_1d))
+        abs_pct = _percentile(abs_values, abs(change_1d)) if change_1d is not None and abs_values else None
         unobservable = pct is None or abs_pct is None
         score = None if unobservable else round(0.6 * pct + 0.4 * abs_pct, 6)
         items.append({
             "symbol": code,
-            "name": _display_name(code, None, meta),
+            "name": _display_name(code, meta),
             "amount_percentile": pct,
             "share_change_1d": change_1d,
             "share_change_abs_rank_pct": abs_pct,
@@ -485,25 +425,14 @@ def hot(
 
     def hot_key(item: dict[str, Any]) -> tuple[int, float, str]:
         score = item["hot_score"]
-        if score is None:
-            return (1, 0.0, item["symbol"])
-        return (0, -score, item["symbol"])
+        return (1, 0.0, item["symbol"]) if score is None else (0, -score, item["symbol"])
 
     items.sort(key=hot_key)
     return _safe({
-        **_common_meta(day),
-        "sample_window_days": len(history),
+        **_common_meta(day), "sample_window_days": len(history),
         "covered_etf_count": len(items),
         "minute_hot_status": "UNOBSERVABLE_SAMPLING_GAP",
-        "methodology": {
-            "formula": "0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct",
-            "weights": {"amount_percentile": 0.6, "share_change_abs_rank_pct": 0.4},
-            "min_history_days": 5,
-            "missing_policy": "任一核心分项缺失则 hot_score=null 且 unobservable_reason=UNOBSERVABLE_SAMPLING_GAP，绝不补零",
-            "sources": ["kline_etf_daily", "fund_flow/etf_shares"],
-            "forbidden_sources": ["/api/news/hot", "/api/news/mx-hot"],
-        },
-        "items": items[:limit],
+        "methodology": methodology, "items": items[:limit],
     })
 
 
@@ -514,18 +443,25 @@ def compare(
     weights: list[float] | None = None,
     days: int = 60,
 ) -> dict[str, Any]:
-    normalized_weights = None
-    if weights is not None:
-        total = sum(weights)
+    # 先按 max_w 缩放防大数溢出，再归一化和=1.0；省略 weights 时默认等权 1/N
+    if weights is None:
+        normalized_weights = {sym: 1.0 / len(symbols) for sym in symbols}
+    else:
+        max_w = max(weights)
+        scaled = [w / max_w for w in weights]
+        total = sum(scaled)
         normalized_weights = {
-            sym: round(w / total, 10) for sym, w in zip(symbols, weights, strict=True)
+            sym: round(w / total, 10) for sym, w in zip(symbols, scaled, strict=True)
         }
-    dates = _partition_dates(root, "kline_etf_daily")[-days:]
+    dates = _kline_dates(root)[-days:]
     daily = {d: _kline_map(root, d) for d in dates}
-    common = [d for d in dates if all(sym in daily[d] and daily[d][sym]["close"] is not None for sym in symbols)]
+    common = [
+        d for d in dates
+        if all(sym in daily[d] and daily[d][sym]["close"] is not None and daily[d][sym]["close"] > 0 for sym in symbols)
+    ]
     base_trade_date = common[0] if common else None
     meta = _meta(root)
-    share_dates = sorted(_partition_dates(root, "fund_flow/etf_shares"))
+    share_dates = _share_dates(root)
 
     series: list[dict[str, Any]] = []
     base_prices: dict[str, float] = {}
@@ -534,15 +470,18 @@ def compare(
         for d in dates:
             if d < base_trade_date:
                 continue
-            prices = {sym: daily[d].get(sym, {}).get("close") for sym in symbols}
-            nav = {
-                sym: (prices[sym] / base_prices[sym] if prices[sym] is not None and base_prices[sym] not in (None, 0.0) else None)
+            prices = {
+                sym: (daily[d].get(sym, {}).get("close") if (daily[d].get(sym, {}).get("close") or 0) > 0 else None)
                 for sym in symbols
             }
-            if normalized_weights is not None and all(nav.get(sym) is not None for sym in symbols):
-                portfolio_nav = sum(nav[sym] * normalized_weights[sym] for sym in symbols)
-            else:
-                portfolio_nav = None
+            nav = {
+                sym: (prices[sym] / base_prices[sym] if prices[sym] is not None else None)
+                for sym in symbols
+            }
+            portfolio_nav = (
+                sum(nav[sym] * normalized_weights[sym] for sym in symbols)
+                if all(nav.get(sym) is not None for sym in symbols) else None
+            )
             shares = {}
             if d in share_dates:
                 current_shares = _shares_map(root, d)
@@ -550,26 +489,45 @@ def compare(
             else:
                 shares = {sym: None for sym in symbols}
             series.append({
-                "trade_date": d,
-                "prices": prices,
-                "normalized_nav": nav,
-                "portfolio_nav": portfolio_nav,
-                "shares": shares,
+                "trade_date": d, "prices": prices, "normalized_nav": nav,
+                "portfolio_nav": portfolio_nav, "shares": shares,
             })
 
-    # 份额期变化：首个落盘份额 → 最后落盘份额（缺失为 null）
-    period_start_shares = _shares_map(root, share_dates[0]) if share_dates else {}
-    period_end_shares = _shares_map(root, share_dates[-1]) if share_dates else {}
+    # 份额期变化按已确认拆分因子还原，对齐 fund_flow/query.py 的 shares_now - baseline * Πf
+    share_change_period: dict[str, float | None] = {sym: None for sym in symbols}
+    if len(share_dates) >= 2:
+        start_day, end_day = share_dates[0], share_dates[-1]
+        start_shares = _shares_map(root, start_day)
+        end_shares = _shares_map(root, end_day)
+        start_baselines = _baseline_days(root, start_day)
+        start_base_map = {
+            w: (_shares_map(root, base_day) if base_day else {})
+            for w, base_day in start_baselines.items()
+        }
+        rebase = _confirmed_rebase(root, start_baselines, end_day)
+        for sym in symbols:
+            start_val = start_shares.get(sym)
+            end_val = end_shares.get(sym)
+            base_day = start_baselines.get(5) or start_baselines.get(1)
+            base_val = start_base_map.get(5, {}).get(sym) if start_baselines.get(5) else start_base_map.get(1, {}).get(sym)
+            if end_val is None:
+                continue
+            if base_day and base_val is not None:
+                scale = 1.0
+                for record_day, factor in rebase.get(sym, []):
+                    if base_day < record_day <= end_day and factor > 0:
+                        scale *= factor
+                share_change_period[sym] = end_val - base_val * scale
+            elif start_val is not None:
+                share_change_period[sym] = end_val - start_val
+
     summary: list[dict[str, Any]] = []
     for sym in symbols:
-        closes = [
-            (row["trade_date"], row["prices"][sym])
-            for row in series if row["prices"].get(sym) is not None
-        ]
+        closes = [(row["trade_date"], row["prices"][sym]) for row in series if row["prices"].get(sym) is not None]
         valid_days = len(closes)
         total_return_pct = None
         max_drawdown_pct = None
-        if valid_days >= 2 and closes[0][1] not in (None, 0.0):
+        if valid_days >= 2 and closes[0][1] > 0:
             total_return_pct = (closes[-1][1] / closes[0][1] - 1.0) * 100.0
             peak = closes[0][1]
             mdd = 0.0
@@ -582,52 +540,79 @@ def compare(
             daily[d][sym]["amount"] for d in dates
             if sym in daily[d] and daily[d][sym]["amount"] is not None
         ]
-        start_share = period_start_shares.get(sym)
-        end_share = period_end_shares.get(sym)
         summary.append({
-            "symbol": sym,
-            "name": _display_name(sym, None, meta),
-            "valid_days": valid_days,
-            "total_return_pct": total_return_pct,
+            "symbol": sym, "name": _display_name(sym, meta),
+            "valid_days": valid_days, "total_return_pct": total_return_pct,
             "max_drawdown_pct": max_drawdown_pct,
             "avg_daily_amount": (sum(amounts) / len(amounts)) if amounts else None,
-            "share_change_period": (
-                (end_share - start_share)
-                if start_share is not None and end_share is not None
-                else None
-            ),
+            "share_change_period": share_change_period[sym],
         })
 
     return _safe({
         **_common_meta(dates[-1] if dates else None),
-        "symbols": symbols,
-        "weights": weights,
+        "symbols": symbols, "weights": weights,
         "normalized_weights": normalized_weights,
+        "price_basis": "unadjusted_close",
+        "dividend_included": False,
         "cost_included": False,
-        "methodology_note": "纯日频收盘归一对比，不含交易成本、滑点与申赎费用，不构成实盘收益",
+        "rebalance_mode": "fixed_weight_daily_normalized",
+        "methodology_note": "基于未复权日收盘价归一对比，不含分红、交易成本、滑点与申赎费用，不构成实盘或全收益",
         "base_trade_date": base_trade_date,
         "missing_reason": None if base_trade_date is not None else "no_common_valid_trade_date",
-        "series": series,
-        "summary": summary,
+        "series": series, "summary": summary,
     })
 
 
-def _dataset_stat(root: Path, rel: str, trading_dates: list[str], extra_note: str = "") -> dict[str, Any]:
-    base = _partition_dir(root, rel)
-    if not base.is_dir():
-        return {
-            "dataset": rel, "exists": False, "latest_trade_date": None,
-            "covered_days": 0, "expected_days": len(trading_dates),
-            "coverage_ratio": None, "missing_dates": list(trading_dates),
-            "record_count": 0, "note": extra_note or "partition_absent",
-        }
-    dates = _partition_dates(root, rel)
+def _exchange_of(symbol: str, meta: dict[str, dict]) -> str | None:
+    info = meta.get(symbol) or {}
+    raw = str(info.get("symbol") or info.get("code") or "")
+    if raw.upper().endswith(".SH") or symbol.startswith(("51", "52", "56", "58")):
+        return "sse"
+    if raw.upper().endswith(".SZ") or symbol.startswith(("15", "16")):
+        return "szse"
+    return None
+
+
+def _exchange_share_stat(
+    root: Path, trading_dates: list[str], exchange: str, meta: dict[str, dict]
+) -> dict[str, Any]:
+    share_dates = _share_dates(root)
+    dates: list[str] = []
+    records = 0
+    for d in share_dates:
+        frame = ff_store.read_partition(root, "etf_shares", d)
+        if frame.is_empty() or "code" not in frame.columns:
+            continue
+        symbols_col = frame["symbol"].to_list() if "symbol" in frame.columns else frame["code"].to_list()
+        codes = [str(c or "").strip() for c in frame["code"].to_list()]
+        matched = 0
+        for code, sym in zip(codes, symbols_col, strict=False):
+            if _exchange_of(str(sym or "").strip(), meta) == exchange or _exchange_of(code.split(".")[0], meta) == exchange:
+                matched += 1
+        if matched:
+            dates.append(d)
+            records += matched
     present = set(dates)
-    expected = trading_dates[-len(trading_dates):]
+    missing = [d for d in trading_dates if d not in present]
+    return {
+        "exchange": exchange, "exists": bool(dates),
+        "latest_trade_date": dates[-1] if dates else None,
+        "covered_days": len(dates), "expected_days": len(trading_dates),
+        "coverage_ratio": (len(dates) / len(trading_dates)) if trading_dates else None,
+        "missing_dates": missing, "record_count": records,
+        "note": f"{exchange}_exchange_specific_reported_shares",
+    }
+
+
+def _dataset_stat(root: Path, rel: str, trading_dates: list[str], extra_note: str = "") -> dict[str, Any]:
+    base = root / rel
+    dates = _partition_dates(base)
+    present = set(dates)
+    expected = trading_dates
     missing = [day for day in expected if day not in present]
     records = 0
     for day in dates:
-        frame = _partition(root, rel, day)
+        frame = _read_parquet(base / f"date={day}" / "part.parquet")
         records += 0 if frame is None else frame.height
     return {
         "dataset": rel,
@@ -638,61 +623,31 @@ def _dataset_stat(root: Path, rel: str, trading_dates: list[str], extra_note: st
         "coverage_ratio": (len(dates) / len(expected)) if expected else None,
         "missing_dates": missing,
         "record_count": records,
-        "note": extra_note or "partition_scan_read_only",
+        "note": extra_note or ("partition_scan_read_only" if dates else "partition_absent"),
     }
 
 
 def coverage(*, root: Path, days: int = 30) -> dict[str, Any]:
-    kline_dates = _partition_dates(root, "kline_etf_daily")
-    share_dates = _partition_dates(root, "fund_flow/etf_shares")
+    kline_dates = _kline_dates(root)
+    share_dates = _share_dates(root)
     all_dates = sorted(set(kline_dates) | set(share_dates))
     trading_dates = all_dates[-days:] if all_dates else []
-    today = cn_today()
-    calendar = [
-        (today - timedelta(days=offset)).isoformat()
-        for offset in range(days - 1, -1, -1)
-    ]
+    meta = _meta(root)
 
     meta_path = root / "fund_flow/etf_meta/meta.parquet"
-    adj_path = root / "adj_factor_etf/part.parquet"
-    meta_exists = meta_path.is_file()
-    adj_exists = adj_path.is_file()
-    meta_records = 0
-    if meta_exists:
-        try:
-            meta_records = pl.read_parquet(meta_path).height
-        except Exception:  # noqa: BLE001
-            meta_records = 0
-    adj_records = 0
-    if adj_exists:
-        try:
-            adj_records = pl.read_parquet(adj_path).height
-        except Exception:  # noqa: BLE001
-            adj_records = 0
+    adj_path = root / "adj_factor_etf/all.parquet"
+    meta_frame = _read_parquet(meta_path)
+    adj_frame = _read_parquet(adj_path)
+    meta_exists = meta_frame is not None
+    adj_exists = adj_frame is not None
 
-    minute_dates = _partition_dates(root, "kline_etf_minute")
+    minute_stat = _dataset_stat(root, "kline_etf_minute", trading_dates, "ETF 分钟分区只读盘点；不足连续样本不可评估风格触发")
     minute_status = (
-        "UNOBSERVABLE_SAMPLING_GAP"
-        if len(minute_dates) < 5
-        else f"partial_continuous_minute_partitions:{len(minute_dates)}"
+        "UNOBSERVABLE_SAMPLING_GAP" if minute_stat["covered_days"] < 5
+        else f"partial_continuous_minute_partitions:{minute_stat['covered_days']}"
     )
 
-    sse_dates: list[str] = []
-    szse_dates: list[str] = []
-    for day in share_dates:
-        frame = _partition(root, "fund_flow/etf_shares", day)
-        if frame is None or frame.is_empty() or "code" not in frame.columns:
-            continue
-        codes = [str(c or "") for c in frame["code"].to_list()]
-        if any(c.startswith("5") for c in codes):
-            sse_dates.append(day)
-        if any(c.startswith("15") for c in codes):
-            szse_dates.append(day)
-
-    share_gap_dates = [
-        day for day in (trading_dates or calendar[-days:])
-        if day not in set(share_dates)
-    ]
+    share_gap_dates = [day for day in trading_dates if day not in set(share_dates)] if trading_dates else []
     kline_stat = _dataset_stat(
         root, "kline_etf_daily", trading_dates,
         "股票/ETF 混编通用日 K 分区中的 ETF 专属覆盖盘点",
@@ -701,49 +656,36 @@ def coverage(*, root: Path, days: int = 30) -> dict[str, Any]:
         root, "fund_flow/etf_shares", trading_dates,
         "交易所实披份额按日分区；缺日显式列出绝不补零",
     )
+    sse_stat = _exchange_share_stat(root, trading_dates, "sse", meta)
+    szse_stat = _exchange_share_stat(root, trading_dates, "szse", meta)
+
     datasets = {
         "kline_etf_daily": kline_stat,
         "fund_flow/etf_shares": share_stat,
-        "fund_flow/etf_shares_sse": {
-            **share_stat,
-            "covered_days": len(sse_dates),
-            "latest_trade_date": sse_dates[-1] if sse_dates else None,
-            "note": "上交所 5 开头代码份额落盘日（只读代码前缀分列）",
-        },
-        "fund_flow/etf_shares_szse": {
-            **share_stat,
-            "covered_days": len(szse_dates),
-            "latest_trade_date": szse_dates[-1] if szse_dates else None,
-            "note": "深交所 15 开头代码份额落盘日（只读代码前缀分列）",
-        },
+        "fund_flow/etf_shares_sse": sse_stat,
+        "fund_flow/etf_shares_szse": szse_stat,
         "adj_factor_etf": {
-            "dataset": "adj_factor_etf", "exists": adj_exists,
+            "dataset": "adj_factor_etf/all.parquet", "exists": adj_exists,
             "latest_trade_date": None, "covered_days": 0,
             "expected_days": len(trading_dates), "coverage_ratio": None,
-            "missing_dates": [], "record_count": adj_records,
-            "note": "折算与登记日因子表；按文件存在性与记录数盘点",
+            "missing_dates": [], "record_count": 0 if adj_frame is None else adj_frame.height,
+            "note": "折算与登记日因子表（真实落盘文件名 all.parquet）",
         },
         "etf_meta": {
             "dataset": "fund_flow/etf_meta/meta.parquet", "exists": meta_exists,
             "latest_trade_date": None, "covered_days": 0,
             "expected_days": len(trading_dates), "coverage_ratio": None,
-            "missing_dates": [], "record_count": meta_records,
+            "missing_dates": [], "record_count": 0 if meta_frame is None else meta_frame.height,
             "note": "ETF 名称/跟踪指数元数据参考表",
         },
-        "kline_etf_minute": {
-            "dataset": "kline_etf_minute", "exists": bool(minute_dates),
-            "latest_trade_date": minute_dates[-1] if minute_dates else None,
-            "covered_days": len(minute_dates),
-            "expected_days": len(trading_dates),
-            "coverage_ratio": (len(minute_dates) / len(trading_dates)) if trading_dates else None,
-            "missing_dates": [d for d in trading_dates if d not in set(minute_dates)],
-            "record_count": 0,
-            "note": minute_status,
-        },
+        "kline_etf_minute": {**minute_stat, "note": minute_status},
     }
-    return _safe({
+    out = {
         **_common_meta(all_dates[-1] if all_dates else None),
         "datasets": datasets,
         "minute_sample_status": minute_status,
         "share_gap_dates": share_gap_dates,
-    })
+    }
+    if not trading_dates:
+        out["missing_reason"] = "no_trading_date_reference"
+    return _safe(out)

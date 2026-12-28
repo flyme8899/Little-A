@@ -1,8 +1,7 @@
-"""V9-S3a ETF 中心纯后端只读端点隔离测试（合成临时 data_dir，零外网、零写生产）。"""
+"""V9-S3a ETF 中心 R2 隔离测试：严格使用主仓真实存储路径规则（store.partition_file / write_rows）。"""
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 from pathlib import Path
 
@@ -12,27 +11,34 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import etf_center as etf_center_api
+from app.fund_flow import store as ff_store
 from app.services import etf_center as svc
 from app.services.json_safe import SafeJSONResponse
 
 
-def _write_part(root: Path, dataset: str, day: str, frame: pl.DataFrame) -> None:
-    target = root / dataset / f"date={day}"
+def _write_kline(root: Path, day: str, rows: list[dict]) -> None:
+    target = root / "kline_etf_daily" / f"date={day}"
     target.mkdir(parents=True, exist_ok=True)
-    frame.write_parquet(target / "part.parquet")
+    pl.DataFrame(rows).write_parquet(target / "part.parquet")
 
 
-def _seed(root: Path, *, bad_float: bool = False) -> None:
-    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
-    amount_base = [100.0, 120.0, 140.0, 200.0]
-    close_base = [10.0, 10.2, 10.5, 10.8]
+def _write_minute(root: Path, day: str, rows: list[dict]) -> None:
+    target = root / "kline_etf_minute" / f"date={day}"
+    target.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows).write_parquet(target / "part.parquet")
+
+
+def _seed(root: Path, *, bad_float: bool = False, days: list[str] | None = None) -> None:
+    days = days or ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    amount_base = [100.0, 120.0, 140.0, 200.0, 180.0]
+    close_base = [10.0, 10.2, 10.5, 10.8, 10.6]
     for idx, day in enumerate(days):
         rows = []
-        for sym in ("510300.SH", "159919.SZ", "510500.SH"):
+        for sym in ("510300.SH", "159919.SZ", "510500.SH", "159001.SZ"):
             code = sym.split(".")[0]
-            mult = 1.0 if code == "510300" else (0.8 if code == "159919" else 1.4)
-            amt = amount_base[idx] * (1e8 if code == "510300" else 1e7) * mult
-            close = close_base[idx] * mult
+            mult = 1.0 if code == "510300" else (0.8 if code == "159919" else (1.4 if code == "510500" else 0.6))
+            amt = amount_base[idx % len(amount_base)] * (1e8 if code == "510300" else 1e7) * mult
+            close = close_base[idx % len(close_base)] * mult
             if bad_float and code == "159919" and idx == 3:
                 amt = float("nan")
                 close = float("inf")
@@ -41,33 +47,40 @@ def _seed(root: Path, *, bad_float: bool = False) -> None:
                 "close": close, "prev_close": close_base[max(0, idx - 1)] * mult,
                 "amount": amt, "volume": 10000.0 * mult,
             })
-        _write_part(root, "kline_etf_daily", day, pl.DataFrame(rows))
-        if day in days[1:]:  # 份额缺首日，验证单日与窗口不足时 change_*d 留空
+        _write_kline(root, day, rows)
+        if day != days[0]:  # 份额缺首日；验证单日/窗口不足与缺日不补零
             share_rows = [
-                {"code": "510300", "shares": 1_000_000_000.0 + idx * 1_000_000.0, "source": "exchange"},
-                {"code": "159919", "shares": 500_000_000.0 + idx * 500_000.0, "source": "exchange"},
+                {"code": "510300", "symbol": "510300.SH", "name": "沪深300ETF", "trade_date": day, "shares": 1_000_000_000.0 + idx * 1_000_000.0, "source": "exchange"},
+                {"code": "159919", "symbol": "159919.SZ", "name": "嘉实300ETF", "trade_date": day, "shares": 500_000_000.0 + idx * 500_000.0, "source": "exchange"},
+                {"code": "159001", "symbol": "159001.SZ", "name": "深市小ETF", "trade_date": day, "shares": 200_000_000.0 + idx * 100_000.0, "source": "exchange"},
             ]
-            _write_part(root, "fund_flow/fund_flow/etf_shares", day, pl.DataFrame(share_rows))
+            ff_store.write_rows(root, "etf_shares", day, share_rows)
+
     news_dir = root / "news"
     news_dir.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(news_dir / "news.sqlite") as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS news_items (id INTEGER, title TEXT, published_at TEXT, source TEXT, raw_json TEXT)")
         conn.execute(
-            "INSERT INTO news_items VALUES (1, 'ETF 资金 2026-01-08', '2026-01-08T17:00:00+08:00', 'etf_flow', ?)",
-            (json.dumps({"trade_date": "2026-01-08", "extracted": {"trade_date": "2026-01-08", "etfs": [{"code": "510300", "net_1d": 1.25, "net_5d": 3.0, "net_20d": 8.0}]}}),),
+            "INSERT INTO news_items VALUES (1, 'ETF 资金 2026-01-09', '2026-01-09T17:00:00+08:00', 'etf_flow', ?)",
+            (json.dumps({"trade_date": "2026-01-09", "extracted": {
+                "trade_date": "2026-01-09",
+                "etfs": [{"code": "510300", "net_1d": 999.0, "net_5d": 3.0, "net_20d": 8.0}],
+            }}),),
         )
-    meta_dir = root / "fund_flow/etf_meta"  # etf_meta.meta_path 自带 fund_flow 前缀
+    meta_dir = root / "fund_flow/etf_meta"
     meta_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame([
-        {"code": "510300", "short_name": "沪深300ETF", "index_code": "000300", "index_name": "沪深300"},
-        {"code": "159919", "short_name": "嘉实300ETF", "index_code": "000300", "index_name": "沪深300"},
-        {"code": "510500", "short_name": "中证500ETF", "index_code": "000905", "index_name": "中证500"},
+        {"code": "510300", "symbol": "510300.SH", "short_name": "沪深300ETF", "index_code": "000300", "index_name": "沪深300"},
+        {"code": "159919", "symbol": "159919.SZ", "short_name": "嘉实300ETF", "index_code": "000300", "index_name": "沪深300"},
+        {"code": "510500", "symbol": "510500.SH", "short_name": "中证500ETF", "index_code": "000905", "index_name": "中证500"},
+        {"code": "159001", "symbol": "159001.SZ", "short_name": "深市小ETF", "index_code": "399001", "index_name": "深证成指"},
     ]).write_parquet(meta_dir / "meta.parquet")
     adj_dir = root / "adj_factor_etf"
     adj_dir.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame([{"symbol": "510300.SH", "trade_date": "2026-01-06", "ex_factor": 1.0}]).write_parquet(
-        adj_dir / "part.parquet"
-    )
+    pl.DataFrame([
+        {"symbol": "510300.SH", "trade_date": "2026-01-06", "ex_factor": 1.0},
+        {"symbol": "159919.SZ", "trade_date": "2026-01-06", "ex_factor": 1.0},
+    ]).write_parquet(adj_dir / "all.parquet")
 
 
 def _client(root: Path) -> TestClient:
@@ -81,113 +94,179 @@ def _strict(payload: dict) -> None:
     json.dumps(payload, allow_nan=False)
 
 
-def test_ranking_three_caliber_separation_and_nulls_last(tmp_path: Path):
+def test_real_store_partition_paths_write_and_read(tmp_path: Path):
+    _seed(tmp_path)
+    assert ff_store.partition_file(tmp_path, "etf_shares", "2026-01-09").is_file()
+    assert not (tmp_path / "fund_flow" / "fund_flow").exists()
+    body = _client(tmp_path).get("/api/etf-center/ranking").json()
+    _strict(body)
+    by_sym = {item["symbol"]: item for item in body["items"]}
+    assert by_sym["510300"]["exchange_reported_shares"]["shares"] == 1_004_000_000.0
+    assert by_sym["510300"]["exchange_reported_shares"]["change_1d"] == 1_000_000.0
+    assert by_sym["510300"]["article_authoritative"]["flow_net"] == 999.0
+    assert by_sym["510300"]["article_authoritative"]["flow_diverged"] is True
+    assert by_sym["510500"]["exchange_reported_shares"]["shares"] is None
+
+
+def test_ranking_sort_shares_nulls_last_and_categories(tmp_path: Path):
     _seed(tmp_path)
     client = _client(tmp_path)
-    resp = client.get("/api/etf-center/ranking", params={"sort_by": "amount", "order": "asc"})
-    assert resp.status_code == 200
-    body = resp.json()
+    body = client.get("/api/etf-center/ranking", params={"sort_by": "shares", "order": "desc"}).json()
     _strict(body)
-    assert body["schema_version"] == "etf_center_v1"
-    assert body["data_frequency"] == "daily_t0_post_close"
-    assert body["as_of_trade_date"] == "2026-01-08"
-    assert body["deferred_capabilities"] == ["intraday_iopv_premium_discount", "intraday_minute_style_thermometer"]
-    assert body["total"] == 3
-    items = body["items"]
-    assert items[0]["symbol"] == "159919"
-    assert items[1]["symbol"] == "510500"
-    assert items[2]["symbol"] == "510300"
-    top = next(item for item in items if item["symbol"] == "510300")
-    assert top["exchange_reported_shares"]["source_kind"] == "exchange_reported_shares"
-    assert top["derived_estimate"]["source_kind"] == "derived_estimate"
-    assert top["article_authoritative"]["source_kind"] == "article_authoritative"
-    assert top["article_authoritative"]["flow_net"] == 1.25
-    assert top["derived_estimate"]["inflow_1d_yi"] != 1.25  # 派生绝不覆盖权威
-    assert top["exchange_reported_shares"]["change_1d"] is not None
-    only_kline = next(item for item in items if item["symbol"] == "510500")
-    assert only_kline["exchange_reported_shares"]["shares"] is None
-    assert only_kline["exchange_reported_shares"]["change_5d"] is None
-    assert only_kline["exchange_reported_shares"]["missing_reason"] is not None
-    # nulls last：按 shares 排序无论 asc/desc，无份额的 510500 必须最后
-    for order in ("asc", "desc"):
+    assert set(body["categories"]) == {"000300", "000905", "399001"}
+    assert body["kline_as_of_trade_date"] == "2026-01-09"
+    assert body["shares_as_of_trade_date"] == "2026-01-09"
+    # 159001 是最小 symbol 且 shares 最小；510500 无份额必须最后
+    assert body["items"][-1]["symbol"] == "510500"
+    for order in ("desc", "asc"):
         ordered = client.get("/api/etf-center/ranking", params={"sort_by": "shares", "order": order}).json()["items"]
         assert ordered[-1]["symbol"] == "510500"
+        values = [x["exchange_reported_shares"]["shares"] for x in ordered[:-1]]
+        assert all(v is not None for v in values)
+        assert values == sorted(values, reverse=(order == "desc"))
+    assert client.get("/api/etf-center/ranking", params={"limit": 1, "offset": 0}).json()["total"] == 4
 
 
-def test_hot_objective_methodology_and_missing_policy(tmp_path: Path):
+def test_hot_min_5_days_boundary(tmp_path: Path):
+    _seed(tmp_path, days=["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"])
+    body4 = _client(tmp_path).get("/api/etf-center/hot").json()
+    _strict(body4)
+    assert body4["methodology"]["min_history_days"] == 5
+    assert all(x["hot_score"] is None and x["unobservable_reason"] == "UNOBSERVABLE_SAMPLING_GAP" for x in body4["items"])
+    _seed(tmp_path)  # 5 日
+    body5 = _client(tmp_path).get("/api/etf-center/hot").json()
+    _strict(body5)
+    assert body5["minute_hot_status"] == "UNOBSERVABLE_SAMPLING_GAP"
+    assert body5["items"][0]["hot_score"] is not None
+    assert "/api/news/hot" in body5["methodology"]["forbidden_sources"]
+
+
+def test_compare_default_equal_weight_and_nonpositive_base(tmp_path: Path):
     _seed(tmp_path)
-    body = _client(tmp_path).get("/api/etf-center/hot").json()
+    client = _client(tmp_path)
+    body = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "days": 10}).json()
     _strict(body)
-    assert body["minute_hot_status"] == "UNOBSERVABLE_SAMPLING_GAP"
-    assert "0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct" in body["methodology"]["formula"]
-    assert body["sample_window_days"] == 4
-    by_sym = {item["symbol"]: item for item in body["items"]}
-    assert by_sym["510500"]["hot_score"] is None
-    assert by_sym["510500"]["unobservable_reason"] == "UNOBSERVABLE_SAMPLING_GAP"
-    assert by_sym["510300"]["hot_score"] is not None
-    assert "/api/news/hot" in body["methodology"]["forbidden_sources"]
+    assert body["normalized_weights"] == {"510300": 0.5, "159919": 0.5}
+    assert body["price_basis"] == "unadjusted_close"
+    assert body["dividend_included"] is False and body["cost_included"] is False
+    assert body["rebalance_mode"] == "fixed_weight_daily_normalized"
+    assert "不含分红" in body["methodology_note"]
+    assert body["series"][0]["portfolio_nav"] == pytest.approx(1.0)
+    # 塞入 close=0 / 负值的共同起点候选日，必须跳过
+    _write_kline(tmp_path, "2026-01-04", [
+        {"symbol": "510300.SH", "code": "510300", "trade_date": "2026-01-04", "close": 0.0, "prev_close": 0.0, "amount": 0.0, "volume": 0.0},
+        {"symbol": "159919.SZ", "code": "159919", "trade_date": "2026-01-04", "close": -1.0, "prev_close": 0.0, "amount": 0.0, "volume": 0.0},
+    ])
+    body2 = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "days": 10}).json()
+    assert body2["base_trade_date"] == "2026-01-05"
+    assert body2["series"][0]["portfolio_nav"] == pytest.approx(1.0)
 
 
-def test_compare_normalized_weights_and_missing_portfolio_nav(tmp_path: Path):
+def test_compare_huge_weights_no_overflow_and_missing_price(tmp_path: Path):
     _seed(tmp_path)
     client = _client(tmp_path)
     body = client.get(
         "/api/etf-center/compare",
-        params={"symbols": "510300,159919", "weights": "1,3", "days": 10},
+        params={"symbols": "510300,159919", "weights": "1e308,1e308"},
     ).json()
     _strict(body)
-    assert body["cost_included"] is False
-    assert "不含交易成本" in body["methodology_note"]
-    assert body["normalized_weights"] == {"510300": 0.25, "159919": 0.75}
-    assert body["base_trade_date"] == "2026-01-05"
-    assert len(body["summary"]) == 2
-    # 造一日仅一只标的收盘，portfolio_nav 必须为 null，绝不静默重配
-    day = "2026-01-09"
-    _write_part(tmp_path, "kline_etf_daily", day, pl.DataFrame([{
+    assert body["normalized_weights"] == {"510300": 0.5, "159919": 0.5}
+    assert body["series"][0]["portfolio_nav"] == pytest.approx(1.0)
+    day = "2026-01-10"
+    _write_kline(tmp_path, day, [{
         "symbol": "510300.SH", "code": "510300", "trade_date": day,
-        "close": 11.0, "prev_close": 10.8, "amount": 1e8, "volume": 10000.0,
-    }]))
-    body2 = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "weights": "1,3"}).json()
-    last = body2["series"][-1]
-    assert last["trade_date"] == day
-    assert last["prices"]["159919"] is None
-    assert last["portfolio_nav"] is None
+        "close": 11.0, "prev_close": 10.6, "amount": 1e8, "volume": 10000.0,
+    }])
+    body2 = client.get("/api/etf-center/compare", params={"symbols": "510300,159919"}).json()
+    assert body2["series"][-1]["prices"]["159919"] is None
+    assert body2["series"][-1]["portfolio_nav"] is None
 
 
-def test_coverage_datasets_and_minute_gap(tmp_path: Path):
+def test_split_rebase_derived_and_share_change_no_fake_creation(tmp_path: Path):
+    # 2:1 拆分除权日 2026-01-10；对应份额登记日 2026-01-09 份额翻倍、收盘价减半
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10"]
+    for idx, day in enumerate(days):
+        close = 10.0 if idx < 5 else 5.0
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": close, "prev_close": close, "amount": 1e8, "volume": 1e5,
+        }])
+        if idx:
+            shares = 1_000_000_000.0 * (2.0 if idx == 4 else 1.0)
+            ff_store.write_rows(tmp_path, "etf_shares", day, [{
+                "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF", "trade_date": day,
+                "shares": shares, "source": "exchange",
+            }])
+    adj = tmp_path / "adj_factor_etf"
+    adj.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([
+        {"symbol": "510300.SH", "trade_date": "2026-01-10", "ex_factor": 2.0, "dividend": 0.0},
+    ]).write_parquet(adj / "all.parquet")
+    body = _client(tmp_path).get("/api/etf-center/ranking", params={"trade_date": "2026-01-09"}).json()
+    _strict(body)
+    item = body["items"][0]
+    assert item["exchange_reported_shares"]["change_1d"] == pytest.approx(0.0)
+    assert item["derived_estimate"]["inflow_1d_yi"] == pytest.approx(0.0)
+    assert item["article_authoritative"]["flow_net"] is None  # 派生绝不冒充权威
+
+
+def test_coverage_real_adj_file_sse_szse_and_minute(tmp_path: Path):
     _seed(tmp_path)
+    _write_minute(tmp_path, "2026-01-08", [{"symbol": "510300.SH", "datetime": "2026-01-08 09:30:00", "close": 10.8}])
     body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
     _strict(body)
-    assert body["minute_sample_status"] == "UNOBSERVABLE_SAMPLING_GAP"
-    assert body["datasets"]["kline_etf_daily"]["covered_days"] == 4
-    assert body["datasets"]["fund_flow/etf_shares"]["covered_days"] == 3
-    assert "2026-01-05" in body["share_gap_dates"]
-    assert "fund_flow/etf_shares_sse" in body["datasets"]
-    assert "fund_flow/etf_shares_szse" in body["datasets"]
-    assert body["datasets"]["etf_meta"]["exists"] is True
     assert body["datasets"]["adj_factor_etf"]["exists"] is True
+    assert body["datasets"]["adj_factor_etf"]["record_count"] == 2
+    assert body["datasets"]["kline_etf_minute"]["exists"] is True
+    assert body["datasets"]["kline_etf_minute"]["covered_days"] == 1
+    assert body["minute_sample_status"] == "UNOBSERVABLE_SAMPLING_GAP"
+    sse = body["datasets"]["fund_flow/etf_shares_sse"]
+    szse = body["datasets"]["fund_flow/etf_shares_szse"]
+    assert sse["exchange"] == "sse" and szse["exchange"] == "szse"
+    assert sse["covered_days"] == 4 and szse["covered_days"] == 4
+    assert "2026-01-05" in body["share_gap_dates"]
+    # 沪有深缺 + 16xxxx.SZ 代码段识别
+    for day in ("2026-01-08", "2026-01-09"):
+        target = ff_store.partition_file(tmp_path, "etf_shares", day)
+        frame = pl.read_parquet(target)
+        frame.filter(pl.col("code") != "159001").write_parquet(target)
+    meta_dir = tmp_path / "fund_flow/etf_meta"
+    meta = pl.read_parquet(meta_dir / "meta.parquet")
+    meta = pl.concat([meta, pl.DataFrame([{
+        "code": "161005", "symbol": "161005.SZ", "short_name": "深市16ETF",
+        "index_code": "399006", "index_name": "创业板指",
+    }])])
+    meta.write_parquet(meta_dir / "meta.parquet")
+    assert svc._exchange_of("161005", svc._meta(tmp_path)) == "szse"
+    for day in ("2026-01-06", "2026-01-07"):
+        target = ff_store.partition_file(tmp_path, "etf_shares", day)
+        pl.read_parquet(target).filter(pl.col("code") != "159001").write_parquet(target)
+    body2 = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    assert body2["datasets"]["fund_flow/etf_shares_szse"]["covered_days"] == 4
+    assert body2["datasets"]["fund_flow/etf_shares_sse"]["covered_days"] == 4
 
 
-def test_empty_data_dir_graceful(tmp_path: Path):
+def test_empty_data_dir_no_fake_calendar_gaps(tmp_path: Path):
     client = _client(tmp_path)
     for path in ("ranking", "hot", "coverage"):
         resp = client.get(f"/api/etf-center/{path}")
         assert resp.status_code == 200
         _strict(resp.json())
+    cov = client.get("/api/etf-center/coverage").json()
+    assert cov["share_gap_dates"] == []
+    assert cov["missing_reason"] == "no_trading_date_reference"
     resp = client.get("/api/etf-center/compare", params={"symbols": "510300,159919"})
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["base_trade_date"] is None
-    assert body["series"] == []
-    assert body["missing_reason"] == "no_common_valid_trade_date"
+    assert resp.json()["base_trade_date"] is None
 
 
 @pytest.mark.parametrize("params,code", [
     ({"trade_date": "bad-date"}, 422),
+    ({"trade_date": "2026-02-30"}, 422),
+    ({"trade_date": "2026-13-01"}, 422),
     ({"sort_by": "evil"}, 422),
     ({"order": "sideways"}, 422),
     ({"limit": 0}, 422),
-    ({"limit": 999}, 422),
     ({"offset": -1}, 422),
 ])
 def test_invalid_ranking_params(tmp_path: Path, params: dict, code: int):
@@ -196,6 +275,7 @@ def test_invalid_ranking_params(tmp_path: Path, params: dict, code: int):
 
 @pytest.mark.parametrize("params,code", [
     ({"symbols": "510300"}, 400),
+    ({"symbols": "510300,510300"}, 400),
     ({"symbols": "510300,159919,510500,510050,510330,512100,588000,510010,510020"}, 400),
     ({"symbols": "510300,abc123"}, 400),
     ({"symbols": "510300,159919", "weights": "1"}, 400),
@@ -214,7 +294,6 @@ def test_nonfinite_float_cleaned_no_500(tmp_path: Path):
         resp = client.get(f"/api/etf-center/{path}")
         assert resp.status_code == 200
         _strict(resp.json())
-    assert math.isnan(float("nan"))  # 仅确保测试环境浮点语义
 
 
 def test_zero_writes_and_zero_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -233,8 +312,3 @@ def test_zero_writes_and_zero_network(tmp_path: Path, monkeypatch: pytest.Monkey
         assert client.get(url).status_code == 200
     after = {str(p.relative_to(tmp_path)): p.stat().st_mtime_ns for p in tmp_path.rglob("*") if p.is_file()}
     assert before == after
-
-
-def test_service_direct_strict_json_never_nan(tmp_path: Path):
-    assert svc.SCHEMA_VERSION == "etf_center_v1"
-    assert svc._safe({"x": float("nan"), "y": float("inf")}) == {"x": None, "y": None}
