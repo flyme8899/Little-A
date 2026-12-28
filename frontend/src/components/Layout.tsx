@@ -71,6 +71,9 @@ import { formatDocumentTitle, resolveAppBrand } from '@/lib/brand'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
 import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
+import { useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
+import { V9WorkspaceNav } from '@/components/layout/V9WorkspaceNav'
+import { V9MobileBottomNav } from '@/components/layout/V9MobileBottomNav'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
@@ -415,6 +418,11 @@ export function Layout() {
   })
   const [drawerOpen, setDrawerOpen] = useState(false)
   const isDesktop = useIsDesktop()
+  const uiV9LocalStore = useMemo(() => ({
+    getItem: (k: string) => window.localStorage.getItem(k),
+    setItem: (k: string, v: string) => window.localStorage.setItem(k, v),
+  }), [])
+  const { enabled: uiV9Enabled, exitToClassic: exitV9ToClassic } = useUiV9WorkspaceNavFlag(uiV9LocalStore)
   // 桌面 hidden 态的左缘悬浮按钮: hover 1s 以 overlay 预览 (不挤压主区), 点击固定展开 (push)
   const [overlayPreview, setOverlayPreview] = useState(false)
   const overlayTimer = useRef<number | undefined>(undefined)
@@ -770,7 +778,14 @@ export function Layout() {
         </div>
 
         <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5">
-          {visibleNavItems.map(({ to, label, icon: Icon, badge, accessory: Accessory }) => {
+          {uiV9Enabled ? (
+            <V9WorkspaceNav
+              collapsed={railMode}
+              onNavigate={() => setDrawerOpen(false)}
+              onExitToClassic={exitV9ToClassic}
+            />
+          ) : (
+            visibleNavItems.map(({ to, label, icon: Icon, badge, accessory: Accessory }) => {
             // 「自选」项 — 开启分组侧栏且未整体收起时, 渲染为可展开父项 + 二级分组
             const isWatchlistExpandable = to === '/watchlist' && groupsInNav && !railMode && watchlistGroups.length > 0
             return (
@@ -899,7 +914,8 @@ export function Layout() {
                 )}
               </div>
             )
-          })}
+          })
+          )}
           <ExtensionSlot
             name="layout.navigation.extra"
             context={{ collapsed: railMode, pathname: location.pathname }}
@@ -1102,13 +1118,16 @@ export function Layout() {
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className="h-full overflow-auto scrollbar-gutter-stable"
+        className={cn('h-full overflow-auto scrollbar-gutter-stable', uiV9Enabled && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
       >
         {streamStatus === 'reconnecting' && (
           <div
             role="status"
             aria-live="polite"
-            className="fixed bottom-4 left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md"
+            className={cn(
+              'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md',
+              uiV9Enabled ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+            )}
           >
             <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
             与服务连接已断开 · 正在重连
@@ -1126,6 +1145,7 @@ export function Layout() {
       </motion.main>
       <ToastContainer />
       <AlertToastContainer />
+      {uiV9Enabled && <V9MobileBottomNav onExitToClassic={exitV9ToClassic} />}
       <AiAnalysisHost />
       <AiReportBubble />
       <StockAnalysisHost />
