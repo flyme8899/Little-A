@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
-import { useNavigate, useSearchParams, Link } from 'react-router-dom'
+import { useState, useRef, useEffect, useMemo, useCallback, useContext } from 'react'
+import { useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import { AlertTriangle, RadioTower, Plus, Trash2, Settings2, Zap, Bell, ListChecks, BellRing, TrendingUp, TrendingDown, Flame, Tags } from 'lucide-react'
@@ -20,7 +20,9 @@ import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
 import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
 import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
+import { EvidenceFlagStoreContext } from '@/components/evidence/EvidenceCardDrawer'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
+import { buildEvidenceDrawerSearch, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -166,7 +168,8 @@ export function Monitor() {
   const qc = useQueryClient()
   // 只读信号证据卡开关: 默认 OFF; 仅 `?evidence_card=1` 本标签页临时预览时 ON。
   // OFF 时 AlertsList 不渲染入口、不发起任何请求 (0 渲染 / 0 请求 / 0 回归)。
-  const evidenceCardFlag = useEvidenceCardFlag(null)
+  const evidenceFlagStore = useContext(EvidenceFlagStoreContext)
+  const evidenceCardFlag = useEvidenceCardFlag(evidenceFlagStore)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
   const [editorPreset, setEditorPreset] = useState<Partial<MonitorRule> | null>(null)
@@ -570,6 +573,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
 }) {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const location = useLocation()
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [evidenceCardRowKey, setEvidenceCardRowKey] = useState<string | null>(null)
   // flag 关闭时清掉已展开行: 再次开启不自动复活旧卡, 也不产生自动请求。
@@ -871,7 +875,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
                     }}
                   />
                   {evidenceCardEnabled && (
-                    <div className="mt-1">
+                    <div className="mt-1 flex flex-wrap items-center gap-1">
                       <button
                         type="button"
                         onClick={() => setEvidenceCardRowKey(prev => (prev === alertRowKey(ev) ? null : alertRowKey(ev)))}
@@ -879,6 +883,29 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
                       >
                         {evidenceCardRowKey === alertRowKey(ev) ? '收起证据卡' : '查看证据卡'}
                       </button>
+                      {ev.rule_id && (
+                        <button
+                          type="button"
+                          data-testid="open-evidence-drawer"
+                          onClick={() => {
+                            const target: EvidenceDrawerTarget = {
+                              ruleId: String(ev.rule_id),
+                              ...(typeof ev.uid === 'string' ? { eventUid: ev.uid } : {}),
+                              ...(typeof ev.ts === 'number' ? { eventTs: ev.ts } : {}),
+                              ...(typeof ev.symbol === 'string' ? { symbol: ev.symbol } : {}),
+                              ...(typeof ev.source === 'string' ? { source: ev.source } : {}),
+                              ...(typeof ev.type === 'string' ? { type: ev.type } : {}),
+                            }
+                            navigate(
+                              { pathname: location.pathname, search: buildEvidenceDrawerSearch(location.search, target), hash: location.hash },
+                              { replace: false },
+                            )
+                          }}
+                          className="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground cursor-pointer"
+                        >
+                          抽屉详情
+                        </button>
+                      )}
                     </div>
                   )}
                   {evidenceCardEnabled && evidenceCardRowKey === alertRowKey(ev) && (
