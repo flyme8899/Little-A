@@ -18,6 +18,7 @@ import {
 } from '@/lib/voiceBroadcast'
 import { loadStockExternalTemplate, saveStockExternalTemplate } from '@/lib/stock-external-link'
 import { useUpdateCheck } from '@/lib/updateCheck'
+import { REPO_URL, resolveAppBrand } from '@/lib/brand'
 import { ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, getPageZoom, setPageZoom } from '@/lib/pageZoom'
 
 export function SettingsSystemPanel() {
@@ -462,6 +463,23 @@ export function SettingsSystemPanel() {
 
         <div className="flex items-center justify-between gap-4 py-2">
           <div className="min-w-0">
+            <div className="text-sm text-foreground">{resolveAppBrand().ariaLabel}</div>
+            <div className="text-[11px] text-muted truncate">{resolveAppBrand().tagline}</div>
+          </div>
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-btn text-xs
+                       bg-elevated text-secondary hover:text-foreground transition-colors shrink-0"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            项目仓库
+          </a>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 py-2">
+          <div className="min-w-0">
             <div className="text-sm text-foreground">版本</div>
             <div className="text-[11px] text-muted truncate">当前安装的应用版本</div>
           </div>
@@ -499,7 +517,7 @@ export function SettingsSystemPanel() {
                          bg-elevated text-secondary hover:text-foreground transition-colors"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              官网
+              上游官网
             </a>
             {updateState === 'found' && updateInfo && (
               <a

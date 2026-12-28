@@ -16,10 +16,12 @@ import { motion } from 'framer-motion'
 import { Eye, EyeOff, Loader2, Lock, ShieldCheck, ShieldAlert, Sparkles } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Logo } from '@/components/Logo'
+import { REPO_URL, resolveAppBrand } from '@/lib/brand'
 import { cn } from '@/lib/cn'
 
 export function Auth() {
   const navigate = useNavigate()
+  const brand = resolveAppBrand()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')  // 仅设密码时用
@@ -89,9 +91,12 @@ export function Auth() {
         className="relative w-full max-w-sm"
       >
         {/* Logo */}
-        <div className="mb-6 flex flex-col items-center gap-2">
-          <Logo className="h-10 w-10" />
-          <h1 className="text-lg font-semibold text-foreground">Tick Stock Panel</h1>
+        <div className="mb-6 flex flex-col items-center gap-1.5 text-center">
+          <Logo className="h-10 w-10 text-[#8B5CF6]" label={brand.ariaLabel} />
+          <h1 className="text-lg font-semibold tracking-tight text-foreground">{brand.name}</h1>
+          {brand.zhName && (
+            <p className="text-xs text-muted">{brand.zhName}</p>
+          )}
         </div>
 
         <div className="rounded-card border border-border bg-surface/90 p-6 shadow-2xl backdrop-blur">
@@ -202,7 +207,7 @@ export function Auth() {
               <p>
                 详细配置说明见{' '}
                 <a
-                  href="https://github.com/shy3130/tickflow-stock-panel/blob/main/docs/deploy-password.md"
+                  href={`${REPO_URL}/blob/main/docs/deploy-password.md`}
                   target="_blank"
                   rel="noreferrer"
                   className="text-accent underline-offset-2 hover:underline"
