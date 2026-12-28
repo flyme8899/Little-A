@@ -29,11 +29,9 @@ export function V9WorkspaceNav({ collapsed = false, onNavigate, onExitToClassic 
     return () => window.removeEventListener('keydown', onKey)
   }, [mapOpen])
 
-  const activeChildKey =
-    tree.allChildren.find(c => isV9ItemTargetActive(c.to, location.pathname, location.search))?.key ?? null
-
   const renderChild = (c: V9SubNavItem, inModal = false) => {
-    const active = c.key === activeChildKey
+    // 逐项判定而非 find 首项：跨工作区复用同一目标（如 /fund-flow、/dsa?section=etf）的入口均高亮
+    const active = isV9ItemTargetActive(c.to, location.pathname, location.search)
     const title = c.mergedFromLabels.length > 1
       ? `${c.label}（含：${c.mergedFromLabels.join('、')}）`
       : c.label
@@ -90,7 +88,7 @@ export function V9WorkspaceNav({ collapsed = false, onNavigate, onExitToClassic 
           <div className="space-y-0.5">
             {group.workspaces.map(ws => {
               const isOpen = expanded[ws.workspaceIndex] !== false
-              const wsHasActive = ws.children.some(c => c.key === activeChildKey)
+              const wsHasActive = ws.children.some(c => isV9ItemTargetActive(c.to, location.pathname, location.search))
               return (
                 <div key={ws.workspaceIndex} data-v9-workspace={ws.workspaceIndex}>
                   <button
@@ -110,7 +108,7 @@ export function V9WorkspaceNav({ collapsed = false, onNavigate, onExitToClassic 
                       ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
                       : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />)}
                     {collapsed
-                      ? <span className="text-[11px] font-semibold">{ws.label.slice(0, 1)}</span>
+                      ? <span className="whitespace-nowrap text-[11px] font-semibold leading-none">{ws.shortLabel}</span>
                       : <span className="truncate">{ws.label}</span>}
                   </button>
                   {isOpen && (

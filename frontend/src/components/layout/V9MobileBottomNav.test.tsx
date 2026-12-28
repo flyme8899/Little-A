@@ -27,11 +27,11 @@ function LocationProbe() {
   return <output id="loc">{loc.pathname + loc.search}</output>
 }
 
-async function mountAt(entry: string, onExit = vi.fn()) {
+async function mountAt(entry: string, onExit = vi.fn(), onBeforeOpenMore?: () => void) {
   await act(async () => {
     root.render(
       <MemoryRouter initialEntries={[entry]}>
-        <V9MobileBottomNav onExitToClassic={onExit} />
+        <V9MobileBottomNav onExitToClassic={onExit} onBeforeOpenMore={onBeforeOpenMore} />
         <LocationProbe />
       </MemoryRouter>,
     )
@@ -102,5 +102,23 @@ describe('V9MobileBottomNav 33② 五槽定名/落点/激活与过滤', () => {
     await act(async () => { exitInDrawer.click() })
     expect(onExit).toHaveBeenCalledTimes(1)
     expect(host.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('点击「更多」打开抽屉前先触发 onBeforeOpenMore 关闭侧栏回调（互斥）', async () => {
+    const onBeforeOpenMore = vi.fn()
+    await mountAt('/', vi.fn(), onBeforeOpenMore)
+    const moreBtn = bottomNav().querySelector<HTMLButtonElement>('[data-slot="more"]')!
+
+    await act(async () => { moreBtn.click() })
+    expect(onBeforeOpenMore).toHaveBeenCalledTimes(1)
+    expect(moreBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(host.querySelector('#v9-more-drawer')).not.toBeNull()
+
+    // 关闭「更多」不重复触发；再次打开再次先触发互斥回调
+    await act(async () => { moreBtn.click() })
+    expect(onBeforeOpenMore).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('#v9-more-drawer')).toBeNull()
+    await act(async () => { moreBtn.click() })
+    expect(onBeforeOpenMore).toHaveBeenCalledTimes(2)
   })
 })

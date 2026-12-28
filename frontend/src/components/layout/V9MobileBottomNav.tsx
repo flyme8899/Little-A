@@ -7,6 +7,8 @@ import { cn } from '@/lib/cn'
 export interface V9MobileBottomNavProps {
   onExitToClassic: () => void
   onNavigate?: () => void
+  /** 打开「更多」抽屉前回调（用于先关闭侧栏抽屉，避免双层抽屉叠开）。 */
+  onBeforeOpenMore?: () => void
 }
 
 const BOTTOM_SLOTS = [
@@ -24,7 +26,7 @@ export function activeMobileBottomSlot(pathname: string): string {
   return 'more'
 }
 
-export function V9MobileBottomNav({ onExitToClassic, onNavigate }: V9MobileBottomNavProps) {
+export function V9MobileBottomNav({ onExitToClassic, onNavigate, onBeforeOpenMore }: V9MobileBottomNavProps) {
   const location = useLocation()
   const [moreOpen, setMoreOpen] = useState(false)
   const activeKey = activeMobileBottomSlot(location.pathname)
@@ -74,7 +76,10 @@ export function V9MobileBottomNav({ onExitToClassic, onNavigate }: V9MobileBotto
           data-active={activeKey === 'more' ? 'true' : 'false'}
           aria-expanded={moreOpen}
           aria-controls="v9-more-drawer"
-          onClick={() => setMoreOpen(v => !v)}
+          onClick={() => {
+            if (!moreOpen) onBeforeOpenMore?.()
+            setMoreOpen(v => !v)
+          }}
           className={cn(
             'flex min-h-[48px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-4 transition-colors',
             activeKey === 'more' ? 'font-semibold text-accent' : 'text-muted hover:text-foreground',

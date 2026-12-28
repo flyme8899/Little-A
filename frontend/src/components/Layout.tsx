@@ -1145,7 +1145,7 @@ export function Layout() {
       </motion.main>
       <ToastContainer />
       <AlertToastContainer />
-      {uiV9Enabled && <V9MobileBottomNav onExitToClassic={exitV9ToClassic} />}
+      {uiV9Enabled && <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />}
       <AiAnalysisHost />
       <AiReportBubble />
       <StockAnalysisHost />

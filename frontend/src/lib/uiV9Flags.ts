@@ -55,6 +55,23 @@ export function safeResolveUiV9NavEnabled(search: string, localStore: KVStoreLik
   }
 }
 
+function readSessionPreview(): string | null {
+  try {
+    return window.sessionStorage.getItem(V9_NAV_SESSION_PREVIEW_KEY)
+  } catch {
+    return null
+  }
+}
+
+function writeSessionPreview(value: string): boolean {
+  try {
+    window.sessionStorage.setItem(V9_NAV_SESSION_PREVIEW_KEY, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function stripV9Param(search: string): string {
   const next = new URLSearchParams(search)
   next.delete(UI_V9_NAV_URL_PARAM)
@@ -82,37 +99,29 @@ export function useUiV9WorkspaceNavFlag(localStore: KVStoreLike | null): {
   useEffect(() => {
     const urlVal = readV9UrlParam(location.search)
     if (urlVal !== null) {
-      memRef.current = null
-      try {
-        window.sessionStorage.setItem(V9_NAV_SESSION_PREVIEW_KEY, urlVal ? '1' : '0')
-      } catch {
-        memRef.current = urlVal
-      }
+      memRef.current = writeSessionPreview(urlVal ? '1' : '0') ? null : urlVal
     }
   }, [location.search])
 
-  let enabled: boolean
+  let localPref: string | null = null
   try {
-    enabled = resolveUiV9NavEnabled(
-      location.search,
-      localStore ? localStore.getItem(V9_NAV_LOCAL_STORAGE_KEY) : null,
-      window.sessionStorage.getItem(V9_NAV_SESSION_PREVIEW_KEY),
-    )
-    if (readV9UrlParam(location.search) === null && memRef.current !== null) {
-      enabled = memRef.current
-    }
+    localPref = localStore ? localStore.getItem(V9_NAV_LOCAL_STORAGE_KEY) : null
   } catch {
-    enabled = memRef.current ?? false
+    localPref = null
+  }
+  let enabled = resolveUiV9NavEnabled(location.search, localPref, readSessionPreview())
+  if (readV9UrlParam(location.search) === null && memRef.current !== null) {
+    enabled = memRef.current
   }
 
   const exitToClassic = useCallback(() => {
-    let persisted = true
+    let localOk = true
     try {
       localStore?.setItem(V9_NAV_LOCAL_STORAGE_KEY, '0')
-      window.sessionStorage.setItem(V9_NAV_SESSION_PREVIEW_KEY, '0')
     } catch {
-      persisted = false
+      localOk = false
     }
+    const persisted = localOk && writeSessionPreview('0')
     memRef.current = persisted ? null : false
     forceRender(n => n + 1)
     navigate(
@@ -122,13 +131,13 @@ export function useUiV9WorkspaceNavFlag(localStore: KVStoreLike | null): {
   }, [localStore, location.pathname, location.search, location.hash, navigate])
 
   const enableV9 = useCallback(() => {
-    let persisted = true
+    let localOk = true
     try {
       localStore?.setItem(V9_NAV_LOCAL_STORAGE_KEY, '1')
-      window.sessionStorage.setItem(V9_NAV_SESSION_PREVIEW_KEY, '1')
     } catch {
-      persisted = false
+      localOk = false
     }
+    const persisted = localOk && writeSessionPreview('1')
     memRef.current = persisted ? null : true
     forceRender(n => n + 1)
     if (readV9UrlParam(location.search) !== null) {

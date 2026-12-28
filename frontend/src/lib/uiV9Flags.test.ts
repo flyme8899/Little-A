@@ -180,4 +180,28 @@ describe('useUiV9WorkspaceNavFlag 交互与刷新不反弹', () => {
     expect(readState().path).toBe('/watchlist')
     expect(readState().hash).toBe('#x')
   })
+
+  it('仅 sessionStorage 抛 SecurityError 时 ?ui_v9_nav=1 仍开启且不崩，内部跳转保持预览', async () => {
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
+    })
+    await renderAt('/stock-picker?foo=bar&ui_v9_nav=1#top')
+    expect(readState().enabled).toBe(true)
+    expect(readState().path).toBe('/stock-picker')
+    // 退出本标签预览（写 localStorage 成功但 sessionStorage 仍不可写）也不崩
+    await clickBtn('inner-nav')
+    expect(readState().enabled).toBe(true)
+  })
+
+  it('?ui_v9_nav=0 临时覆盖 localStorage=\'1\' 且不改写 localStorage 持久值', async () => {
+    store = makeMemStore({ [V9_NAV_LOCAL_STORAGE_KEY]: '1' })
+    await renderAt('/stock-picker?foo=bar&ui_v9_nav=0#top')
+    expect(readState().enabled).toBe(false)
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('1')
+
+    // 内部跳转剥掉 URL 参数后仍保持会话临时关闭，localStorage 依旧未被改写
+    await clickBtn('inner-nav')
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('1')
+    expect(readState().enabled).toBe(false)
+  })
 })

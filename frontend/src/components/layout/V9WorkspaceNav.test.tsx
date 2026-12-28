@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Layout } from '@/components/Layout'
@@ -39,7 +39,7 @@ vi.mock('@/extensions/ExtensionSlot', () => ({
 vi.mock('@/lib/useSharedQueries', () => ({
   useCapabilityMatrix: () => ({ data: { capabilities: [] } }),
   useSettings: () => ({ data: { onboarding_completed: true, ai_configured: true, ai_model: 'test' } }),
-  usePreferences: () => ({ data: { nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: false } }),
+  usePreferences: () => ({ data: { nav_order: mockPrefs.nav_order, nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: false } }),
   useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, paused: false, mode: 'none' } }),
   useVersion: () => ({ data: { version: 'test' } }),
 }))
@@ -69,10 +69,17 @@ vi.mock('@/lib/api', async importOriginal => {
   }
 })
 
+const mockPrefs = { nav_order: [] as string[] }
+let routerNavigate: NavigateFunction | null = null
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
 let desktopViewport = true
+
+function NavigateBridge() {
+  routerNavigate = useNavigate()
+  return null
+}
 
 function stubMatchMedia() {
   const fn = (query: string) => ({
@@ -91,6 +98,8 @@ function stubMatchMedia() {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  mockPrefs.nav_order = []
+  routerNavigate = null
   desktopViewport = true
   stubMatchMedia()
   window.sessionStorage.clear()
@@ -132,6 +141,7 @@ async function mountLayout(initialEntry: string, desktop = true) {
     root.render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={[initialEntry]}>
+          <NavigateBridge />
           <Routes>
             <Route path="/" element={<Layout />}>
               <Route path="stock-picker" element={<DraftRoute />} />
@@ -164,9 +174,19 @@ describe('getS1VisibleNavTree 静态过滤与入口白名单', () => {
       c.label.includes(V9_HIDDEN_SHELL_LABELS[0]) || c.to.split('?')[0] === '/dev').length
     expect(devCount).toBe(0)
 
-    // 同工作区内绝不并列两个相同 URL 入口
+    // 「规则管理」去掉无效 new=1 死参数后指向 /monitor（Monitor.tsx 仅认 new=abnormal）
+    const ruleItem = tree.allChildren.find(c => c.label === '规则管理')!
+    expect(ruleItem.to).toBe('/monitor')
+    expect(isValidS1NavTarget(ruleItem.to)).toBe(true)
+    expect(tree.allChildren.some(c => c.to.includes('new=1'))).toBe(false)
+    // 除盯盘风险「规则管理」与「触发记录」合法共用 /monitor 外，同工作区不并列相同 URL
     for (const w of tree.workspaces) {
-      expect(new Set(w.children.map(c => c.to)).size).toBe(w.children.length)
+      if (w.workspaceIndex === 2) {
+        expect(w.children.filter(c => c.to === '/monitor').length).toBe(2)
+        expect(new Set(w.children.map(c => c.to)).size).toBe(w.children.length - 1)
+      } else {
+        expect(new Set(w.children.map(c => c.to)).size).toBe(w.children.length)
+      }
     }
 
     // 白名单参数校验
@@ -212,6 +232,42 @@ describe('getS1VisibleNavTree 静态过滤与入口白名单', () => {
     expect(dialog).not.toBeNull()
     expect(dialog!.textContent).not.toContain('系统诊断')
     for (const lbl of V9_DEFERRED_FEATURE_LABELS) expect(dialog!.textContent).not.toContain(lbl)
+  })
+
+  it('跨工作区复用目标（/dsa?section=etf、/fund-flow）对应入口均带 aria-current="page"', async () => {
+    for (const [entry, href] of [['/dsa?section=etf', '/dsa?section=etf'], ['/fund-flow', '/fund-flow']] as const) {
+      await act(async () => {
+        root.render(
+          <MemoryRouter key={entry} initialEntries={[entry]}>
+            <V9WorkspaceNav onExitToClassic={() => {}} />
+          </MemoryRouter>,
+        )
+      })
+      const links = Array.from(host.querySelectorAll<HTMLAnchorElement>(`a[href="${href}"]`))
+      expect(links.length).toBe(2)
+      for (const a of links) expect(a.getAttribute('aria-current')).toBe('page')
+    }
+  })
+
+  it('桌面 rail 收起态 10 个工作区简称互不重复且保留完整 title/aria-label', async () => {
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/']}>
+          <V9WorkspaceNav collapsed onExitToClassic={() => {}} />
+        </MemoryRouter>,
+      )
+    })
+    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-v9-workspace] > button'))
+    const labels = buttons.map(b => (b.textContent ?? '').trim())
+    expect(buttons.length).toBe(10)
+    expect(new Set(labels).size).toBe(10)
+    expect(new Set(labels)).toEqual(new Set(['今日', 'ETF', '个股', '选股', '盯盘', '复盘', '量化', 'DSA', '模拟', '数据']))
+    for (const b of buttons) {
+      expect(b.getAttribute('title')).toBeTruthy()
+      expect(b.getAttribute('aria-label')).toBeTruthy()
+      expect((b.getAttribute('title') ?? '').length).toBeGreaterThan((b.textContent ?? '').trim().length)
+      expect(b.className).toContain('justify-center')
+    }
   })
 })
 
@@ -273,5 +329,36 @@ describe('Layout 集成：经典/V9 双态、品牌、AI 插槽、Outlet 稳定�
     expect(main.getAttribute('class')).toBe('h-full overflow-auto scrollbar-gutter-stable')
     expect(setItemSpy.mock.calls).toContainEqual([V9_NAV_LOCAL_STORAGE_KEY, '0'])
     // 原 nav_order 未被写过（localStorage 无对应键，后端 PUT 也未调用）
+  })
+
+  it('非空 nav_order 下开启/切回全过程 0 非 GET 写请求且经典 nav_order 顺序完整保留', async () => {
+    const customOrder = ['/monitor', '/watchlist', '/stock-picker', '/fund-flow']
+    mockPrefs.nav_order = customOrder
+    const fetchSpy = vi.fn(async (_input: unknown, _init?: RequestInit) =>
+      new Response(JSON.stringify({ nav_order: customOrder }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchSpy)
+
+    await mountLayout('/stock-picker', true)
+    const classicOrderSubset = () =>
+      Array.from(host.querySelectorAll<HTMLAnchorElement>('aside nav a[href]'))
+        .map(a => (a.getAttribute('href') ?? '').split('?')[0])
+        .filter(to => customOrder.includes(to))
+    expect(classicOrderSubset()).toEqual(customOrder)
+
+    for (let round = 0; round < 2; round += 1) {
+      // 开启 V9（URL 临时预览）
+      await act(async () => { routerNavigate!('/stock-picker?foo=bar&ui_v9_nav=1') })
+      expect(host.querySelector('[data-testid="v9-workspace-nav"]')).not.toBeNull()
+
+      // 切回经典
+      const exitBtn = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '切回经典导航')!
+      await act(async () => { exitBtn.click() })
+      expect(host.querySelector('[data-testid="v9-workspace-nav"]')).toBeNull()
+      expect(classicOrderSubset()).toEqual(customOrder)
+    }
+
+    const nonGetCalls = fetchSpy.mock.calls.filter(([, init]) =>
+      String((init as RequestInit | undefined)?.method ?? 'GET').toUpperCase() !== 'GET')
+    expect(nonGetCalls.length).toBe(0)
   })
 })

@@ -11,6 +11,8 @@ export interface V9SubNavItem {
 export interface V9WorkspaceNavGroup {
   workspaceIndex: number
   label: string
+  /** 桌面 rail 收起态两字简称（ETF/DSA 用英文缩写），保证 10 个工作区互不重复。 */
+  shortLabel: string
   defaultTo: string | null
   children: V9SubNavItem[]
 }
@@ -134,6 +136,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 0,
         label: "今日看板",
+        shortLabel: "今日",
         defaultTo: "/",
         children: [
           { key: "0:/", label: "全景", to: "/", mergedFromLabels: ["全景"] },
@@ -150,6 +153,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 6,
         label: "ETF 中心",
+        shortLabel: "ETF",
         defaultTo: "/fund-flow",
         children: [
           { key: "6:/fund-flow", label: "份额与资金", to: "/fund-flow", mergedFromLabels: ["份额与资金"] },
@@ -159,6 +163,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 1,
         label: "个股研究",
+        shortLabel: "个股",
         defaultTo: "/stock-analysis",
         children: [
           { key: "1:/stock-analysis", label: "行情与笔记（含技术与筹码/消息与研报）", to: "/stock-analysis", mergedFromLabels: ["行情与笔记", "技术与筹码", "消息与研报"] },
@@ -169,6 +174,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 3,
         label: "选股中心",
+        shortLabel: "选股",
         defaultTo: "/stock-picker",
         children: [
           { key: "3:/screener", label: "条件筛选（含策略中心）", to: "/screener", mergedFromLabels: ["条件筛选", "策略中心"] },
@@ -178,10 +184,11 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 2,
         label: "盯盘风险",
+        shortLabel: "盯盘",
         defaultTo: "/monitor",
         children: [
           { key: "2:/lots", label: "持仓提醒（含持仓批次）", to: "/lots", mergedFromLabels: ["持仓提醒", "持仓批次"] },
-          { key: "2:/monitor?new=1", label: "规则管理", to: "/monitor?new=1", mergedFromLabels: ["规则管理"] },
+          { key: "2:monitor-rules", label: "规则管理", to: "/monitor", mergedFromLabels: ["规则管理"] },
           { key: "2:/monitor", label: "触发记录（含买卖信号）", to: "/monitor", mergedFromLabels: ["触发记录", "买卖信号"] },
         ],
       },
@@ -193,6 +200,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 4,
         label: "盘后复盘",
+        shortLabel: "复盘",
         defaultTo: "/review",
         children: [
           { key: "4:/review", label: "每日复盘（含龙虎榜/历史档案）", to: "/review", mergedFromLabels: ["每日复盘", "龙虎榜", "历史档案"] },
@@ -202,6 +210,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 5,
         label: "量化研究",
+        shortLabel: "量化",
         defaultTo: "/backtest",
         children: [
           { key: "5:/backtest?tab=strategy", label: "策略回测（含候选方案）", to: "/backtest?tab=strategy", mergedFromLabels: ["策略回测", "候选方案"] },
@@ -213,6 +222,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 7,
         label: "DSA 决策",
+        shortLabel: "DSA",
         defaultTo: "/dsa?section=dashboard",
         children: [
           { key: "7:/dsa?section=dashboard", label: "决策仪表盘", to: "/dsa?section=dashboard", mergedFromLabels: ["决策仪表盘"] },
@@ -235,6 +245,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 8,
         label: "模拟盘",
+        shortLabel: "模拟",
         defaultTo: "/paper",
         children: [
           { key: "8:/paper", label: "账户对比（含模拟委托/成交记录）", to: "/paper", mergedFromLabels: ["账户对比", "模拟委托", "成交记录"] },
@@ -248,6 +259,7 @@ const RAW_CATEGORIES: { label: string; workspaces: V9WorkspaceNavGroup[] }[] = [
       {
         workspaceIndex: 9,
         label: "数据与系统",
+        shortLabel: "数据",
         defaultTo: "/data",
         children: [
           { key: "9:/data", label: "数据中心（含同步历史）", to: "/data", mergedFromLabels: ["数据中心", "同步历史"] },
