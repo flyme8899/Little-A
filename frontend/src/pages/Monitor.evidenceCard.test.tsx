@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type AlertEvent } from '@/lib/api'
@@ -75,6 +75,18 @@ afterEach(() => {
 })
 
 async function renderList(evidenceCardEnabled: boolean) {
+  lastKnownLocation = ''
+  await renderListWithUrl(evidenceCardEnabled, '/monitor')
+}
+
+let lastKnownLocation = ''
+function LocationProbe() {
+  const loc = useLocation()
+  lastKnownLocation = `${loc.pathname}${loc.search}${loc.hash}`
+  return null
+}
+
+async function renderListWithUrl(evidenceCardEnabled: boolean, entry: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const alertsQuery = {
     data: { alerts: sampleAlerts, total: sampleAlerts.length },
@@ -84,7 +96,8 @@ async function renderList(evidenceCardEnabled: boolean) {
   await act(async () => {
     root.render(
       <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={['/monitor']}>
+        <MemoryRouter initialEntries={[entry]}>
+          <LocationProbe />
           <AlertsList
             alertsQuery={alertsQuery}
             confirmClear={false}
@@ -155,4 +168,35 @@ it('P2-1: 关闭开关清空展开行, 再开启不复活旧卡也不自动请�
     (b.textContent ?? '').includes('查看证据卡'),
   )
   expect(btn2).toBeTruthy()
+})
+
+it('V9-S2 抽屉入口：flag OFF 零「抽屉详情」按钮；flag ON 点击「抽屉详情」写入深链 URL 且保留其它 query', async () => {
+  const spy = vi.spyOn(api, 'monitorEvidenceCard').mockResolvedValue(CARD)
+  await renderList(false)
+  expect(host.querySelector('[data-testid="open-evidence-drawer"]')).toBeNull()
+  expect(host.textContent ?? '').not.toContain('抽屉详情')
+  expect(spy).not.toHaveBeenCalled()
+
+  // 重挂载新 MemoryRouter 以真正切换 initialEntries
+  act(() => root.unmount())
+  root = createRoot(host)
+  lastKnownLocation = ''
+  await renderListWithUrl(true, '/monitor?foo=bar#sec')
+  expect(host.textContent ?? '').toContain('查看证据卡')
+  const drawerBtn = host.querySelector('[data-testid="open-evidence-drawer"]') as HTMLButtonElement
+  expect(drawerBtn).toBeTruthy()
+  expect(drawerBtn.textContent).toContain('抽屉详情')
+
+  await act(async () => { drawerBtn.click() })
+  for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+  const locText = lastKnownLocation || ''
+  expect(locText).toContain('foo=bar')
+  expect(locText).toContain('evidence_rule=mr_1')
+  expect(locText).toContain('evidence_uid=u-1')
+  expect(locText).toContain('evidence_symbol=000001.SH')
+  expect(locText).toContain('evidence_source=signal')
+  expect(locText).toContain('evidence_type=signal_demo')
+  expect(locText.endsWith('#sec')).toBe(true)
+  // 仅跳转深链 URL，不自动触发行内证据卡请求
+  expect(spy).not.toHaveBeenCalled()
 })
