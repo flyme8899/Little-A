@@ -2212,6 +2212,21 @@ def sync_and_persist_minute(
 
             for d in sorted(touched_days):
                 part = minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                # 仅股票（kline_minute）有 TickFlow 数据源的 bar_end 证据：
+                # stock 路径在上方 L2043-2047 做股票专有迁移、L2095 选 kline_minute，
+                # 生产分钟审计 minute_caliber.py:7/27/309 以 15:00 收盘竞价为尾根、
+                # 09:30 集合竞价行单独处理，故股票分钟按 bar_end 声明；
+                # ETF（kline_etf_minute）走同一 sync_minute_batch 但无独立端点证据确证，
+                # 不写死 bar_end，交由整日时间戳唯一形态推断或判 unknown。
+                if asset_type == "stock":
+                    declared, _, _auction_explicit = minute_coverage.read_bar_convention(part)
+                    if declared is None and minute_coverage.signature(part)[0] is not None:
+                        minute_coverage.declare_bar_convention(
+                            part,
+                            bar_convention="bar_end",
+                            source=minute_coverage.CONVENTION_SOURCE_DECLARED,
+                            auction_explicit=False,
+                        )
                 minute_coverage.refresh_partition_manifest(part)
         except Exception as e:  # noqa: BLE001
             logger.debug("refresh minute coverage manifest skipped: %s", e)

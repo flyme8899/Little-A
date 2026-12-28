@@ -889,7 +889,12 @@ async def scan_minute_gaps_endpoint(request: Request) -> dict:
                 res,
                 scoped_symbols=scoped_symbols,
             )
-            results[asset] = res
+            results[asset] = {
+                **res,
+                "unknown_dates": res.get("unknown_dates", []),
+                "auto_repair_allowed": bool(res.get("unknown_dates")) is False
+                and bool(res.get("auto_repair_allowed", True)),
+            }
         return {
             "status": "ok",
             "results": results,
@@ -932,6 +937,12 @@ async def repair_minute_gaps_endpoint(request: Request) -> dict:
             end_date=e_date,
             symbols=body.get("symbols"),
         )
+        if res.get("skipped_unknown_dates") or res.get("status") == "unknown":
+            return {
+                "status": "unknown",
+                "message": "存在端点口径 unknown 分区，仅标记待核查，禁止自动全量补拉",
+                **res,
+            }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     invalidate_data_cache("minute")
