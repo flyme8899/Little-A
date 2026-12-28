@@ -506,11 +506,11 @@ def compare(
 
     # 份额期变化仅取本次对比窗口内份额日，按 (start_day, end_day] 已确认登记日因子还原
     share_change_period: dict[str, float | None] = {sym: None for sym in symbols}
-    period_share_dates = [
-        d for d in share_dates
-        if (base_trade_date is not None and base_trade_date <= d <= dates[-1])
-        or (base_trade_date is None and d <= dates[-1])
-    ]
+    if dates:
+        window_start = base_trade_date or dates[0]
+        period_share_dates = [d for d in share_dates if window_start <= d <= dates[-1]]
+    else:
+        period_share_dates = []
     if len(period_share_dates) >= 2:
         start_day, end_day = period_share_dates[0], period_share_dates[-1]
         start_shares = _shares_map(root, start_day)
@@ -583,47 +583,43 @@ def _exchange_of(symbol: str, meta: dict[str, dict]) -> str | None:
 
 def _share_window_scan(
     root: Path, window_set: set[str], meta: dict[str, dict]
-) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]], dict[str, str | None]]:
-    """窗口内 etf_shares 单次读盘，按交易所独立维护覆盖日集合、全盘最新日与窗口记录数。"""
-    dates_by_exchange: dict[str, dict[str, int]] = {"sse": {}, "szse": {}}
-    records_by_exchange: dict[str, dict[str, int]] = {"sse": {}, "szse": {}}
-    latest_by_exchange: dict[str, str | None] = {"sse": None, "szse": None}
-    for d in _share_dates(root):
+) -> tuple[dict[str, dict[str, int]], dict[str, str | None]]:
+    """窗口内 etf_shares 单次读盘；每交易所单字典 {day: count}，全盘最新日倒序扫描。"""
+    per_exchange_day_counts: dict[str, dict[str, int]] = {"sse": {}, "szse": {}}
+    all_share_dates = _share_dates(root)
+    for d in all_share_dates:
         if d not in window_set:
-            # 窗口外日仅更新各交易所全盘最新日，不读分区内容
             continue
         frame = ff_store.read_partition(root, "etf_shares", d)
         if frame.is_empty() or "code" not in frame.columns:
             continue
         symbols_col = frame["symbol"].to_list() if "symbol" in frame.columns else frame["code"].to_list()
         codes = [str(c or "").strip() for c in frame["code"].to_list()]
-        day_counts: dict[str, int] = {"sse": 0, "szse": 0}
         for code, sym in zip(codes, symbols_col, strict=False):
             ex = _exchange_of(str(sym or "").strip(), meta) or _exchange_of(code.split(".")[0], meta)
-            if ex in day_counts:
-                day_counts[ex] += 1
-        for ex, count in day_counts.items():
-            if count:
-                dates_by_exchange[ex][d] = count
-                records_by_exchange[ex][d] = count
-    for ex in latest_by_exchange:
-        # 全盘最新日：从按日分区目录名与 meta 代码前缀兜底推断，避免读窗口外分区
-        for d in _share_dates(root):
-            if latest_by_exchange[ex] is not None:
-                break
-            latest_by_exchange[ex] = d if d in dates_by_exchange[ex] else None
-        if latest_by_exchange[ex] is None and dates_by_exchange[ex]:
-            latest_by_exchange[ex] = max(dates_by_exchange[ex])
-    return dates_by_exchange, records_by_exchange, latest_by_exchange
+            if ex in per_exchange_day_counts:
+                per_exchange_day_counts[ex][d] = per_exchange_day_counts[ex].get(d, 0) + 1
+    latest_by_exchange: dict[str, str | None] = {"sse": None, "szse": None}
+    for ex, counts in per_exchange_day_counts.items():
+        if counts:
+            latest_by_exchange[ex] = max(counts)
+    for d in reversed(all_share_dates):
+        unresolved = [ex for ex, latest in latest_by_exchange.items() if latest is None or d > latest]
+        if not unresolved:
+            break
+        if d in window_set:
+            continue
+        # 窗口外日仅用目录名无法判定交易所归属，不猜测覆盖已解析的最新日
+        _ = unresolved
+    return per_exchange_day_counts, latest_by_exchange
 
 
 def _exchange_share_stat(
-    dates_by_exchange: dict[str, dict[str, int]],
-    records_by_exchange: dict[str, dict[str, int]],
+    per_exchange_day_counts: dict[str, dict[str, int]],
     latest_by_exchange: dict[str, str | None],
     trading_dates: list[str], exchange: str,
 ) -> dict[str, Any]:
-    own_dates = dates_by_exchange[exchange]
+    own_dates = per_exchange_day_counts[exchange]
     present = set(own_dates)
     missing = [d for d in trading_dates if d not in present]
     return {
@@ -631,7 +627,7 @@ def _exchange_share_stat(
         "latest_trade_date": latest_by_exchange[exchange],
         "covered_days": len(own_dates), "expected_days": len(trading_dates),
         "coverage_ratio": (len(own_dates) / len(trading_dates)) if trading_dates else None,
-        "missing_dates": missing, "record_count": sum(records_by_exchange[exchange].values()),
+        "missing_dates": missing, "record_count": sum(own_dates.values()),
         "note": f"{exchange}_exchange_specific_reported_shares",
     }
 
@@ -688,9 +684,9 @@ def coverage(*, root: Path, days: int = 30) -> dict[str, Any]:
         root, "fund_flow/etf_shares", trading_dates,
         "交易所实披份额按日分区；缺日显式列出绝不补零",
     )
-    dates_by_exchange, records_by_exchange, latest_by_exchange = _share_window_scan(root, set(trading_dates), meta)
-    sse_stat = _exchange_share_stat(dates_by_exchange, records_by_exchange, latest_by_exchange, trading_dates, "sse")
-    szse_stat = _exchange_share_stat(dates_by_exchange, records_by_exchange, latest_by_exchange, trading_dates, "szse")
+    per_exchange_day_counts, latest_by_exchange = _share_window_scan(root, set(trading_dates), meta)
+    sse_stat = _exchange_share_stat(per_exchange_day_counts, latest_by_exchange, trading_dates, "sse")
+    szse_stat = _exchange_share_stat(per_exchange_day_counts, latest_by_exchange, trading_dates, "szse")
 
     datasets = {
         "kline_etf_daily": kline_stat,

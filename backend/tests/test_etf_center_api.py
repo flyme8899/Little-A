@@ -455,3 +455,48 @@ def test_patch_split_on_start_day_not_double_applied(tmp_path: Path):
         if "2026-01-08" < record_day <= "2026-01-09" and factor > 0:
             scale *= factor
     assert scale == 1.0
+
+def test_r4_latest_trade_date_per_exchange_with_tail_sse_only(tmp_path: Path):
+    days = [f"2026-01-{d:02d}" for d in range(2, 17)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        rows = [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": 1e9, "source": "exchange",
+        }]
+        if day <= "2026-01-12":  # SZSE 仅到 01-12，SSE 到 01-16
+            rows.append({
+                "code": "159919", "symbol": "159919.SZ", "name": "嘉实300ETF",
+                "trade_date": day, "shares": 5e8, "source": "exchange",
+            })
+        ff_store.write_rows(tmp_path, "etf_shares", day, rows)
+    client = _client(tmp_path)
+    for window_days in (5, 12):
+        body = client.get("/api/etf-center/coverage", params={"days": window_days}).json()
+        _strict(body)
+        sse = body["datasets"]["fund_flow/etf_shares_sse"]
+        szse = body["datasets"]["fund_flow/etf_shares_szse"]
+        assert sse["latest_trade_date"] == "2026-01-16"
+        assert szse["latest_trade_date"] == "2026-01-12"
+        assert sse["covered_days"] <= window_days and szse["covered_days"] <= window_days
+
+
+def test_r4_compare_no_kline_with_shares_no_500(tmp_path: Path):
+    ff_store.write_rows(tmp_path, "etf_shares", "2026-01-05", [{
+        "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+        "trade_date": "2026-01-05", "shares": 1e9, "source": "exchange",
+    }])
+    ff_store.write_rows(tmp_path, "etf_shares", "2026-01-06", [{
+        "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+        "trade_date": "2026-01-06", "shares": 1.1e9, "source": "exchange",
+    }])
+    resp = _client(tmp_path).get("/api/etf-center/compare", params={"symbols": "510300,159919"})
+    assert resp.status_code == 200
+    body = resp.json()
+    _strict(body)
+    assert body["base_trade_date"] is None
+    assert body["series"] == []
+    assert all(item["share_change_period"] is None for item in body["summary"])
