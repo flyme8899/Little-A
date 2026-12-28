@@ -237,7 +237,7 @@ def test_delta_open_protection(monkeypatch):
     assert qs._volume_delta == {}
     # 之后一轮 prev 已在时段内 → 恢复计算
     qs._update_volume_delta([{"symbol": "S1.SH", "volume": 109999}], session_start + 66_000)
-    assert qs._volume_delta == {"S1.SH": (10000.0, 0.0)}
+    assert qs._volume_delta == {"S1.SH": (10000.0, None)}
 
 
 def test_delta_not_continuous_trading(monkeypatch):
@@ -246,7 +246,7 @@ def test_delta_not_continuous_trading(monkeypatch):
     qs._update_volume_delta([{"symbol": "S1.SH", "volume": 99999}], 7000.0)
     # 非连续竞价 (如午休) 不产差值, 但 prev 持续更新
     assert qs._volume_delta == {}
-    assert qs._prev_stock_volume == {"S1.SH": (99999.0, 0.0)}
+    assert qs._prev_stock_volume == {"S1.SH": (99999.0, None)}
 
 
 def test_inject_volume_delta_join():

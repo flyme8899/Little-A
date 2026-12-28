@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 from app.market_time import cn_today
 from app.services.sealed_state import (
@@ -32,6 +32,25 @@ from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_
 from app.strategy.monitor import _alert_evidence_metadata
 
 router = APIRouter(prefix="/api/monitor-rules", tags=["monitor-rules"])
+
+
+def _finite_number(value, label: str = "阈值") -> float:
+    """统一阈值数值校验: 严格拒绝 bool、非数值、NaN、±inf, 返回有限 float。"""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label}必须是有限数值 (不允许布尔、空值或非数字)")
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label}必须是有限数值") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{label}必须是有限数值 (不允许 NaN/无穷)")
+    return num
+
+
+_BASIC_FILTER_NUMERIC_KEYS = (
+    "price_min", "price_max", "market_cap_min", "float_cap_min",
+    "float_cap_max", "amount_min",
+)
 
 
 _LADDER_STATE_REASON = {
@@ -222,6 +241,15 @@ class ConditionModel(BaseModel):
     op: str            # truth | > >= < <= == !=
     value: float | None = None   # op 非 truth 时必填
 
+    @field_validator("value", mode="before")
+    @classmethod
+    def _validate_value(cls, v):
+        if v is None:
+            return None  # op=truth 无需 value; 数值条件缺 value 由 monitor_rules.validate 拒绝
+        if isinstance(v, float) and not math.isfinite(v):
+            return v  # 非有限浮点由 save_rule 统一抛 HTTP 422 (避免 Pydantic 错误体携带 nan 序列化 500)
+        return _finite_number(v, "条件 value")
+
 
 class SectorTargetModel(BaseModel):
     key: str
@@ -284,6 +312,57 @@ class RuleModel(BaseModel):
     threshold_amount: float = 1e6    # metric=amount 时: 单轮增量 >= 此值(元)时报警
     # 基础过滤 (与策略 basic_filter 语义对齐): 值为 null 表示不过滤
     basic_filter: dict = {}
+
+    @field_validator(
+        "threshold_pct", "min_coverage_pct", "score_min", "score_max",
+        "threshold", "threshold_volume", "threshold_amount",
+        mode="before",
+    )
+    @classmethod
+    def _validate_numeric_threshold_fields(cls, v, info: ValidationInfo):
+        if v is None:
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return v  # 同上, 交由 save_rule 返回干净 HTTP 422
+        return _finite_number(v, str(info.field_name))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_raw_numeric_inputs(cls, data):
+        if not isinstance(data, dict):
+            return data
+        # 整数计数字段: 在 Pydantic 强转前显式拒绝 bool (bool 是 int 子类)
+        for int_key in ("cooldown_seconds", "lead_days", "window_minutes", "min_valid_count"):
+            if int_key in data and isinstance(data[int_key], bool):
+                raise ValueError(f"{int_key} 不能是布尔值")
+        bf = data.get("basic_filter")
+        if isinstance(bf, dict):
+            for key in _BASIC_FILTER_NUMERIC_KEYS:
+                if key in bf and bf[key] is not None and not (isinstance(bf[key], float) and not math.isfinite(bf[key])):
+                    _finite_number(bf[key], f"basic_filter.{key}")
+        return data
+
+
+def _assert_rule_thresholds_finite(model: RuleModel) -> None:
+    """save_rule 入口兜底: 拦截非有限浮点 (含 NaN/±inf 字面量), 返回纯字符串 detail 的 422。"""
+    try:
+        for field_name in (
+            "threshold_pct", "min_coverage_pct", "score_min", "score_max",
+            "threshold", "threshold_volume", "threshold_amount",
+        ):
+            v = getattr(model, field_name, None)
+            if v is not None:
+                _finite_number(v, field_name)
+        for cond in model.conditions:
+            if cond.value is not None:
+                _finite_number(cond.value, f"条件 {cond.field} value")
+        bf = model.basic_filter or {}
+        if isinstance(bf, dict):
+            for key in _BASIC_FILTER_NUMERIC_KEYS:
+                if bf.get(key) is not None:
+                    _finite_number(bf[key], f"basic_filter.{key}")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
 
 # ── 字段选项 ─────────────────────────────────────────────
@@ -501,6 +580,7 @@ def list_rules(request: Request):
 # ── 新建 / 更新 ────────────────────────────────────────
 @router.post("")
 def save_rule(req: RuleModel, request: Request):
+    _assert_rule_thresholds_finite(req)
     rule = monitor_rules.normalize(req.model_dump())
     rule = _reconcile_index_asset_type(rule, request.app.state.repo)
     # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。

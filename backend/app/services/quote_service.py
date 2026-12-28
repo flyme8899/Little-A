@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -298,12 +299,12 @@ class QuoteService:
         # 轮询放量 (volume_delta 规则): 上一轮全市场股票快照的 (累计成交量[手], 累计成交额[元])。
         # 每轮全量快照后更新 (含非连续竞价时段, 保证 13:00 恢复时 prev 是 12:59
         # 而非 11:30); 跨交易日清空; cur < prev (数据源重置) 时丢弃该轮差值。
-        self._prev_stock_volume: dict[str, tuple[float, float]] | None = None
+        self._prev_stock_volume: dict[str, tuple[float, float | None]] | None = None
         self._prev_volume_fetched_at: float | None = None   # epoch 毫秒
         self._prev_volume_date: date | None = None
-        # 最近一轮的有效差值 (vol_delta[手], amt_delta[元]) - 仅连续竞价时段内、
+        # 最近一轮的有效差值 (vol_delta[手], amt_delta[元] 或 None) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
-        self._volume_delta: dict[str, tuple[float, float]] = {}
+        self._volume_delta: dict[str, tuple[float, float | None]] = {}
         self._volume_delta_span_s: float = 0.0
 
     # ================================================================
@@ -335,7 +336,16 @@ class QuoteService:
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
+        self._reset_volume_delta_state()
         logger.info("行情服务已停止")
+
+    def _reset_volume_delta_state(self) -> None:
+        """清空快照差值基线与最近差值, 防止停启/暂停恢复后首轮产生跨间隔虚假增量。"""
+        self._prev_stock_volume = None
+        self._prev_volume_fetched_at = None
+        self._prev_volume_date = None
+        self._volume_delta = {}
+        self._volume_delta_span_s = 0.0
 
     def enable(self) -> bool:
         """开启自动行情 (不立即启动线程，等下一个交易时段)。
@@ -375,11 +385,13 @@ class QuoteService:
         管道结束调用 resume() 即恢复。线程级检查, 即时生效, 无 join 等待。
         """
         self._paused = True
+        self._reset_volume_delta_state()
         logger.info("行情轮询已临时暂停 (管道/修正运行中)")
 
     def resume(self) -> None:
         """恢复暂停的行情轮询取数 (对应 pause)。"""
         self._paused = False
+        self._reset_volume_delta_state()
         logger.info("行情轮询已恢复")
 
     def is_paused(self) -> bool:
@@ -1722,22 +1734,18 @@ class QuoteService:
         """
         today = cn_today()
         if self._prev_volume_date != today:
-            self._prev_stock_volume = None
-            self._prev_volume_fetched_at = None
+            self._reset_volume_delta_state()
             self._prev_volume_date = today
-            self._volume_delta = {}
 
-        cur: dict[str, tuple[float, float]] = {}
+        cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
             sym = r.get("symbol")
-            vol = r.get("volume")
-            amt = r.get("amount")
-            if not sym or not isinstance(vol, (int, float)):
+            if not sym:
                 continue
-            cur[str(sym)] = (
-                float(vol),
-                float(amt) if isinstance(amt, (int, float)) else 0.0,
-            )
+            vol_v = self._clean_snapshot_num(r.get("volume"))
+            if vol_v is None:
+                continue
+            cur[str(sym)] = (vol_v, self._clean_snapshot_num(r.get("amount")))
 
         prev = self._prev_stock_volume
         prev_ts = self._prev_volume_fetched_at
@@ -1747,11 +1755,14 @@ class QuoteService:
             and self._is_continuous_trading()
             and prev_ts >= self._continuous_session_start_ms()
         ):
-            delta = {
-                sym: (v - prev[sym][0], a - prev[sym][1])
-                for sym, (v, a) in cur.items()
-                if sym in prev and v >= prev[sym][0] and a >= prev[sym][1] and v - prev[sym][0] > 0
-            }
+            delta: dict[str, tuple[float, float | None]] = {}
+            for sym, (v, a) in cur.items():
+                p = prev.get(sym)
+                if p is None or v < p[0] or v - p[0] <= 0:
+                    continue
+                pa = p[1]
+                da = (a - pa) if (a is not None and pa is not None and a >= pa) else None
+                delta[sym] = (v - p[0], da)
             self._volume_delta = delta
             self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
         else:
@@ -1759,6 +1770,17 @@ class QuoteService:
 
         self._prev_stock_volume = cur
         self._prev_volume_fetched_at = fetched_at_ms
+
+    @staticmethod
+    def _clean_snapshot_num(v) -> float | None:
+        """校验累计成交量/成交额: 拒绝 bool、非数值、NaN、±inf 与负值。"""
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            num = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) and num >= 0.0 else None
 
     def _inject_volume_delta(self, enriched_today: pl.DataFrame) -> pl.DataFrame:
         """把最近一轮快照差值作为临时列注入 enriched 副本。
@@ -1771,12 +1793,16 @@ class QuoteService:
             if not delta:
                 return enriched_today
             span = self._volume_delta_span_s
-            delta_df = pl.DataFrame({
-                "symbol": list(delta.keys()),
-                "_volume_delta": [v for v, _ in delta.values()],
-                "_volume_delta_amount": [a for _, a in delta.values()],
-                "_volume_delta_span": [span] * len(delta),
-            })
+            delta_df = pl.DataFrame(
+                [(str(sym), v, a, float(span)) for sym, (v, a) in delta.items()],
+                schema={
+                    "symbol": pl.String,
+                    "_volume_delta": pl.Float64,
+                    "_volume_delta_amount": pl.Float64,
+                    "_volume_delta_span": pl.Float64,
+                },
+                orient="row",
+            )
             drop_cols = [
                 c for c in ("_volume_delta", "_volume_delta_amount", "_volume_delta_span")
                 if c in enriched_today.columns
