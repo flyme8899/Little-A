@@ -413,8 +413,14 @@ def normalize(rule: dict) -> dict:
         r.pop("score_min", None)
         r.pop("score_max", None)
     r.setdefault("conditions", [])
-    # ladder 专属默认字段
-    r.setdefault("metric", "sealed_vol")
+    # ladder 专属默认字段: ladder 缺省/None/空串补 sealed_vol; volume_delta 由下方分支补 volume
+    if r.get("type") == "ladder":
+        if "metric" not in rule or rule.get("metric") is None or rule.get("metric") == "":
+            r["metric"] = "sealed_vol"
+        else:
+            r["metric"] = rule["metric"]
+    elif r.get("type") != "volume_delta" and r.get("metric") is None:
+        r["metric"] = "sealed_vol"
     r.setdefault("threshold", 0)
     # volume_delta 专属默认字段 (轮询放量): 冷却期默认 300s 而非 3600s --
     # 持续放量会连续多轮达标, 1 小时只提醒一次太迟钝。

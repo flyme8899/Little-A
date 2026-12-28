@@ -477,7 +477,7 @@ def test_r2_p2_1_reset_clears_regression_counters(monkeypatch):
     qs = _qs(monkeypatch)
     _vd_seq(qs, [
         {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
-        {"symbol": SYM_A, "volume": 0, "amount": 0.0},  # 累计 1 次回退计数
+        {"symbol": SYM_A, "volume": 1_000, "amount": 10_000.0},  # 非零回退累计 1 次计数
     ])
     assert getattr(qs, "_vol_regress_counts", {}) == {SYM_A: 1}
     qs.stop()
@@ -584,3 +584,143 @@ def test_r2_p3_3_runtime_threshold_below_1_fail_closed(extra):
     })
     rule = {"id": "vd_low", "type": "volume_delta", "scope": "all", "basic_filter": {}, **extra}
     assert eng._evaluate_volume_delta(df, rule, 1_700_000_000.0) == []
+
+
+
+# ── R3 对抗测试: Grok R2 1 P1 + 1 P2 + 3 P3 清零验证 ──────────────────
+
+def test_r3_p1_volume_delta_missing_null_blank_metric_all_200_and_default_volume(tmp_path):
+    client = _build_client(tmp_path)
+    client.app.state.monitor_engine = MagicMock()
+    for i, extra in enumerate(({}, {"metric": None}, {"metric": ""})):
+        payload = {
+            "id": f"vd_def_{i}", "name": "默认量增", "type": "volume_delta", "scope": "all",
+            "threshold_volume": 9000, **extra,
+        }
+        if extra.get("metric") == "":
+            pass
+        r = client.post("/api/monitor-rules", json=payload)
+        assert r.status_code == 200, f"case {extra} 期望200实得 {r.status_code}: {r.text[:200]}"
+    saved = {r["id"]: r for r in monitor_rules.load_all(tmp_path)}
+    assert len(saved) == 3
+    for sid, rule in saved.items():
+        assert rule["metric"] == "volume", f"{sid} 落盘 metric 应 volume 实得 {rule.get('metric')}"
+
+
+def test_r3_p1_volume_delta_explicit_bad_metric_422_ladder_default_200(tmp_path):
+    client = _build_client(tmp_path)
+    client.app.state.monitor_engine = MagicMock()
+    for i, m in enumerate(("sealed_vol", "Amount", "foo")):
+        payload = {
+            "id": f"vd_bad_{i}", "name": "错配metric", "type": "volume_delta", "scope": "all",
+            "metric": m, "threshold_volume": 9000,
+        }
+        r = client.post("/api/monitor-rules", json=payload)
+        assert r.status_code == 422, f"{m} 期望422实得 {r.status_code}: {r.text[:200]}"
+    # ladder 缺省 / None / "" metric 均默认 sealed_vol 且 200
+    for i, extra in enumerate(({}, {"metric": None}, {"metric": ""})):
+        lp = {
+            "id": f"lad_def_{i}", "name": "封单默认", "type": "ladder", "scope": "symbols",
+            "symbols": [SYM_A], "direction": "up", "threshold": 1000, **extra,
+        }
+        lr = client.post("/api/monitor-rules", json=lp)
+        assert lr.status_code == 200, f"ladder {extra} 期望200实得 {lr.status_code}: {lr.text[:200]}"
+    saved = {r["id"]: r for r in monitor_rules.load_all(tmp_path)}
+    assert len(saved) == 3, saved.keys()
+    for i in range(3):
+        assert saved[f"lad_def_{i}"]["metric"] == "sealed_vol"
+
+
+def _nonfinite_injectors():
+    return [
+        pytest.param(lambda p, x: p.update({"id": x}), id="id_nonfinite"),
+        pytest.param(lambda p, x: p.update({"webhook_url": x}), id="webhook_url_nonfinite"),
+        pytest.param(lambda p, x: p.update({"type": "price", "conditions": [x]}), id="conditions_list_nonfinite"),
+        pytest.param(lambda p, x: p.update({"type": "price", "conditions": [{"field": "change_pct", "op": ">", "value": [x]}]}), id="cond_value_list_nonfinite"),
+        pytest.param(lambda p, x: p.update({"basic_filter": [x]}), id="basic_filter_list_nonfinite"),
+        pytest.param(lambda p, x: p.update({"type": "price", "conditions": {"a": x}}), id="conditions_dict_nonfinite"),
+        pytest.param(lambda p, x: p.update({"symbols": [x]}), id="symbols_list_nonfinite"),
+        pytest.param(lambda p, x: p.update({"notify_events": [x]}), id="notify_events_list_nonfinite"),
+        pytest.param(lambda p, x: p.update({"sector_targets": [{"code": x}]}), id="sector_targets_nested_nonfinite"),
+    ]
+
+
+@pytest.mark.parametrize("inject", _nonfinite_injectors())
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+def test_r3_p2_p3bc_all_nonfinite_positions_422_zero_saved(tmp_path, inject, bad):
+    client = _build_client(tmp_path)
+    client.app.state.monitor_engine = MagicMock()
+    p = _base_price_rule()
+    p.update({"id": "nf_case", "webhook_url": "https://example.invalid/hook", "notify_events": ["buy_signal"]})
+    inject(p, bad)
+    resp = _post_raw(client, p)
+    assert resp.status_code == 422, f"期望422实得 {resp.status_code}: {resp.text[:200]}"
+    assert "Traceback" not in resp.text
+    assert monitor_rules.load_all(tmp_path) == []
+
+
+def test_r3_p2_p3bc_legitimate_floats_and_strings_still_200(tmp_path):
+    client = _build_client(tmp_path)
+    client.app.state.monitor_engine = MagicMock()
+    for i, v in enumerate((1.5, -5.0, 0.0, 9000.5)):
+        p = {
+            "id": f"ok_num_{i}", "name": "合法数值", "type": "price", "asset_type": "stock",
+            "scope": "symbols", "symbols": [SYM_A], "webhook_url": "https://example.com/hook",
+            "conditions": [{"field": "change_pct", "op": ">=", "value": v}],
+            "cooldown_seconds": 300,
+        }
+        r = client.post("/api/monitor-rules", json=p)
+        assert r.status_code == 200, f"合法 {v} 应200实得 {r.status_code}: {r.text[:200]}"
+    saved = monitor_rules.load_all(tmp_path)
+    assert len(saved) == 4
+    assert saved[0]["webhook_url"] == "https://example.com/hook"
+
+
+def test_r3_p3a_zero_rounds_never_accept_zero_baseline_4th_round_exact_100(monkeypatch):
+    qs = _qs(monkeypatch)
+    seq = _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 0, "amount": 0.0},
+        {"symbol": SYM_A, "volume": 0, "amount": 0.0},
+        {"symbol": SYM_A, "volume": 500_100, "amount": 5_001_000.0},
+    ])
+    assert seq[0] == {}
+    assert SYM_A not in seq[1] and SYM_A not in seq[2], seq[1:3]
+    assert seq[3].get(SYM_A) == (100.0, 1000.0), seq[3]
+
+
+@pytest.mark.parametrize(
+    "vols",
+    [
+        [500_000, 0, 100, 500_100],
+        [500_000, 1_000, 1_100, 500_100],
+    ],
+    ids=["zero_100_jump", "1000_1100_jump"],
+)
+def test_r3_p3a_jump_back_above_high_water_outputs_only_real_excess_100(monkeypatch, vols):
+    qs = _qs(monkeypatch)
+    seq = _vd_seq(qs, [{"symbol": SYM_A, "volume": v, "amount": 5_000_000.0} for v in vols])
+    for d in seq[1:3]:
+        assert SYM_A not in d, seq
+    assert seq[3].get(SYM_A, (None, None))[0] == 100.0, seq[3]
+
+
+def test_r3_p3a_low_band_true_reset_still_tracks_small_normal_increments(monkeypatch):
+    qs = _qs(monkeypatch)
+    vols = [500_000, 1_000, 1_100, 1_300, 1_450]
+    seq = _vd_seq(qs, [{"symbol": SYM_A, "volume": v, "amount": 5_000_000.0} for v in vols])
+    assert SYM_A not in seq[1] and SYM_A not in seq[2]
+    assert seq[3].get(SYM_A, (None, None))[0] == 200.0, seq[3]
+    assert seq[4].get(SYM_A, (None, None))[0] == 150.0, seq[4]
+
+
+def test_r3_p3a_stop_clears_high_water_dicts(monkeypatch):
+    qs = _qs(monkeypatch)
+    _vd_seq(qs, [
+        {"symbol": SYM_A, "volume": 500_000, "amount": 5_000_000.0},
+        {"symbol": SYM_A, "volume": 1_000, "amount": 10_000.0},
+        {"symbol": SYM_A, "volume": 1_100, "amount": 10_500.0},
+    ])
+    assert len(getattr(qs, "_vol_high_water", {})) == 1 and len(getattr(qs, "_amt_high_water", {})) == 1
+    qs.stop()
+    assert getattr(qs, "_vol_high_water", None) == {} and getattr(qs, "_amt_high_water", None) == {}

@@ -305,6 +305,8 @@ class QuoteService:
         # 单轮累计值回退连续计数 (防止单轮回 0/重传把 0 写成新 prev 导致次轮全额假突增)
         self._vol_regress_counts: dict[str, int] = {}
         self._amt_regress_counts: dict[str, int] = {}
+        self._vol_high_water: dict[str, float] = {}
+        self._amt_high_water: dict[str, float] = {}
         # 最近一轮的有效差值 (vol_delta[手], amt_delta[元] 或 None) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float | None]] = {}
@@ -351,6 +353,8 @@ class QuoteService:
         self._volume_delta_span_s = 0.0
         self._vol_regress_counts = {}
         self._amt_regress_counts = {}
+        self._vol_high_water = {}
+        self._amt_high_water = {}
 
     def enable(self) -> bool:
         """开启自动行情 (不立即启动线程，等下一个交易时段)。
@@ -1735,9 +1739,13 @@ class QuoteService:
         - prev 每轮都更新 (含非连续竞价时段); 差值只在连续竞价时段内计算
         - 开盘保护: prev 早于本时段起点 (9:30/13:00) 时本轮差值无效 -- 避免
           9:25 集合竞价撮合量 / 午休缺口被当成"突然放量"
-        - cur < prev (单轮回落/源站回 0): 本轮丢弃差值并保留较高旧基线; 连续 2 轮仍低于
-          旧基线才认定为真实重置、接受新基线 (该轮仍不输出增量); 一旦恢复 >= 基线即清零计数
-        - 跨交易日 / stop / pause / resume 清空基线与全部回退计数
+        - 单调高水位与 0 基线保护:
+          1) prev>0 时 v==0/a==0 绝不接受为新低基线 (本轮不出增量, 保留旧基线);
+          2) 非零单轮回退本轮不出增量并保留旧基线, 连续 2 轮仍低于旧基线才接受较低新基线
+             (接受轮亦不出增量); 低位区间后续正常增量按相邻低位基线差值计算;
+          3) 若基线曾回落低于日内高水位后又直接跳回并超过旧高水位, 本轮差值按 max(prev, high_water)
+             即旧高水位为基准计算 (如 500000->1000->1100->500100 只算 100), 杜绝恢复跳回全天级假突增。
+        - 跨交易日 / stop / pause / resume 清空基线、回退计数与高水位字典
         """
         today = cn_today()
         if self._prev_volume_date != today:
@@ -1750,6 +1758,12 @@ class QuoteService:
         amt_reg = getattr(self, "_amt_regress_counts", None)
         if amt_reg is None:
             amt_reg = self._amt_regress_counts = {}
+        vhw = getattr(self, "_vol_high_water", None)
+        if vhw is None:
+            vhw = self._vol_high_water = {}
+        ahw = getattr(self, "_amt_high_water", None)
+        if ahw is None:
+            ahw = self._amt_high_water = {}
 
         raw_cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
@@ -1773,42 +1787,71 @@ class QuoteService:
         next_prev: dict[str, tuple[float, float | None]] = {}
         for sym, (v, a) in raw_cur.items():
             p = prev.get(sym) if prev is not None else None
-            vol_regressed = False
-            if p is not None and v < p[0]:
+            p_v = p[0] if p is not None else None
+            pa = p[1] if p is not None else None
+            hw_v = float(vhw.get(sym, 0.0))
+            hw_a = float(ahw.get(sym, 0.0))
+
+            dv: float | None = None
+            if p_v is None:
+                v_base_out = v
+                vol_reg.pop(sym, None)
+                vhw[sym] = max(hw_v, v)
+            elif v == 0.0:
+                # 已有基线高于 0 时绝不接受 0 作新基线
+                v_base_out = p_v
+                vol_reg.pop(sym, None)
+                vhw[sym] = max(hw_v, v_base_out)
+            elif v < p_v:
                 cnt_v = vol_reg.get(sym, 0) + 1
                 if cnt_v >= 2:
                     v_base_out = v
                     vol_reg.pop(sym, None)
                 else:
-                    v_base_out = p[0]
+                    v_base_out = p_v
                     vol_reg[sym] = cnt_v
-                vol_regressed = True
+                vhw[sym] = max(hw_v, v_base_out)
             else:
                 v_base_out = v
                 vol_reg.pop(sym, None)
+                ref_v = hw_v if v > hw_v else p_v
+                vhw[sym] = max(hw_v, v)
+                if in_session and v > ref_v:
+                    dv = v - ref_v
 
+            da: float | None = None
             if a is None:
                 a_base_out = None
                 amt_reg.pop(sym, None)
-            elif p is not None and p[1] is not None and a < p[1]:
+                ahw[sym] = hw_a
+            elif pa is None:
+                a_base_out = a
+                amt_reg.pop(sym, None)
+                ahw[sym] = max(hw_a, a_base_out)
+            elif a == 0.0 and pa > 0.0:
+                a_base_out = pa
+                amt_reg.pop(sym, None)
+                ahw[sym] = hw_a
+            elif a < pa:
                 cnt_a = amt_reg.get(sym, 0) + 1
                 if cnt_a >= 2:
                     a_base_out = a
                     amt_reg.pop(sym, None)
                 else:
-                    a_base_out = p[1]
+                    a_base_out = pa
                     amt_reg[sym] = cnt_a
+                ahw[sym] = max(hw_a, a_base_out)
             else:
                 a_base_out = a
                 amt_reg.pop(sym, None)
+                ref_a = hw_a if a > hw_a else pa
+                ahw[sym] = max(hw_a, a)
+                if in_session and a > ref_a:
+                    da = a - ref_a
 
             next_prev[sym] = (v_base_out, a_base_out)
-
-            if not in_session or p is None or vol_regressed or v <= p[0]:
-                continue
-            pa = p[1]
-            da = (a - pa) if (a is not None and pa is not None and a >= pa) else None
-            delta[sym] = (v - p[0], da)
+            if in_session and dv is not None:
+                delta[sym] = (dv, da)
 
         self._volume_delta = delta if in_session else {}
         if in_session:
