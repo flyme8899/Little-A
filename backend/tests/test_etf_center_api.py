@@ -341,7 +341,8 @@ def test_r3_missing_share_day_never_reuses_yesterday_inflow(tmp_path: Path):
     assert item["derived_estimate"]["inflow_5d_yi"] is None
     assert item["derived_estimate"]["inflow_20d_yi"] is None
     assert item["derived_estimate"]["missing_reason"] == "no_derived_inflow_sample"
-    assert item["article_authoritative"]["flow_diverged"] is not True
+    assert item["article_authoritative"]["flow_net"] == 99.0
+    assert item["article_authoritative"]["flow_diverged"] is None
     # 历史缺份额日同样不沿用旧值
     hist = client.get("/api/etf-center/ranking", params={"trade_date": "2026-01-05"}).json()
     assert hist["items"][0]["derived_estimate"]["inflow_1d_yi"] is None
@@ -394,3 +395,63 @@ def test_r3_coverage_window_bounded(tmp_path: Path):
         stat = body["datasets"][key]
         assert 0 <= stat["covered_days"] <= stat["expected_days"] == 5
         assert stat["coverage_ratio"] is None or 0.0 <= stat["coverage_ratio"] <= 1.0
+
+def test_patch_sse_only_shares_szse_has_zero_coverage(tmp_path: Path):
+    days = [f"2026-01-{d:02d}" for d in range(1, 6)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        ff_store.write_rows(tmp_path, "etf_shares", day, [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": 1e9, "source": "exchange",
+        }])
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    sse = body["datasets"]["fund_flow/etf_shares_sse"]
+    szse = body["datasets"]["fund_flow/etf_shares_szse"]
+    assert sse["exists"] is True and sse["covered_days"] == 5 and sse["coverage_ratio"] == 1.0
+    assert szse["exists"] is False and szse["covered_days"] == 0
+    assert szse["coverage_ratio"] == 0.0 and szse["missing_dates"] == days
+    assert szse["record_count"] == 0
+
+
+
+
+def test_patch_split_on_start_day_not_double_applied(tmp_path: Path):
+    from app.fund_flow import etf_inflow
+
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    for idx, day in enumerate(days):
+        close = 10.0 if idx < 4 else 5.0
+        _write_kline(tmp_path, day, [
+            {"symbol": "510300.SH", "code": "510300", "trade_date": day,
+             "close": close, "prev_close": close, "amount": 1e8, "volume": 1e5},
+            {"symbol": "159919.SZ", "code": "159919", "trade_date": day,
+             "close": 8.0, "prev_close": 8.0, "amount": 1e8, "volume": 1e5},
+        ])
+        # 拆分登记日 01-08（份额自 01-08 起 2 倍），除权日 01-09
+        shares = 2e9 + idx * 1e6 if idx >= 3 else 1e9 + idx * 1e6
+        ff_store.write_rows(tmp_path, "etf_shares", day, [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": shares, "source": "exchange",
+        }])
+    adj = tmp_path / "adj_factor_etf"
+    adj.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([{"symbol": "510300.SH", "trade_date": "2026-01-09", "ex_factor": 2.0, "dividend": 0.0}]).write_parquet(adj / "all.parquet")
+    client = _client(tmp_path)
+    # days=5 窗口 start_day=01-05，登记日 01-08 在 (start_day, end_day] 内：精确还原 1 次
+    body = client.get("/api/etf-center/compare", params={"symbols": "510300,159919", "days": 5}).json()
+    _strict(body)
+    assert body["summary"][0]["share_change_period"] == pytest.approx(4e6, rel=1e-6)
+    # 边界：登记日恰等于 start_day=01-08 时，(start_day, end_day] 不再乘 scale
+    calendar = etf_inflow._trading_calendar(tmp_path)
+    after = etf_inflow._previous_trading_day(calendar, "2026-01-08")
+    rebase = etf_inflow.confirmed_rebase_factors(tmp_path, after=after, on_or_before="2026-01-09")
+    assert rebase.get("510300") == [("2026-01-08", 2.0)]
+    scale = 1.0
+    for record_day, factor in rebase.get("510300", []):
+        if "2026-01-08" < record_day <= "2026-01-09" and factor > 0:
+            scale *= factor
+    assert scale == 1.0
