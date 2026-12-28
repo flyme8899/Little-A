@@ -119,6 +119,16 @@ def _is_signal_field(field: str) -> bool:
     return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
 
 
+def _is_finite_number(value) -> bool:
+    """有限数值判定: 显式排除 bool, 拒绝非数值与 NaN/±inf。"""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def date_rule_in_window(remind_date: str, lead_days: int, today: str) -> bool:
     """提醒窗口 [remind_date - lead_days, remind_date] 是否包含 today (均 YYYY-MM-DD)。
 
@@ -144,6 +154,11 @@ def validate(rule: dict) -> None:
         raise ValueError("规则 name 不能为空")
     if rule.get("type") not in RULE_TYPES:
         raise ValueError(f"type 必须是 {RULE_TYPES} 之一")
+
+    # 通用数值阈值字段: 只要携带就必须是有限数值 (拒绝 bool / NaN / ±inf)
+    for num_key in ("threshold_pct", "threshold", "threshold_volume", "threshold_amount", "min_coverage_pct"):
+        if rule.get(num_key) is not None and not _is_finite_number(rule[num_key]):
+            raise ValueError(f"{num_key} 必须是有限数值")
 
     # 指数规则: 仅 signal/price + symbols 作用域 + 不含分时信号
     # (指数无涨跌停/策略/封单语义; 无本地分钟K, 分时信号会静默不触发)
@@ -172,7 +187,7 @@ def validate(rule: dict) -> None:
         for label, value in (("评分下限", score_min), ("评分上限", score_max)):
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            if not _is_finite_number(value):
                 raise ValueError(f"{label}必须是 0 到 100 之间的数字")
             if value < 0 or value > 100:
                 raise ValueError(f"{label}必须是 0 到 100 之间的数字")
@@ -185,8 +200,8 @@ def validate(rule: dict) -> None:
         if rule.get("direction", "up") not in LADDER_DIRECTIONS:
             raise ValueError(f"direction 必须是 {LADDER_DIRECTIONS} 之一 (up=涨停炸板, down=跌停翘板)")
         thr = rule.get("threshold")
-        if not isinstance(thr, (int, float)) or thr < 0:
-            raise ValueError("threshold 必须是非负数字 (封单 ≤ 此值时报警)")
+        if not _is_finite_number(thr) or thr < 0:
+            raise ValueError("threshold 必须是非负有限数字 (封单 ≤ 此值时报警)")
     elif rule.get("type") == "sector":
         kind = rule.get("sector_kind")
         if kind not in SECTOR_KINDS:
@@ -216,7 +231,7 @@ def validate(rule: dict) -> None:
         if rule.get("direction") not in LADDER_DIRECTIONS:
             raise ValueError("板块监控 direction 必须是 up 或 down")
         threshold_pct = rule.get("threshold_pct")
-        if not isinstance(threshold_pct, (int, float)) or not 0 < threshold_pct <= 20:
+        if not _is_finite_number(threshold_pct) or not 0 < threshold_pct <= 20:
             raise ValueError("板块监控阈值必须大于 0 且不超过 20%")
         if rule.get("sector_trigger") == "momentum" and rule.get("window_minutes") not in SECTOR_WINDOWS:
             raise ValueError(f"板块异动窗口必须是 {sorted(SECTOR_WINDOWS)} 分钟之一")
@@ -229,7 +244,7 @@ def validate(rule: dict) -> None:
         if rule.get("abnormal_window", "any") not in ABNORMAL_WINDOWS:
             raise ValueError(f"异动监控窗口必须是 {sorted(ABNORMAL_WINDOWS)} 之一")
         threshold_pct = rule.get("threshold_pct")
-        if not isinstance(threshold_pct, (int, float)) or not 1 <= threshold_pct <= 150:
+        if not _is_finite_number(threshold_pct) or not 1 <= threshold_pct <= 150:
             raise ValueError("异动接近度阈值必须是 1 到 150 之间的百分比数字")
     elif rule.get("type") == "volume_delta":
         # 轮询放量监控: 相邻两次全市场快照的成交量/成交额差值, 不用 conditions
@@ -241,11 +256,11 @@ def validate(rule: dict) -> None:
             raise ValueError(f"metric 必须是 {VD_METRICS} 之一 (volume=手数, amount=金额)")
         if rule.get("metric", "volume") == "amount":
             thr = rule.get("threshold_amount")
-            if isinstance(thr, bool) or not isinstance(thr, (int, float)) or not math.isfinite(thr) or thr < 1:
+            if not _is_finite_number(thr) or thr < 1:
                 raise ValueError("threshold_amount 必须是 >=1 的数字 (单轮成交额增量, 单位元)")
         else:
             thr = rule.get("threshold_volume")
-            if isinstance(thr, bool) or not isinstance(thr, (int, float)) or not math.isfinite(thr) or thr < 1:
+            if not _is_finite_number(thr) or thr < 1:
                 raise ValueError("threshold_volume 必须是 >=1 的数字 (单轮成交量增量, 单位手)")
         bf = rule.get("basic_filter")
         if bf is not None:
@@ -257,10 +272,7 @@ def validate(rule: dict) -> None:
                         raise ValueError("basic_filter.exclude_st 必须是布尔值")
                 elif key in ("price_min", "price_max", "market_cap_min", "float_cap_min",
                              "float_cap_max", "amount_min"):
-                    if value is not None and (
-                        isinstance(value, bool) or not isinstance(value, (int, float))
-                        or not math.isfinite(value) or value <= 0
-                    ):
+                    if value is not None and (not _is_finite_number(value) or value <= 0):
                         raise ValueError(f"basic_filter.{key} 必须是正数字或 null")
                 else:
                     raise ValueError(f"basic_filter 不支持字段: {key}")
@@ -300,8 +312,8 @@ def validate(rule: dict) -> None:
                 # 阈值比较: field 必须在白名单, 需要 value
                 if field not in ALLOWED_FIELDS:
                     raise ValueError(f"第 {i+1} 个条件: 阈值字段 {field!r} 不在白名单")
-                if not isinstance(c.get("value"), (int, float)):
-                    raise ValueError(f"第 {i+1} 个条件: value 必须是数字")
+                if not _is_finite_number(c.get("value")):
+                    raise ValueError(f"第 {i+1} 个条件: value 必须是有限数字")
             else:
                 raise ValueError(f"第 {i+1} 个条件: op {op!r} 非法 (应为 truth 或 {OPS})")
 
@@ -336,7 +348,7 @@ def validate(rule: dict) -> None:
     if rule.get("severity", "info") not in SEVERITIES:
         raise ValueError(f"severity 必须是 {SEVERITIES} 之一")
     cd = rule.get("cooldown_seconds", 3600)
-    if not isinstance(cd, int) or cd < 0:
+    if isinstance(cd, bool) or not isinstance(cd, int) or cd < 0:
         raise ValueError("cooldown_seconds 必须是非负整数")
 
 
@@ -401,15 +413,25 @@ def normalize(rule: dict) -> dict:
         r.pop("score_min", None)
         r.pop("score_max", None)
     r.setdefault("conditions", [])
-    # ladder 专属默认字段
-    r.setdefault("metric", "sealed_vol")
+    # ladder 专属默认字段: ladder 缺省/None/空串补 sealed_vol; volume_delta 由下方分支补 volume
+    if r.get("type") == "ladder":
+        if "metric" not in rule or rule.get("metric") is None or rule.get("metric") == "":
+            r["metric"] = "sealed_vol"
+        else:
+            r["metric"] = rule["metric"]
+    elif r.get("type") != "volume_delta" and r.get("metric") is None:
+        r["metric"] = "sealed_vol"
     r.setdefault("threshold", 0)
     # volume_delta 专属默认字段 (轮询放量): 冷却期默认 300s 而非 3600s --
     # 持续放量会连续多轮达标, 1 小时只提醒一次太迟钝。
     if r.get("type") == "volume_delta":
         if r.get("cooldown_seconds") is None:
             r["cooldown_seconds"] = 300
-        r["metric"] = r["metric"] if r.get("metric") in VD_METRICS else "volume"
+        # 仅在 metric 缺失/None/空字符串时补默认 volume; 显式非空未知值保留原样交由 validate 拒绝
+        if "metric" not in rule or rule.get("metric") is None or rule.get("metric") == "":
+            r["metric"] = "volume"
+        else:
+            r["metric"] = rule["metric"]
         r.setdefault("threshold_volume", 9000)
         r.setdefault("threshold_amount", 1e6)
         r["basic_filter"] = {**VD_BASIC_FILTER_DEFAULTS, **(r.get("basic_filter") or {})}

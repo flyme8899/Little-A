@@ -434,6 +434,26 @@ def _is_signal_field(field: str) -> bool:
     return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
 
 
+def _finite_threshold(value) -> float | int | None:
+    """阈值合法返回原数值, 拒绝 bool、非数值、NaN、±inf 返回 None。"""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(num) else None
+
+
+def _finite_col_guard(expr: pl.Expr, dtype: pl.DataType) -> pl.Expr:
+    """有限值守卫: 浮点列需 is_not_null & is_finite, 整型/布尔列需 is_not_null, Null 列恒 False。"""
+    if dtype == pl.Null:
+        return pl.lit(False)
+    if dtype.is_float():
+        return expr.is_not_null() & expr.is_finite()
+    return expr.is_not_null()
+
+
 def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) -> pl.DataFrame:
     """根据 conditions + logic 构建过滤后的命中 DataFrame。
 
@@ -451,7 +471,20 @@ def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) 
         if op == "truth":
             parts.append(pl.col(field).fill_null(False))
         elif op in _OP_BUILDERS:
-            parts.append(_OP_BUILDERS[op](pl.col(field), c["value"]))
+            val = _finite_threshold(c.get("value"))
+            if val is None:
+                # 非有限/布尔阈值 fail-closed: AND 下全空, OR 下等价 False 不污染其它合法条件
+                parts.append(pl.lit(False))
+                continue
+            dtype = df.schema[field]
+            col_expr = pl.col(field)
+            guard = _finite_col_guard(col_expr, dtype)
+            if dtype == pl.Null:
+                parts.append(guard)
+                continue
+            if dtype.is_float() and field == "change_pct":
+                col_expr = col_expr.round(12)
+            parts.append(guard & _OP_BUILDERS[op](col_expr, val))
         else:
             return df.head(0)
     if not parts:
@@ -1838,18 +1871,22 @@ class MonitorRuleEngine:
         float_cap_min/max (流通市值), amount_min (当日累计成交额), exclude_st (名称含 ST)。
         """
         masks: list[pl.Expr] = []
-        if bf.get("price_min") is not None:
-            masks.append(pl.col("close") >= float(bf["price_min"]))
-        if bf.get("price_max") is not None:
-            masks.append(pl.col("close") <= float(bf["price_max"]))
+        close_guard = _finite_col_guard(pl.col("close"), df.schema.get("close", pl.Float64)) if "close" in df.columns else pl.lit(False)
+        if bf.get("price_min") is not None and "close" in df.columns:
+            masks.append(close_guard & (pl.col("close") >= float(bf["price_min"])))
+        if bf.get("price_max") is not None and "close" in df.columns:
+            masks.append(close_guard & (pl.col("close") <= float(bf["price_max"])))
         if bf.get("amount_min") is not None and "amount" in df.columns:
-            masks.append(pl.col("amount") >= float(bf["amount_min"]))
-        if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("total_shares")) >= float(bf["market_cap_min"]))
-        if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("float_shares")) >= float(bf["float_cap_min"]))
-        if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("float_shares")) <= float(bf["float_cap_max"]))
+            masks.append(_finite_col_guard(pl.col("amount"), df.schema["amount"]) & (pl.col("amount") >= float(bf["amount_min"])))
+        if bf.get("market_cap_min") is not None and "total_shares" in df.columns and "close" in df.columns:
+            mc_expr = pl.col("close") * pl.col("total_shares")
+            masks.append(close_guard & mc_expr.is_not_null() & mc_expr.is_finite() & (mc_expr >= float(bf["market_cap_min"])))
+        if bf.get("float_cap_min") is not None and "float_shares" in df.columns and "close" in df.columns:
+            fc_expr = pl.col("close") * pl.col("float_shares")
+            masks.append(close_guard & fc_expr.is_not_null() & fc_expr.is_finite() & (fc_expr >= float(bf["float_cap_min"])))
+        if bf.get("float_cap_max") is not None and "float_shares" in df.columns and "close" in df.columns:
+            fc_expr = pl.col("close") * pl.col("float_shares")
+            masks.append(close_guard & fc_expr.is_not_null() & fc_expr.is_finite() & (fc_expr <= float(bf["float_cap_max"])))
         if bf.get("exclude_st") and name_map:
             st_symbols = [
                 sym for sym, name in name_map.items()
@@ -1869,16 +1906,24 @@ class MonitorRuleEngine:
         basic_filter 先行过滤 (股价/市值/成交额/ST, 与策略 basic_filter 语义对齐)。
         命中 >5 只时合并为一条批量事件防刷屏。
         """
-        if "_volume_delta" not in scoped.columns:
-            return []  # 无差值数据 (首轮/开盘保护/非全市场轮询), 安全降级
-
         metric = rule.get("metric", "volume")
-        if metric == "amount" and "_volume_delta_amount" in scoped.columns:
+        if metric == "amount":
+            if "_volume_delta_amount" not in scoped.columns:
+                return []  # 严禁拿成交量列静默冒充成交额增量
             cmp_col, threshold = "_volume_delta_amount", rule.get("threshold_amount", 1e6)
-            th_text = f"{threshold / 1e4:,.0f} 万元"
-        else:
+            th_text = f"{threshold / 1e4:,.0f} 万元" if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else "非法阈值"
+        elif metric == "volume":
+            if "_volume_delta" not in scoped.columns:
+                return []  # 无差值数据 (首轮/开盘保护/非全市场轮询), 安全降级
             cmp_col, threshold = "_volume_delta", rule.get("threshold_volume", 9000)
-            th_text = f"{threshold:,.0f} 手"
+            th_text = f"{threshold:,.0f} 手" if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else "非法阈值"
+        else:
+            return []  # 非默认手数/已知金额口径 fail-closed, 不静默回退
+
+        th_val = _finite_threshold(threshold)
+        if th_val is None or th_val < 1:
+            return []
+        threshold = th_val
 
         cooldown = rule.get("cooldown_seconds", 300)
         severity = rule.get("severity", "warn")
@@ -1895,8 +1940,10 @@ class MonitorRuleEngine:
             if mask is not None:
                 candidate = candidate.filter(mask)
 
+        if candidate.schema[cmp_col] == pl.Null:
+            return []
         hit = candidate.filter(
-            pl.col(cmp_col).is_not_null() & (pl.col(cmp_col) >= threshold)
+            _finite_col_guard(pl.col(cmp_col), candidate.schema[cmp_col]) & (pl.col(cmp_col) >= threshold)
         ).sort(cmp_col, descending=True)
         if hit.is_empty():
             return []

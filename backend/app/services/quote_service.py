@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -298,12 +299,17 @@ class QuoteService:
         # 轮询放量 (volume_delta 规则): 上一轮全市场股票快照的 (累计成交量[手], 累计成交额[元])。
         # 每轮全量快照后更新 (含非连续竞价时段, 保证 13:00 恢复时 prev 是 12:59
         # 而非 11:30); 跨交易日清空; cur < prev (数据源重置) 时丢弃该轮差值。
-        self._prev_stock_volume: dict[str, tuple[float, float]] | None = None
+        self._prev_stock_volume: dict[str, tuple[float, float | None]] | None = None
         self._prev_volume_fetched_at: float | None = None   # epoch 毫秒
         self._prev_volume_date: date | None = None
-        # 最近一轮的有效差值 (vol_delta[手], amt_delta[元]) - 仅连续竞价时段内、
+        # 单轮累计值回退连续计数 (防止单轮回 0/重传把 0 写成新 prev 导致次轮全额假突增)
+        self._vol_regress_counts: dict[str, int] = {}
+        self._amt_regress_counts: dict[str, int] = {}
+        self._vol_high_water: dict[str, float] = {}
+        self._amt_high_water: dict[str, float] = {}
+        # 最近一轮的有效差值 (vol_delta[手], amt_delta[元] 或 None) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
-        self._volume_delta: dict[str, tuple[float, float]] = {}
+        self._volume_delta: dict[str, tuple[float, float | None]] = {}
         self._volume_delta_span_s: float = 0.0
 
     # ================================================================
@@ -335,7 +341,20 @@ class QuoteService:
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
+        self._reset_volume_delta_state()
         logger.info("行情服务已停止")
+
+    def _reset_volume_delta_state(self) -> None:
+        """清空快照差值基线与最近差值, 防止停启/暂停恢复后首轮产生跨间隔虚假增量。"""
+        self._prev_stock_volume = None
+        self._prev_volume_fetched_at = None
+        self._prev_volume_date = None
+        self._volume_delta = {}
+        self._volume_delta_span_s = 0.0
+        self._vol_regress_counts = {}
+        self._amt_regress_counts = {}
+        self._vol_high_water = {}
+        self._amt_high_water = {}
 
     def enable(self) -> bool:
         """开启自动行情 (不立即启动线程，等下一个交易时段)。
@@ -375,11 +394,13 @@ class QuoteService:
         管道结束调用 resume() 即恢复。线程级检查, 即时生效, 无 join 等待。
         """
         self._paused = True
+        self._reset_volume_delta_state()
         logger.info("行情轮询已临时暂停 (管道/修正运行中)")
 
     def resume(self) -> None:
         """恢复暂停的行情轮询取数 (对应 pause)。"""
         self._paused = False
+        self._reset_volume_delta_state()
         logger.info("行情轮询已恢复")
 
     def is_paused(self) -> bool:
@@ -1718,47 +1739,136 @@ class QuoteService:
         - prev 每轮都更新 (含非连续竞价时段); 差值只在连续竞价时段内计算
         - 开盘保护: prev 早于本时段起点 (9:30/13:00) 时本轮差值无效 -- 避免
           9:25 集合竞价撮合量 / 午休缺口被当成"突然放量"
-        - cur < prev (数据源重置/口径跳变) 的个股丢弃差值; 跨交易日清空
+        - 单调高水位与 0 基线保护:
+          1) prev>0 时 v==0/a==0 绝不接受为新低基线 (本轮不出增量, 保留旧基线);
+          2) 非零单轮回退本轮不出增量并保留旧基线, 连续 2 轮仍低于旧基线才接受较低新基线
+             (接受轮亦不出增量); 低位区间后续正常增量按相邻低位基线差值计算;
+          3) 若基线曾回落低于日内高水位后又直接跳回并超过旧高水位, 本轮差值按 max(prev, high_water)
+             即旧高水位为基准计算 (如 500000->1000->1100->500100 只算 100), 杜绝恢复跳回全天级假突增。
+        - 跨交易日 / stop / pause / resume 清空基线、回退计数与高水位字典
         """
         today = cn_today()
         if self._prev_volume_date != today:
-            self._prev_stock_volume = None
-            self._prev_volume_fetched_at = None
+            self._reset_volume_delta_state()
             self._prev_volume_date = today
-            self._volume_delta = {}
 
-        cur: dict[str, tuple[float, float]] = {}
+        vol_reg = getattr(self, "_vol_regress_counts", None)
+        if vol_reg is None:
+            vol_reg = self._vol_regress_counts = {}
+        amt_reg = getattr(self, "_amt_regress_counts", None)
+        if amt_reg is None:
+            amt_reg = self._amt_regress_counts = {}
+        vhw = getattr(self, "_vol_high_water", None)
+        if vhw is None:
+            vhw = self._vol_high_water = {}
+        ahw = getattr(self, "_amt_high_water", None)
+        if ahw is None:
+            ahw = self._amt_high_water = {}
+
+        raw_cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
             sym = r.get("symbol")
-            vol = r.get("volume")
-            amt = r.get("amount")
-            if not sym or not isinstance(vol, (int, float)):
+            if not sym:
                 continue
-            cur[str(sym)] = (
-                float(vol),
-                float(amt) if isinstance(amt, (int, float)) else 0.0,
-            )
+            vol_v = self._clean_snapshot_num(r.get("volume"))
+            if vol_v is None:
+                continue
+            raw_cur[str(sym)] = (vol_v, self._clean_snapshot_num(r.get("amount")))
 
         prev = self._prev_stock_volume
         prev_ts = self._prev_volume_fetched_at
-        if (
+        in_session = bool(
             prev is not None
             and prev_ts is not None
             and self._is_continuous_trading()
             and prev_ts >= self._continuous_session_start_ms()
-        ):
-            delta = {
-                sym: (v - prev[sym][0], a - prev[sym][1])
-                for sym, (v, a) in cur.items()
-                if sym in prev and v >= prev[sym][0] and a >= prev[sym][1] and v - prev[sym][0] > 0
-            }
-            self._volume_delta = delta
-            self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
-        else:
-            self._volume_delta = {}
+        )
+        delta: dict[str, tuple[float, float | None]] = {}
+        next_prev: dict[str, tuple[float, float | None]] = {}
+        for sym, (v, a) in raw_cur.items():
+            p = prev.get(sym) if prev is not None else None
+            p_v = p[0] if p is not None else None
+            pa = p[1] if p is not None else None
+            hw_v = float(vhw.get(sym, 0.0))
+            hw_a = float(ahw.get(sym, 0.0))
 
-        self._prev_stock_volume = cur
+            dv: float | None = None
+            if p_v is None:
+                v_base_out = v
+                vol_reg.pop(sym, None)
+                vhw[sym] = max(hw_v, v)
+            elif v == 0.0:
+                # 已有基线高于 0 时绝不接受 0 作新基线
+                v_base_out = p_v
+                vol_reg.pop(sym, None)
+                vhw[sym] = max(hw_v, v_base_out)
+            elif v < p_v:
+                cnt_v = vol_reg.get(sym, 0) + 1
+                if cnt_v >= 2:
+                    v_base_out = v
+                    vol_reg.pop(sym, None)
+                else:
+                    v_base_out = p_v
+                    vol_reg[sym] = cnt_v
+                vhw[sym] = max(hw_v, v_base_out)
+            else:
+                v_base_out = v
+                vol_reg.pop(sym, None)
+                ref_v = hw_v if v > hw_v else p_v
+                vhw[sym] = max(hw_v, v)
+                if in_session and v > ref_v:
+                    dv = v - ref_v
+
+            da: float | None = None
+            if a is None:
+                a_base_out = None
+                amt_reg.pop(sym, None)
+                ahw[sym] = hw_a
+            elif pa is None:
+                a_base_out = a
+                amt_reg.pop(sym, None)
+                ahw[sym] = max(hw_a, a_base_out)
+            elif a == 0.0 and pa > 0.0:
+                a_base_out = pa
+                amt_reg.pop(sym, None)
+                ahw[sym] = hw_a
+            elif a < pa:
+                cnt_a = amt_reg.get(sym, 0) + 1
+                if cnt_a >= 2:
+                    a_base_out = a
+                    amt_reg.pop(sym, None)
+                else:
+                    a_base_out = pa
+                    amt_reg[sym] = cnt_a
+                ahw[sym] = max(hw_a, a_base_out)
+            else:
+                a_base_out = a
+                amt_reg.pop(sym, None)
+                ref_a = hw_a if a > hw_a else pa
+                ahw[sym] = max(hw_a, a)
+                if in_session and a > ref_a:
+                    da = a - ref_a
+
+            next_prev[sym] = (v_base_out, a_base_out)
+            if in_session and dv is not None:
+                delta[sym] = (dv, da)
+
+        self._volume_delta = delta if in_session else {}
+        if in_session:
+            self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
+        self._prev_stock_volume = next_prev
         self._prev_volume_fetched_at = fetched_at_ms
+
+    @staticmethod
+    def _clean_snapshot_num(v) -> float | None:
+        """校验累计成交量/成交额: 拒绝 bool、非数值、NaN、±inf 与负值。"""
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            num = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) and num >= 0.0 else None
 
     def _inject_volume_delta(self, enriched_today: pl.DataFrame) -> pl.DataFrame:
         """把最近一轮快照差值作为临时列注入 enriched 副本。
@@ -1771,12 +1881,16 @@ class QuoteService:
             if not delta:
                 return enriched_today
             span = self._volume_delta_span_s
-            delta_df = pl.DataFrame({
-                "symbol": list(delta.keys()),
-                "_volume_delta": [v for v, _ in delta.values()],
-                "_volume_delta_amount": [a for _, a in delta.values()],
-                "_volume_delta_span": [span] * len(delta),
-            })
+            delta_df = pl.DataFrame(
+                [(str(sym), v, a, float(span)) for sym, (v, a) in delta.items()],
+                schema={
+                    "symbol": pl.String,
+                    "_volume_delta": pl.Float64,
+                    "_volume_delta_amount": pl.Float64,
+                    "_volume_delta_span": pl.Float64,
+                },
+                orient="row",
+            )
             drop_cols = [
                 c for c in ("_volume_delta", "_volume_delta_amount", "_volume_delta_span")
                 if c in enriched_today.columns
