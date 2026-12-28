@@ -1,6 +1,7 @@
 """Wave 2 PR-4 测试：分钟覆盖分资产体检、热路径零 Parquet 扫描、缺口持久化与范围补拉、权限门禁。"""
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -707,7 +708,9 @@ def test_open_terminal_ui_negative_cases_time_set_drives_coverage(
             ctx.setattr(pl, "scan_parquet", _forbid_parquet)
             assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
     # 仅篡改时间集合：删 11:30 补 09:30（bar_end 声明下不得再 full）
-    swapped = sorted([*_full_day_timestamps(day, close_stamped=True)[:-1], datetime(day.year, day.month, day.day, 9, 30)])
+    dropped = datetime(day.year, day.month, day.day, 11, 30)
+    swapped = sorted([t for t in _full_day_timestamps(day, close_stamped=True) if t != dropped] + [datetime(day.year, day.month, day.day, 9, 30)])
+    assert dropped not in swapped
     _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=swapped))
     invalidate_data_cache(None)
     assert minute_coverage.refresh_partition_manifest(part)["level"] == "unknown"
@@ -770,28 +773,240 @@ def test_r2_p1_absent_symbols_never_marked_unknown_and_persisted(tmp_path: Path)
     assert sorted(g["symbol"] for g in state2["by_asset"]["stock"]["gaps"] if g["date"] == missing_day.isoformat()) == [s1, s2, s3]
 
 
-@pytest.mark.parametrize(
-    "now_hm",
-    [(9, 31), (9, 45), (10, 0), (11, 29), (13, 1), (13, 30), (14, 59)],
-)
-def test_r2_p1_intraday_bar_start_full_timestamps_never_false_gap(now_hm: tuple[int, int]) -> None:
-    """P1-2: 盘中 bar_start 完整时间集合按已判口径折算 expected，covered==expected，零误报。"""
+@pytest.mark.parametrize("convention", ["bar_end", "bar_start"])
+@pytest.mark.parametrize("now_hm", [(9, 31), (9, 45), (10, 0), (11, 29), (11, 30), (13, 1), (13, 30), (14, 59)])
+def test_r3_p1_1_intraday_expected_convention_all_eight_intraday_moments(
+    tmp_path: Path,
+    convention: str,
+    now_hm: tuple[int, int],
+) -> None:
+    """P1-1: bar_end/bar_start 全部 8 个盘中时刻按统一 <= cutoff 构造，scan/count 零误报且删 1 根真缺口能检出。"""
     day = date(2026, 12, 18)
     symbol = "600001.SH"
-    h, m = now_hm
-    ts = []
-    for stamp in _full_day_timestamps(day):
-        minute_of_day = stamp.hour * 60 + stamp.minute
-        now_minute = h * 60 + m
-        if minute_of_day < now_minute or (minute_of_day == now_minute and now_minute in (11 * 60 + 29, 14 * 60 + 59)):
-            ts.append(stamp)
+    cutoff = now_hm[0] * 60 + now_hm[1]
+    minutes = minute_gaps.BAR_END_MINUTES if convention == "bar_end" else minute_gaps.BAR_START_MINUTES
+    expected = sum(1 for m in minutes if m <= cutoff)
+    assert minute_gaps.expected_bars_for(day, day, now_hm) == sum(1 for m in minute_gaps.BAR_END_MINUTES if m <= cutoff)
+    assert minute_gaps._expected_bars_for_convention(day, day, now_hm, convention) == expected
+    ts = [
+        datetime(day.year, day.month, day.day, m // 60, m % 60)
+        for m in minutes
+        if m <= cutoff
+    ]
+    assert len(ts) == expected
     df = _make_minute_df(symbol, day, timestamps=ts)
-    expected = minute_gaps._expected_bars_for_convention(day, day, now_hm, "bar_start")
     groups = minute_gaps.minute_groups(df, day, expected)
-    assert groups["convention"][0] == "bar_start"
-    assert int(groups["covered"][0]) == expected == len(ts)
-    bad, _ = minute_gaps._incomplete(groups, None, minute_gaps._expected_for_groups(groups, day, day, now_hm, expected))
-    assert bad.is_empty()
+    assert groups["convention"][0] == convention
+    assert int(groups["covered"][0]) == expected
+
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, df)
+    _declare_convention(part, convention)
+    stock_dir = tmp_path / "kline_minute"
+    scan = minute_gaps.scan_minute_gaps(stock_dir, today=day, now_hm=now_hm)
+    assert scan["unknown_dates"] == []
+    assert scan["gaps"] == []
+    assert scan["auto_repair_allowed"] is True
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [], datetime(day.year, day.month, day.day, *now_hm)) == 0
+
+    # 盘中删 1 根真实缺口：scan 与 count_remaining_gaps 都能检出（cutoff 前至少 2 根时删末根）
+    if len(ts) < 2:
+        return
+    holed = sorted(ts[:-1])
+    _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=holed))
+    scan_hole = minute_gaps.scan_minute_gaps(stock_dir, today=day, now_hm=now_hm)
+    assert scan_hole["auto_repair_allowed"] is True
+    assert len(scan_hole["gaps"]) == 1
+    assert scan_hole["gaps"][0]["missing_bars"] == 1
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [], datetime(day.year, day.month, day.day, *now_hm)) == 1
+
+
+def test_r3_p1_2_count_remaining_gaps_intraday_subset_and_zero_activity(tmp_path: Path) -> None:
+    """P1-2: 盘中 subset symbols 与含停牌 zero_activity 标的均不得抛 ValueError。"""
+    day = date(2026, 12, 18)
+    now = datetime(day.year, day.month, day.day, 10, 0)
+    s_active, s_suspended = "600001.SH", "600002.SH"
+    _write_daily(
+        tmp_path,
+        "stock",
+        day,
+        [(s_active, 1000.0, 10000.0), (s_suspended, 0.0, 0.0)],
+    )
+    ts = [
+        datetime(day.year, day.month, day.day, m // 60, m % 60)
+        for m in minute_gaps.BAR_END_MINUTES
+        if m <= 10 * 60
+    ]
+    part = _write_minute(
+        tmp_path,
+        "stock",
+        day,
+        pl.concat(
+            [
+                _make_minute_df(s_active, day, timestamps=ts),
+                _make_minute_df(s_suspended, day, timestamps=ts[:5], volume=0.0, amount=0.0),
+            ]
+        ),
+    )
+    _declare_convention(part, "bar_end")
+    stock_dir = tmp_path / "kline_minute"
+
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [s_active], now) == 0
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [], now) == 0
+
+    # bar_start 口径（含 09:30）同样不得抛异常
+    bar_start_ts = [
+        datetime(day.year, day.month, day.day, m // 60, m % 60)
+        for m in minute_gaps.BAR_START_MINUTES
+        if m <= 10 * 60
+    ]
+    _write_minute(
+        tmp_path,
+        "stock",
+        day,
+        pl.concat(
+            [
+                _make_minute_df(s_active, day, timestamps=bar_start_ts),
+                _make_minute_df(s_suspended, day, timestamps=bar_start_ts[:5], volume=0.0, amount=0.0),
+            ]
+        ),
+    )
+    _declare_convention(part, "bar_start")
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [s_active], now) == 0
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [], now) == 0
+    _declare_convention(part, "bar_end")
+
+    holed = ts[:-1]
+    _write_minute(
+        tmp_path,
+        "stock",
+        day,
+        pl.concat(
+            [
+                _make_minute_df(s_active, day, timestamps=holed),
+                _make_minute_df(s_suspended, day, timestamps=ts[:5], volume=0.0, amount=0.0),
+            ]
+        ),
+    )
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [s_active], now) == 1
+    assert minute_gaps.count_remaining_gaps(stock_dir, day, [], now) == 1
+
+
+def test_r3_p2_1_empty_part_parquet_without_meta_allows_repair_without_double_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: 0 行空 part.parquet 不判 unknown、不双倍读 Parquet，repair 正常触发补拉。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    empty = pl.DataFrame(
+        schema={
+            "symbol": pl.String,
+            "datetime": pl.Datetime,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "amount": pl.Float64,
+        }
+    )
+    part = _write_minute(tmp_path, "stock", day, empty)
+    assert not (part.parent / "minute-convention.json").exists()
+
+    assert minute_coverage.declared_convention_for_frame(part) == ("", False)
+    read_calls: list[str] = []
+    orig_read = pl.read_parquet
+    orig_scan = pl.scan_parquet
+
+    def _count_read(*args, **kwargs):
+        read_calls.append("read")
+        return orig_read(*args, **kwargs)
+
+    def _count_scan(*args, **kwargs):
+        read_calls.append("scan")
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet", _count_read)
+    monkeypatch.setattr(pl, "scan_parquet", _count_scan)
+    scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == []
+    assert scan["auto_repair_allowed"] is True
+    assert len(read_calls) == 3
+    assert read_calls.count("scan") == 2
+    assert read_calls.count("read") == 1
+    monkeypatch.undo()
+
+    def _fake_sync(syms: list[str], target_day: date, asset: str) -> int:
+        assert syms == [symbol] and target_day == day and asset == "stock"
+        df = _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True))
+        _write_minute(tmp_path, asset, day, df)
+        return df.height
+
+    repair = minute_gaps.repair_minute_gaps(
+        KlineRepository(DataStore(tmp_path)),
+        None,
+        asset_type="stock",
+        dates=[day.isoformat()],
+        now=datetime(2026, 12, 21, 16, 0),
+        sync_fn=_fake_sync,
+    )
+    assert repair["status"] == "ok"
+    assert repair["rows_written"] == 240
+    assert repair["auto_repair_allowed"] is True
+    assert repair["remaining_gaps"] == 0
+
+
+@pytest.mark.parametrize("auction_explicit", [False, True])
+def test_r3_p2_2_declared_convention_rejects_out_of_window_timestamp(
+    tmp_path: Path,
+    auction_explicit: bool,
+) -> None:
+    """P2-2: 声明 bar_end（含/不含竞价）混入 11:31 一律 unknown，inspect_day 与 scan_minute_gaps 一致。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    ts = [datetime(day.year, day.month, day.day, 9, 31), datetime(day.year, day.month, day.day, 11, 31)]
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=ts))
+    _declare_convention(part, "bar_end", auction_explicit=auction_explicit)
+
+    inspected = minute_coverage.refresh_partition_manifest(part)
+    assert inspected is not None
+    assert inspected["level"] == "unknown"
+    assert inspected["bar_convention"] == "unknown"
+    assert inspected["checks"]["window_complete"] is False
+    scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == [day.isoformat()]
+    assert scan["auto_repair_allowed"] is False
+    groups = minute_gaps.minute_groups(
+        _make_minute_df(symbol, day, timestamps=ts), day, 240, declared="bar_end", auction_explicit=auction_explicit
+    )
+    assert groups["convention"][0] == "unknown"
+
+
+def test_r3_p3_2_invalid_or_conflicting_convention_source_fail_closed(tmp_path: Path) -> None:
+    """P3-2: 非法或矛盾 convention_source（如 garbage / declared+unknown）一律 fail-closed unknown。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    meta = part.parent / "minute-convention.json"
+    cases = [
+        {"bar_convention": "bar_end", "convention_source": "garbage", "auction_explicit": False},
+        {"bar_convention": "bar_end", "convention_source": "unknown", "auction_explicit": False},
+        {"bar_convention": "bar_start", "convention_source": "unknown", "auction_explicit": False},
+    ]
+    for payload in cases:
+        meta.write_text(json.dumps(payload), encoding="utf-8")
+        assert minute_coverage.read_bar_convention(part) == ("unknown", minute_coverage.CONVENTION_SOURCE_UNKNOWN, False)
+        assert minute_coverage.declared_convention_for_frame(part) == ("unknown", False)
+        inspected = minute_coverage.refresh_partition_manifest(part)
+        assert inspected is not None
+        assert inspected["level"] == "unknown"
+        assert inspected["convention_source"] == minute_coverage.CONVENTION_SOURCE_UNKNOWN
+        scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+        assert scan["unknown_dates"] == [day.isoformat()]
 
 
 def test_r2_p1_declared_unknown_short_circuits_inspect_scan_repair(tmp_path: Path) -> None:

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as _date
 from datetime import datetime, timedelta
@@ -112,7 +111,7 @@ def daily_dir_for(minute_dir: Path) -> Path:
 
 def expected_bars_for(trade_date: _date, today: _date, now_hm: tuple[int, int]) -> int:
     """某交易日应有的分钟根数。历史日恒为 240；当日按已交易分钟折算。"""
-    return _expected_bars_elapsed(trade_date, today, now_hm)
+    return _expected_bars_elapsed(trade_date, today, now_hm, "bar_end")
 
 
 def _expected_bars_for_convention(
@@ -129,24 +128,14 @@ def _expected_bars_elapsed(
     trade_date: _date,
     today: _date,
     now_hm: tuple[int, int],
-    convention: str | None = "bar_start",
+    convention: str | None = "bar_end",
 ) -> int:
+    """按统一 `<= now_min` 语义统计已到点的合法分钟集合，杜绝手写加减与特判。"""
     if trade_date != today:
         return FULL_DAY_BARS
-    h, m = now_hm
-    if h < 9 or (h == 9 and m < 30):
-        return 0
-    if h < 11 or (h == 11 and m <= 30):
-        elapsed = (h - 9) * 60 + m - 30
-        if convention == "bar_end":
-            return max(0, elapsed - 1)
-        return elapsed + (1 if (h, m) in ((11, 29), (14, 59)) else 0)
-    if h < 13:
-        return 120
-    if h < 15:
-        elapsed = 120 + (h - 13) * 60 + m
-        return max(0, elapsed - 1) if convention == "bar_end" else elapsed + (1 if (h, m) == (14, 59) else 0)
-    return FULL_DAY_BARS
+    now_min = now_hm[0] * 60 + now_hm[1]
+    minutes = BAR_START_MINUTES if convention == "bar_start" else BAR_END_MINUTES
+    return sum(1 for minute in minutes if minute <= now_min)
 
 
 def _daily_active_symbols(daily_dir: Path, date_str: str) -> set[str] | None:
@@ -216,81 +205,50 @@ def _day_convention_expr(
     - 无声明：整日严格唯一落入 BAR_END_MINUTES 或 BAR_START_MINUTES 才推断；
       双端点并存 / 跨午盘混拼 / 删 11:30 补 09:30 等端点歧义一律 unknown。
     """
-    if declared is None:
-        declared = pl.lit("")
-    if auction_explicit is None:
-        auction_explicit = pl.lit(False)
-    auction_explicit_literal = not isinstance(auction_explicit, pl.Expr)
-    no_auction = (
-        pl.lit(not bool(auction_explicit), dtype=pl.Boolean)
-        if auction_explicit_literal
-        else ~auction_explicit.cast(pl.Boolean)
-    )
-    if isinstance(minute, pl.Expr):
-        has_0930_expr = (minute.filter(minute == OPEN_AUCTION_MINUTE).n_unique() > 0).cast(pl.Boolean)
-        has_1130_expr = (minute.filter(minute == 11 * 60 + 30).n_unique() > 0).cast(pl.Boolean)
-        has_1500_expr = (minute.filter(minute == 15 * 60).n_unique() > 0).cast(pl.Boolean)
-        outside_empty_expr = (minute.filter(~minute.is_in(BAR_END_MINUTES) & ~minute.is_in(BAR_START_MINUTES)).n_unique() == 0).cast(pl.Boolean)
-        all_in_end_expr = (minute.filter(~minute.is_in(BAR_END_MINUTES)).n_unique() == 0).cast(pl.Boolean)
-        all_in_start_expr = (minute.filter(~minute.is_in(BAR_START_MINUTES)).n_unique() == 0).cast(pl.Boolean)
-        bar_end_only = (outside_empty_expr & all_in_end_expr & ~has_0930_expr).cast(pl.Boolean)
-        bar_start_only = (outside_empty_expr & all_in_start_expr & ~has_1130_expr & ~has_1500_expr).cast(pl.Boolean)
-        no_auction_0930 = (~no_auction) | ~has_0930_expr
-    else:
-        minutes = set(minute.to_list())
-        outside_empty = minutes.issubset(set(BAR_END_MINUTES) | set(BAR_START_MINUTES))
-        bar_end_only = outside_empty and minutes.issubset(BAR_END_MINUTES) and OPEN_AUCTION_MINUTE not in minutes
-        bar_start_only = (
-            outside_empty
-            and minutes.issubset(BAR_START_MINUTES)
-            and 11 * 60 + 30 not in minutes
-            and 15 * 60 not in minutes
-        )
-        no_auction_0930 = pl.lit(
-            bool(auction_explicit) or OPEN_AUCTION_MINUTE not in minutes,
-            dtype=pl.Boolean,
-        ) if auction_explicit_literal else (auction_explicit.cast(pl.Boolean) | pl.lit(OPEN_AUCTION_MINUTE not in minutes, dtype=pl.Boolean))
-    auction_explicit_bool = (
-        auction_explicit
+    declared_str = (
+        declared if isinstance(declared, pl.Expr) else pl.lit(str(declared or ""), dtype=pl.String)
+    ).cast(pl.String).str.strip_chars()
+    auction_bool = (
+        auction_explicit.cast(pl.Boolean)
         if isinstance(auction_explicit, pl.Expr)
         else pl.lit(bool(auction_explicit), dtype=pl.Boolean)
     )
-    inferred_end = no_auction & (bar_end_only if isinstance(bar_end_only, pl.Expr) else pl.lit(bool(bar_end_only), dtype=pl.Boolean))
-    inferred_start = no_auction & (bar_start_only if isinstance(bar_start_only, pl.Expr) else pl.lit(bool(bar_start_only), dtype=pl.Boolean))
-    declared_str = declared if isinstance(declared, pl.Expr) else pl.lit(str(declared), dtype=pl.String)
-    declared_clean = declared_str.cast(pl.String).str.strip_chars()
-    declared_bar_end = declared_clean == "bar_end"
-    declared_unknown = declared_clean == "unknown"
-    has_0930_expr = (
-        (minute.filter(minute == OPEN_AUCTION_MINUTE).n_unique() > 0).cast(pl.Boolean)
-        if isinstance(minute, pl.Expr)
-        else pl.lit(OPEN_AUCTION_MINUTE in minutes, dtype=pl.Boolean)
-    )
-    has_0930 = has_0930_expr
-    bar_end_branch = (
-        pl.when(no_auction_0930)
-        .then(pl.lit("bar_end"))
-        .otherwise(pl.lit("unknown"))
-    )
-    bar_end_auction_accepted = (
-        auction_explicit_bool & has_0930
-        if isinstance(minute, pl.Expr)
-        else pl.lit(
-            bool(auction_explicit)
-            and OPEN_AUCTION_MINUTE in minutes
+    legal_end = list(BAR_END_MINUTES)
+    legal_end_with_auction = [*BAR_END_MINUTES, OPEN_AUCTION_MINUTE]
+    legal_start = list(BAR_START_MINUTES)
+    if isinstance(minute, pl.Expr):
+        has_0930 = (minute == OPEN_AUCTION_MINUTE).any()
+        in_end_illegal = (
+            pl.when(auction_bool)
+            .then(minute.filter(~minute.is_in(legal_end_with_auction)).len() == 0)
+            .otherwise(minute.filter(~minute.is_in(legal_end)).len() == 0)
         )
-    )
+        in_start_illegal = minute.filter(~minute.is_in(legal_start)).len() == 0
+        in_union_illegal = in_end_illegal | in_start_illegal
+        all_in_end = in_end_illegal
+        all_in_start = in_start_illegal
+    else:
+        minutes = set(minute.to_list())
+        has_0930 = pl.lit(OPEN_AUCTION_MINUTE in minutes, dtype=pl.Boolean)
+        allowed = set(legal_end_with_auction if bool(auction_explicit) else legal_end)
+        in_end_illegal = pl.lit(minutes.issubset(allowed), dtype=pl.Boolean)
+        in_start_illegal = pl.lit(minutes.issubset(legal_start), dtype=pl.Boolean)
+        in_union_illegal = pl.lit(
+            minutes.issubset(allowed | set(legal_start)), dtype=pl.Boolean
+        )
+        all_in_end = in_end_illegal
+        all_in_start = in_start_illegal
+    bar_end_ok = in_end_illegal & (auction_bool | ~has_0930)
+    bar_start_ok = in_start_illegal
+    inferred_end = in_union_illegal & all_in_end & (~auction_bool) & (~has_0930)
+    inferred_start = in_union_illegal & all_in_start & (~auction_bool)
     return (
-        pl.when(declared_unknown)
+        pl.when(declared_str == "unknown")
         .then(pl.lit("unknown"))
-        .when(declared_bar_end)
-        .then(
-            pl.when(bar_end_auction_accepted)
-            .then(pl.lit("bar_end"))
-            .otherwise(bar_end_branch)
-        )
-        .when(declared_clean == "bar_start")
-        .then(pl.lit("bar_start"))
+        .when(declared_str == "bar_end")
+        .then(pl.when(bar_end_ok).then(pl.lit("bar_end")).otherwise(pl.lit("unknown")))
+        .when(declared_str == "bar_start")
+        .then(pl.when(bar_start_ok).then(pl.lit("bar_start")).otherwise(pl.lit("unknown")))
         .when(inferred_end)
         .then(pl.lit("bar_end"))
         .when(inferred_start)
@@ -320,14 +278,6 @@ def declared_convention_for_frame(part: Path) -> tuple[str, bool]:
     from app.services import minute_coverage
 
     return minute_coverage.declared_convention_for_frame(part)
-
-
-def _declared_for_task() -> tuple[str, bool] | None:
-    token = globals().get("_R2_DECLARED_TOKEN")
-    override = globals().get("_R2_DECLARED_OVERRIDE")
-    if isinstance(override, dict) and isinstance(token, object) and override.get("token") is token:
-        return str(override.get("declared", "unknown")), bool(override.get("auction_explicit", False))
-    return None
 
 
 def day_bar_convention(
@@ -365,25 +315,6 @@ def day_bar_convention(
 def declared_bar_convention(df: pl.DataFrame, day: _date, declared: str | None = None) -> str:
     """兼容旧接口：返回单标的整日口径字符串。"""
     return day_bar_convention(df, day, declared=(declared or ""))[0]
-
-
-@contextmanager
-def declared_for_day(day: _date, declared: str, auction_explicit: bool = False):
-    """显式声明上下文：供兼容函数（如 partial_session_coverage）透传声明口径。"""
-    token = object()
-    globals()["_R2_DECLARED_TOKEN"] = token
-    globals()["_R2_DECLARED_OVERRIDE"] = {
-        "date": day,
-        "declared": declared,
-        "auction_explicit": auction_explicit,
-        "token": token,
-    }
-    try:
-        yield
-    finally:
-        if globals().get("_R2_DECLARED_TOKEN") is token:
-            globals().pop("_R2_DECLARED_TOKEN", None)
-            globals().pop("_R2_DECLARED_OVERRIDE", None)
 
 
 def unknown_symbols_in_day(part: Path, day: _date, declared: str, auction_explicit: bool) -> bool:
@@ -514,15 +445,18 @@ def _empty_minute_groups() -> pl.DataFrame:
 def _incomplete(
     groups: pl.DataFrame,
     active: set[str] | None,
-    expected: int | pl.Series,
+    expected: int | dict[str, int] | None = None,
+    *,
+    expected_by_conv: dict[str, int] | None = None,
 ) -> tuple[pl.DataFrame, int]:
     count = groups.height
     if active is not None:
         groups = groups.filter(~pl.col("zero_activity") | pl.col("symbol").is_in(list(active)))
-    if isinstance(expected, pl.Series):
-        if expected.len() != groups.height:
-            raise ValueError("逐标的 expected 与 groups 行数不一致")
-        row_expected = expected
+    expected_map = expected_by_conv if expected_by_conv is not None else (expected if isinstance(expected, dict) else None)
+    if expected_map is not None:
+        row_expected = pl.when(pl.col("convention").is_in(list(expected_map))).then(
+            pl.col("convention").replace_strict(expected_map, default=0, return_dtype=pl.Int32)
+        ).otherwise(pl.lit(0, dtype=pl.Int32))
     else:
         row_expected = pl.lit(expected, dtype=pl.Int32)
     bad = groups.filter(
@@ -533,24 +467,19 @@ def _incomplete(
     return bad, count - groups.height
 
 
-def _expected_for_groups(
-    groups: pl.DataFrame,
+def _expected_by_convention(
     trade_date: _date,
     today: _date,
     now_hm: tuple[int, int],
     expected: int,
-) -> int | pl.Series:
-    """按已判口径逐标的折算盘中 expected；历史日 (expected=FULL_DAY_BARS) 保持标量 240。"""
-    if expected == FULL_DAY_BARS or groups.is_empty():
-        return expected
-    return pl.Series(
-        "row_expected",
-        [
-            _expected_bars_for_convention(trade_date, today, now_hm, conv)
-            for conv in groups["convention"].to_list()
-        ],
-        dtype=pl.Int32,
-    )
+) -> dict[str, int] | None:
+    """历史日返回 None（统一 240）；盘中返回按端点口径折算的映射。"""
+    if expected == FULL_DAY_BARS:
+        return None
+    return {
+        conv: _expected_bars_for_convention(trade_date, today, now_hm, conv)
+        for conv in ("bar_end", "bar_start")
+    }
 
 
 def declared_convention_for_frame_from_df(
@@ -610,7 +539,8 @@ def count_remaining_gaps(
     stamp = minute_coverage.signature(part)
     df = _read_minute_activity(part, None)
     declared_label, auction_explicit = declared_convention_for_frame(part)
-    expected = expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
+    now_hm = (now.hour, now.minute)
+    expected = expected_bars_for(trade_date, now.date(), now_hm)
     groups = minute_groups(
         df,
         trade_date,
@@ -625,14 +555,14 @@ def count_remaining_gaps(
         df,
         checked=(groups, active) if expected == FULL_DAY_BARS else None,
     )
-    row_expected = _expected_for_groups(groups, trade_date, now.date(), (now.hour, now.minute), expected)
+    expected_by_conv = _expected_by_convention(trade_date, now.date(), now_hm, expected)
     if declared_label == "unknown":
         return len(set(symbols)) if symbols else groups.height or len(active or set())
     if not symbols:
-        bad_all, _ = _incomplete(groups, active, row_expected)
+        bad_all, _ = _incomplete(groups, active, expected, expected_by_conv=expected_by_conv)
         return bad_all.height
     scoped = groups.filter(pl.col("symbol").is_in(symbols))
-    bad, _ = _incomplete(scoped, active, row_expected)
+    bad, _ = _incomplete(scoped, active, expected, expected_by_conv=expected_by_conv)
     return len(set(symbols)) - scoped.height + bad.height
 
 
@@ -717,16 +647,19 @@ def scan_minute_gaps(
             trade_date = _date.fromisoformat(date_str)
         except ValueError:
             continue
+        declared_conv, auction_explicit = declared_convention_for_frame(part)
         expected = expected_bars_for(trade_date, today, now_hm)
         if expected <= 0:
             continue
-        declared_conv, auction_explicit = declared_convention_for_frame(part)
+        expected_by_conv = _expected_by_convention(trade_date, today, now_hm, expected)
         try:
             stamp = minute_coverage.signature(part)
             df = (
                 _read_minute_activity(part, symbols or None)
                 if stamp[0]
-                else pl.DataFrame(schema={"symbol": pl.String, "datetime": pl.Datetime})
+                else pl.DataFrame(
+                    schema={"symbol": pl.String, "datetime": pl.Datetime, "volume": pl.Float64, "amount": pl.Float64}
+                )
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("分钟分区读取失败 %s: %s", part, exc)
@@ -756,7 +689,7 @@ def scan_minute_gaps(
         if declared_conv == "unknown":
             bad, inactive = pl.DataFrame(schema=_empty_minute_groups().schema), 0
         else:
-            bad, inactive = _incomplete(groups, active, expected)
+            bad, inactive = _incomplete(groups, active, expected, expected_by_conv=expected_by_conv)
         inactive_symbol_days += inactive
         unknown_symbols = (
             set(bad.filter(pl.col("convention") == "unknown")["symbol"].to_list())
@@ -789,6 +722,14 @@ def scan_minute_gaps(
                     "last_time": row["last"].strftime("%H:%M") if row["last"] else None,
                 }
             )
+        day_expected = (
+            expected
+            if expected_by_conv is None
+            else expected_by_conv.get(
+                groups["convention"][0] if not groups.is_empty() else "bar_end",
+                expected,
+            )
+        )
         for row in gap_rows:
             gaps.append(
                 MinuteGap(
@@ -796,7 +737,7 @@ def scan_minute_gaps(
                     trade_date=date_str,
                     actual_bars=int(row["actual_bars"]),
                     covered_bars=int(row["covered_bars"]),
-                    expected_bars=expected,
+                    expected_bars=day_expected,
                     first_time=row["first_time"],
                     last_time=row["last_time"],
                     asset_type=asset_type,

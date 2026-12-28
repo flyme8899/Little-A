@@ -37,7 +37,6 @@ from app.services.minute_gaps import (
     _read_minute_activity,
     asset_type_for_minute_dir,
     daily_dir_for,
-    day_bar_convention,
     minute_dir_for_asset,
     minute_groups,
 )
@@ -96,8 +95,10 @@ def read_bar_convention(part: Path) -> tuple[str | None, str | None, bool]:
     if "auction_explicit" in payload and not isinstance(auction, bool):
         return "unknown", CONVENTION_SOURCE_UNKNOWN, False
     if source not in (CONVENTION_SOURCE_DECLARED, CONVENTION_SOURCE_INFERRED, CONVENTION_SOURCE_UNKNOWN):
-        source = CONVENTION_SOURCE_DECLARED if convention != "unknown" else CONVENTION_SOURCE_UNKNOWN
-    if source == CONVENTION_SOURCE_INFERRED and convention == "unknown":
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
+    if (source == CONVENTION_SOURCE_INFERRED and convention == "unknown") or (
+        source == CONVENTION_SOURCE_UNKNOWN and convention != "unknown"
+    ) or (source == CONVENTION_SOURCE_DECLARED and convention == "unknown"):
         return "unknown", CONVENTION_SOURCE_UNKNOWN, False
     return convention, source, auction if isinstance(auction, bool) else False
 
@@ -131,10 +132,6 @@ def declared_convention_for_frame(part: Path) -> tuple[str, bool]:
         return "unknown", False
     if source == CONVENTION_SOURCE_DECLARED and declared in ("bar_end", "bar_start"):
         return declared, auction
-    if declared is None and source is None and part.is_file():
-        frame = _read_minute_activity(part, None)
-        day = date.fromisoformat(part.parent.name.removeprefix("date="))
-        return day_bar_convention(frame, day)
     return "", auction
 
 
@@ -155,11 +152,9 @@ def inspect_day(
     if frame is None:
         frame = _read_minute_activity(part, None)
     declared_conv, declared_source, auction_explicit = read_bar_convention(part)
-    auction_rows = (
-        int(frame.filter(_minute_of_day(pl.col("datetime")) == _AUCTION_MINUTE).height)
-        if "datetime" in frame.columns
-        else 0
-    )
+    auction_rows = int(
+        frame.filter(_minute_of_day(pl.col("datetime")) == _AUCTION_MINUTE).height
+    ) if ("datetime" in frame.columns and frame.schema["datetime"] != pl.Null and not frame.is_empty()) else 0
     declared_label = (
         declared_conv
         if declared_source in (CONVENTION_SOURCE_DECLARED, CONVENTION_SOURCE_UNKNOWN)
@@ -244,7 +239,7 @@ def inspect_day(
     if declared_label == "bar_end" and not auction_explicit and auction_rows > 0:
         window_complete = False
     declared_minutes = set(BAR_END_MINUTES if declared_label == "bar_end" else BAR_START_MINUTES)
-    if window_declared and auction_rows > 0:
+    if window_declared and not frame.is_empty() and frame.schema["datetime"] != pl.Null:
         declared_extra = {
             int(value)
             for value in frame.select(_minute_of_day(pl.col("datetime"))).to_series().to_list()
@@ -279,15 +274,7 @@ def inspect_day(
         "bar_convention": bar_convention,
         "convention_source": convention_source,
         "auction_explicit": bool(auction_explicit),
-        "auction_rows": (
-            int(
-                frame.filter(
-                    _minute_of_day(pl.col("datetime")) == _AUCTION_MINUTE
-                ).height
-            )
-            if "datetime" in frame.columns
-            else 0
-        ),
+        "auction_rows": auction_rows,
         "checks": {
             "row_count_sufficient": bool(symbols) and frame.height >= FULL_DAY_BARS * len(symbols),
             "window_complete": bool(window_complete)
