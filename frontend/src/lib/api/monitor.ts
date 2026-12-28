@@ -332,6 +332,39 @@ export const monitorApi = {
 }
 
 
+/** 只读信号证据卡 (evidence_card_v1) — 后端冻结契约, 缺失字段显式 'unknown'。 */
+export type EvidenceCardStatus = 'PASS' | 'WARN' | 'BLOCK' | 'INDETERMINATE'
+
+export interface EvidenceCardBlocksMissing {
+  blocks: string[]
+  missing: string[]
+}
+
+export interface EvidenceCardV1 {
+  schema_version: 'evidence_card_v1'
+  read_only: true
+  rule_id: string
+  rule_version: string
+  market_asof_ts: number | 'unknown'
+  observation_mode: 'intraday_forming' | 'eod_snapshot' | 'calendar_only' | 'unknown'
+  evidence_schema_version: string
+  sample_purpose: unknown
+  pool: unknown
+  time_window: unknown
+  executable_at: unknown
+  blocks_and_missing: EvidenceCardBlocksMissing
+  cost_assumption: unknown
+  benchmark_comparison: unknown
+  status: EvidenceCardStatus
+  expires_at: number | 'unknown'
+  validation_status: string
+  validation_note: string
+  episode: number | 'unknown'
+  episode_id: string
+  event_ts: number | 'unknown'
+  stale: boolean
+}
+
 export const monitorAlertsApi = {
 
   /** 模拟触发 ladder 封单监控 (Dev 调试, 不落盘不推送) */
@@ -399,4 +432,27 @@ export const monitorAlertsApi = {
   /** 生成演示触发记录 (Dev 页用) */
   alertSeed: (count = 12, recent = true) =>
     request<{ ok: boolean; generated: number }>(`/api/alerts/seed?count=${count}&recent=${recent}`, { method: 'POST' }),
+
+  /**
+   * 只读信号证据卡 (evidence_card_v1)。
+   * 仅在 evidence_card flag ON 时调用: OFF 必须零请求零渲染。
+   * 后端只读还原历史事件 (缺失字段显式 'unknown'), 不写盘。
+   */
+  monitorEvidenceCard: (params: {
+    ruleId: string
+    eventUid?: string
+    eventTs?: number
+    symbol?: string
+    source?: string
+    type?: string
+  }) => {
+    const qs = new URLSearchParams()
+    qs.set('rule_id', params.ruleId)
+    if (params.eventUid) qs.set('event_uid', params.eventUid)
+    if (params.eventTs) qs.set('event_ts', String(params.eventTs))
+    if (params.symbol) qs.set('symbol', params.symbol)
+    if (params.source) qs.set('source', params.source)
+    if (params.type) qs.set('type', params.type)
+    return request<EvidenceCardV1>(`/api/monitor-rules/evidence-card?${qs.toString()}`)
+  },
 }

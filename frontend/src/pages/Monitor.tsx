@@ -19,6 +19,8 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
 import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
+import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
+import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -162,6 +164,9 @@ function AlertExtTags({ ev, fields, onTagClick }: {
 
 export function Monitor() {
   const qc = useQueryClient()
+  // 只读信号证据卡开关: 默认 OFF; 仅 `?evidence_card=1` 本标签页临时预览时 ON。
+  // OFF 时 AlertsList 不渲染入口、不发起任何请求 (0 渲染 / 0 请求 / 0 回归)。
+  const evidenceCardFlag = useEvidenceCardFlag(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
   const [editorPreset, setEditorPreset] = useState<Partial<MonitorRule> | null>(null)
@@ -339,7 +344,7 @@ export function Monitor() {
               {filter === 'buy_sell' ? (
                 <BuySellHitsList query={hitsQuery} />
               ) : (
-                <AlertsList alertsQuery={alertsQuery} confirmClear={confirmClear} setConfirmClear={setConfirmClear} total={total} enterTs={enterTsRef.current} monitorExtFields={monitorExtFields} />
+                <AlertsList alertsQuery={alertsQuery} confirmClear={confirmClear} setConfirmClear={setConfirmClear} total={total} enterTs={enterTsRef.current} monitorExtFields={monitorExtFields} evidenceCardEnabled={evidenceCardFlag.enabled} />
               )}
             </div>
           </section>
@@ -529,18 +534,43 @@ function BuySellHitRow({ hit }: { hit: BuySellHit }) {
   )
 }
 
+/** 只读证据卡面板: 仅 flag ON 且用户点击展开时才挂载 (OFF/未展开 = 0 请求)。 */
+function AlertEvidenceCardPanel({ ev }: { ev: AlertEvent }) {
+  const ruleId = typeof ev.rule_id === 'string' ? ev.rule_id : ''
+  const { data, isError, isLoading } = useQuery({
+    queryKey: ['monitor', 'evidence-card', ruleId, ev.uid ?? `${ev.ts}:${ev.type}:${ev.symbol ?? ''}`],
+    enabled: ruleId.length > 0,
+    staleTime: 60_000,
+    retry: false,
+    queryFn: () => api.monitorEvidenceCard({
+      ruleId,
+      eventUid: typeof ev.uid === 'string' ? ev.uid : undefined,
+      eventTs: typeof ev.ts === 'number' ? ev.ts : undefined,
+      symbol: typeof ev.symbol === 'string' ? ev.symbol : undefined,
+      source: typeof ev.source === 'string' ? ev.source : undefined,
+      type: typeof ev.type === 'string' ? ev.type : undefined,
+    }),
+  })
+  if (!ruleId) return null
+  if (isLoading) return <div className="mt-2 text-[11px] text-muted">证据卡加载中…</div>
+  if (isError || !data) return <div className="mt-2 text-[11px] text-muted">证据卡不可用（只读）</div>
+  return <SignalEvidenceCard card={data} />
+}
+
 // ── 触发记录列表 ──────────────────────────────────────
-function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs, monitorExtFields }: {
+export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs, monitorExtFields, evidenceCardEnabled }: {
   alertsQuery: ReturnType<typeof useQuery>
   confirmClear: boolean
   setConfirmClear: (v: boolean) => void
   total: number
   enterTs: number
   monitorExtFields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
+  evidenceCardEnabled: boolean
 }) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [evidenceCardRowKey, setEvidenceCardRowKey] = useState<string | null>(null)
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [previewEv, setPreviewEv] = useState<AlertEvent | null>(null)
   const [memberPreview, setMemberPreview] = useState<{ symbol: string; name?: string } | null>(null)
@@ -835,6 +865,20 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                       if (sourceField) setDimensionTarget({ kind, value, sourceField })
                     }}
                   />
+                  {evidenceCardEnabled && (
+                    <div className="mt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEvidenceCardRowKey(prev => (prev === alertRowKey(ev) ? null : alertRowKey(ev)))}
+                        className="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground cursor-pointer"
+                      >
+                        {evidenceCardRowKey === alertRowKey(ev) ? '收起证据卡' : '查看证据卡'}
+                      </button>
+                    </div>
+                  )}
+                  {evidenceCardEnabled && evidenceCardRowKey === alertRowKey(ev) && (
+                    <AlertEvidenceCardPanel ev={ev} />
+                  )}
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
                   <span className="text-[10px] text-muted/60 font-mono">

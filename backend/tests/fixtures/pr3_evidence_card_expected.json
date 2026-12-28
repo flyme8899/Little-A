@@ -1,0 +1,190 @@
+{
+  "note": "offline synthesized expectation fixture; generated from build_evidence_card (no cross-repo imports)",
+  "scenarios": {
+    "complete_fresh": {
+      "benchmark_comparison": "相对沪深300",
+      "blocks_and_missing": {
+        "blocks": [],
+        "missing": []
+      },
+      "cost_assumption": "双边 0.1%",
+      "episode": 1,
+      "episode_id": "r1:000001.SH:signal_demo:e1",
+      "event_ts": 1700000000000,
+      "evidence_schema_version": "evidence_snapshot_v1",
+      "executable_at": "信号次日开盘",
+      "expires_at": 1700000900000,
+      "market_asof_ts": 1700000000000,
+      "observation_mode": "intraday_forming",
+      "pool": "全A",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "rv1:749c83f369cfd4e0",
+      "sample_purpose": "样本内观察",
+      "schema_version": "evidence_card_v1",
+      "stale": false,
+      "status": "PASS",
+      "time_window": "2020-01-01~2025-12-31",
+      "validation_note": "历史未证实，仅供参考",
+      "validation_status": "reference_only"
+    },
+    "missing_evidence": {
+      "benchmark_comparison": "unknown",
+      "blocks_and_missing": {
+        "blocks": [],
+        "missing": [
+          "sample_purpose",
+          "pool",
+          "time_window",
+          "executable_at",
+          "cost_assumption",
+          "benchmark_comparison",
+          "market_asof_ts",
+          "rule_version",
+          "validation_status_unknown"
+        ]
+      },
+      "cost_assumption": "unknown",
+      "episode": "unknown",
+      "episode_id": "unknown",
+      "event_ts": 1700000000000,
+      "evidence_schema_version": "unknown",
+      "executable_at": "unknown",
+      "expires_at": "unknown",
+      "market_asof_ts": "unknown",
+      "observation_mode": "unknown",
+      "pool": "unknown",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "unknown",
+      "sample_purpose": "unknown",
+      "schema_version": "evidence_card_v1",
+      "stale": false,
+      "status": "INDETERMINATE",
+      "time_window": "unknown",
+      "validation_note": "unknown",
+      "validation_status": "unknown"
+    },
+    "recovered_fresh": {
+      "benchmark_comparison": "相对沪深300",
+      "blocks_and_missing": {
+        "blocks": [],
+        "missing": []
+      },
+      "cost_assumption": "双边 0.1%",
+      "episode": 1,
+      "episode_id": "r1:000001.SH:signal_demo:e1",
+      "event_ts": 1700003600000,
+      "evidence_schema_version": "evidence_snapshot_v1",
+      "executable_at": "信号次日开盘",
+      "expires_at": 1700004500000,
+      "market_asof_ts": 1700003600000,
+      "observation_mode": "intraday_forming",
+      "pool": "全A",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "rv1:749c83f369cfd4e0",
+      "sample_purpose": "样本内观察",
+      "schema_version": "evidence_card_v1",
+      "stale": false,
+      "status": "PASS",
+      "time_window": "2020-01-01~2025-12-31",
+      "validation_note": "历史未证实，仅供参考",
+      "validation_status": "reference_only"
+    },
+    "rule_version_changed": {
+      "benchmark_comparison": "相对沪深300",
+      "blocks_and_missing": {
+        "blocks": [],
+        "missing": [
+          "validation_status_unknown",
+          "rule_version_mismatch"
+        ]
+      },
+      "cost_assumption": "双边 0.1%",
+      "episode": 1,
+      "episode_id": "r1:000001.SH:signal_demo:e1",
+      "event_ts": 1700000000000,
+      "evidence_schema_version": "evidence_snapshot_v1",
+      "executable_at": "信号次日开盘",
+      "expires_at": 1700000900000,
+      "market_asof_ts": 1700000000000,
+      "observation_mode": "intraday_forming",
+      "pool": "全A",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "rv1:749c83f369cfd4e0",
+      "sample_purpose": "样本内观察",
+      "schema_version": "evidence_card_v1",
+      "stale": false,
+      "status": "INDETERMINATE",
+      "time_window": "2020-01-01~2025-12-31",
+      "validation_note": "unknown",
+      "validation_status": "unknown"
+    },
+    "stale_and_expired": {
+      "benchmark_comparison": "相对沪深300",
+      "blocks_and_missing": {
+        "blocks": [
+          "stale_market_data",
+          "evidence_expired"
+        ],
+        "missing": []
+      },
+      "cost_assumption": "双边 0.1%",
+      "episode": 1,
+      "episode_id": "r1:000001.SH:signal_demo:e1",
+      "event_ts": 1700000000000,
+      "evidence_schema_version": "evidence_snapshot_v1",
+      "executable_at": "信号次日开盘",
+      "expires_at": 1700000900000,
+      "market_asof_ts": 1700000000000,
+      "observation_mode": "intraday_forming",
+      "pool": "全A",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "rv1:749c83f369cfd4e0",
+      "sample_purpose": "样本内观察",
+      "schema_version": "evidence_card_v1",
+      "stale": true,
+      "status": "BLOCK",
+      "time_window": "2020-01-01~2025-12-31",
+      "validation_note": "历史未证实，仅供参考",
+      "validation_status": "reference_only"
+    },
+    "warn_reverse": {
+      "benchmark_comparison": "相对沪深300",
+      "blocks_and_missing": {
+        "blocks": [],
+        "missing": []
+      },
+      "cost_assumption": "双边 0.1%",
+      "episode": 1,
+      "episode_id": "r1:000001.SH:signal_demo:e1",
+      "event_ts": 1700000000000,
+      "evidence_schema_version": "evidence_snapshot_v1",
+      "executable_at": "信号次日开盘",
+      "expires_at": 1700000900000,
+      "market_asof_ts": 1700000000000,
+      "observation_mode": "intraday_forming",
+      "pool": "全A",
+      "read_only": true,
+      "rule_id": "r1",
+      "rule_version": "rv1:749c83f369cfd4e0",
+      "sample_purpose": "样本内观察",
+      "schema_version": "evidence_card_v1",
+      "stale": false,
+      "status": "WARN",
+      "time_window": "2020-01-01~2025-12-31",
+      "validation_note": "历史上该信号后 20 日显著跑输行业",
+      "validation_status": "reverse"
+    }
+  },
+  "schema_version": "evidence_card_v1",
+  "status_vocabulary": [
+    "PASS",
+    "WARN",
+    "BLOCK",
+    "INDETERMINATE"
+  ]
+}

@@ -38,6 +38,12 @@ from app.services.sealed_state import (
 from app.strategy import config as _strategy_config
 from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy.custom_signals import signal_names as _custom_signal_names
+from app.strategy.evidence_snapshot import (
+    EpisodeTracker,
+    build_event_snapshot,
+    record_validation,
+    resolve_rule_validation,
+)
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
 from app.strategy.monitor_rules import date_rule_in_window
 from app.strategy.validation_status import annotate_strategy_push, pushes
@@ -555,6 +561,11 @@ class MonitorRuleEngine:
         # 本轮真实 emit 的冷却键: append_many 成功时确认落盘, 失败时回滚
         # (仅按整表快照写盘会把未落盘告警的键也写进去, 导致重启后静默漏告警)。
         self._state_pending: set[tuple[str, str, str]] = set()
+        # 只读证据快照 (环1/环2): 规则验证状态登记表 (绑定 rule_version)、
+        # episode 状态机与通用规则本轮命中集合。均只在内存, 不参与推送/准入判定。
+        self._evidence_validation: dict[str, dict[str, Any]] = {}
+        self._evidence_episodes = EpisodeTracker()
+        self._evidence_active: dict[str, set[tuple[str, str]]] = {}
 
     def set_strategy_engine(self, engine) -> None:
         """注入 StrategyEngine, type=strategy 规则据此跑选股。"""
@@ -563,6 +574,86 @@ class MonitorRuleEngine:
     def set_data_dir(self, data_dir) -> None:
         """注入数据目录, 用于加载策略的用户覆盖配置。"""
         self._data_dir = data_dir
+
+    # ── 只读证据快照 (环1/环2) ─────────────────────────
+    def _strategy_meta(self, rule: dict | None) -> dict | None:
+        """取 type=strategy 规则对应策略的 meta; 任何失败一律 None (不打断告警链)。"""
+        if not isinstance(rule, dict):
+            return None
+        sid = rule.get("strategy_id")
+        if not sid or self._strategy_engine is None:
+            return None
+        try:
+            meta = self._strategy_engine.get(str(sid)).meta
+        except Exception as e:  # noqa: BLE001 — 元数据缺失不得影响告警
+            logger.warning("策略元数据读取失败 %s: %s", sid, e)
+            return None
+        return meta if isinstance(meta, dict) else None
+
+    def _evidence_snapshot_fields(
+        self,
+        rule: dict | None,
+        source: str,
+        *,
+        now: float,
+        episode: dict | None = None,
+    ) -> dict:
+        """只读证据快照字段: 随事件 dict 落盘并经 GET /api/alerts 原样透传。
+
+        改参不继承: 规则参数指纹 (rule_version) 变化后旧验证状态不再继承, 回落 unknown。
+        """
+        rule_obj = rule if isinstance(rule, dict) else {}
+        status, note, reason = resolve_rule_validation(self._evidence_validation, rule_obj)
+        if reason == "no_recorded_validation" and rule_obj.get("type") == "strategy":
+            meta = self._strategy_meta(rule_obj)
+            if meta is not None:
+                recorded = record_validation(
+                    self._evidence_validation,
+                    rule_obj,
+                    meta.get("validation_status"),
+                    meta.get("validation_note"),
+                )
+                if recorded.get("recorded"):
+                    status, note, _reason = resolve_rule_validation(
+                        self._evidence_validation, rule_obj
+                    )
+        asof = None if str(source or "") == "date" else int(now * 1000)
+        view = episode if isinstance(episode, dict) else {}
+        return build_event_snapshot(
+            rule_obj,
+            source,
+            market_asof_ts=asof,
+            validation_status=status,
+            validation_note=note,
+            episode=view.get("episode"),
+            episode_id=view.get("episode_id"),
+        )
+
+    def _sync_rule_episodes(
+        self, rule_id: str, active: set[tuple[str, str]], *, now: float
+    ) -> None:
+        """推进通用规则的 episode 状态机: 风险解除后复发必须新开 episode。"""
+        previous = self._evidence_active.get(rule_id, set())
+        for ev_type_prev, subject_prev in previous - active:
+            self._evidence_episodes.observe(
+                rule_id=rule_id,
+                subject=subject_prev,
+                namespace=ev_type_prev,
+                active=False,
+                now=now,
+            )
+        for ev_type_cur, subject_cur in active:
+            self._evidence_episodes.observe(
+                rule_id=rule_id,
+                subject=subject_cur,
+                namespace=ev_type_cur,
+                active=True,
+                now=now,
+            )
+        if active:
+            self._evidence_active[rule_id] = set(active)
+        else:
+            self._evidence_active.pop(rule_id, None)
 
     # ── 冷却状态持久化 ─────────────────────────────────
     def load_state(self, path: Path | str | None = None) -> int:
@@ -1102,6 +1193,7 @@ class MonitorRuleEngine:
                 "severity": rule.get("severity", "info"),
                 "conditions": [],
                 "logic": "and",
+                **self._evidence_snapshot_fields(rule, "date", now=now),
                 **_alert_evidence_metadata("date"),
             }
             events.append(ev)
@@ -1182,10 +1274,18 @@ class MonitorRuleEngine:
             state_key = (rule["id"], target_key)
             previous = self._sector_condition_state.get(state_key)
             self._sector_condition_state[state_key] = condition
+            event_type = f"sector_{trigger}_{direction}"
+            # 每轮都推进 episode 状态机 (observe 自身幂等): 只在触发边沿观测会把复发算成首轮。
+            episode_view = self._evidence_episodes.observe(
+                rule_id=rule["id"],
+                subject=target_key,
+                namespace=event_type,
+                active=bool(condition),
+                now=now,
+            )
             if previous is None or previous or not condition:
                 continue
 
-            event_type = f"sector_{trigger}_{direction}"
             cooldown_key = (rule["id"], target_key, event_type)
             last = self._last_fire.get(cooldown_key)
             cooldown = int(rule.get("cooldown_seconds", 3600))
@@ -1223,6 +1323,9 @@ class MonitorRuleEngine:
                 "up_count": snapshot.get("up_count"),
                 "down_count": snapshot.get("down_count"),
                 "leader": snapshot.get("leader"),
+                **self._evidence_snapshot_fields(
+                    rule, "sector", now=now, episode=episode_view
+                ),
                 **_alert_evidence_metadata("sector"),
             }
             events.append(event)
@@ -1372,6 +1475,14 @@ class MonitorRuleEngine:
             state_key = (rule["id"], symbol)
             previous = self._abnormal_condition_state.get(state_key)
             self._abnormal_condition_state[state_key] = condition
+            # 每轮都推进 episode 状态机 (observe 自身幂等): 风险解除后再达阈值算新 episode。
+            episode_view = self._evidence_episodes.observe(
+                rule_id=rule["id"],
+                subject=symbol,
+                namespace="abnormal",
+                active=bool(condition),
+                now=now,
+            )
             if previous is None or previous or not condition:
                 continue
 
@@ -1401,6 +1512,9 @@ class MonitorRuleEngine:
                 "abnormal_value": round(best[2], 4),
                 "abnormal_threshold": best[3],
                 "abnormal_closeness": round(best[1], 4),
+                **self._evidence_snapshot_fields(
+                    rule, "abnormal", now=now, episode=episode_view
+                ),
                 **_alert_evidence_metadata("abnormal"),
             }
             events.append(event)
@@ -1417,6 +1531,13 @@ class MonitorRuleEngine:
         for key, value in list(self._abnormal_condition_state.items()):
             if key[0] == rule["id"] and key[1] not in seen and value:
                 self._abnormal_condition_state[key] = False
+                self._evidence_episodes.observe(
+                    rule_id=rule["id"],
+                    subject=str(key[1]),
+                    namespace="abnormal",
+                    active=False,
+                    now=now,
+                )
         return events
 
     @staticmethod
@@ -1467,7 +1588,15 @@ class MonitorRuleEngine:
                 hit_rows.append((rtype, sym, name, price, pct, hit_sigs))
 
         if not hit_rows:
+            # 本轮无命中: 先把上轮活跃的 episode 置为已解除 (风险消失)。
+            self._sync_rule_episodes(rule["id"], set(), now=now)
             return []
+
+        active_pairs = {
+            (str(ev_type), f"_{ev_type}_batch" if sym == "_batch" else str(sym))
+            for ev_type, sym, *_ in hit_rows
+        }
+        self._sync_rule_episodes(rule["id"], active_pairs, now=now)
 
         # 3. cooldown 去重 + 生成 events
         cooldown = rule.get("cooldown_seconds", 3600)
@@ -1483,6 +1612,9 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue  # 冷却期内, 跳过
+            episode_view = self._evidence_episodes.state_of(
+                rule_id=rule["id"], subject=key_symbol, namespace=ev_type
+            )
 
             # 批量事件: name 存放预构建的消息文本
             if is_batch:
@@ -1519,6 +1651,9 @@ class MonitorRuleEngine:
                 # 「命中了什么条件」。strategy 类型靠策略选股池 diff, 不写条件。
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
+                **self._evidence_snapshot_fields(
+                    rule, source, now=now, episode=episode_view
+                ),
                 **_alert_evidence_metadata(source),
             }
             events.append(ev)
@@ -1976,6 +2111,7 @@ class MonitorRuleEngine:
                 "logic": "and",
                 "volume_delta": delta,
                 "volume_delta_span": round(span_s, 1),
+                **self._evidence_snapshot_fields(rule, "volume_delta", now=now),
                 **_alert_evidence_metadata("volume_delta"),
             }
             if metric == "amount":
@@ -2114,6 +2250,7 @@ class MonitorRuleEngine:
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
                 "sealed_state": SEALED_STATE_CONFIRMED,
+                **self._evidence_snapshot_fields(rule, "ladder", now=now),
                 **_alert_evidence_metadata("ladder"),
             })
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
