@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import type { EvidenceCardV1 } from '@/lib/api/monitor'
-import { EvidenceCardDrawer, EvidenceCardDrawerHost } from './EvidenceCardDrawer'
+import { EvidenceCardDrawer, EvidenceCardDrawerHost, EvidenceFlagStoreContext } from './EvidenceCardDrawer'
 import { finalizeFrontendExtensions } from '@/extensions/registry'
 import { S1_REGISTERED_ROUTE_PATHS } from '@/lib/uiV9WorkspaceMap'
 import { Layout } from '@/components/Layout'
@@ -174,7 +174,7 @@ describe('EvidenceCardDrawer 纯展示与无障碍', () => {
     act(() => { root.render(<EvidenceCardDrawer card={CARD} onClose={noopClose} pathname="/paper" search="?foo=bar&evidence_rule=mr_1" />) })
     await act(async () => { (host.querySelector('[data-testid="evidence-copy-link"]') as HTMLButtonElement).click() })
     expect(writeText).toHaveBeenCalledTimes(1)
-    expect(host.querySelector('[data-testid="evidence-copy-feedback"]')!.textContent).toBe('深链已复制')
+    expect(host.querySelector('[data-testid="evidence-copy-feedback"]')!.textContent).toBe('深链已复制（需开启证据卡开关查看）')
 
     writeText.mockRejectedValueOnce(new Error('denied'))
     await act(async () => { (host.querySelector('[data-testid="evidence-copy-link"]') as HTMLButtonElement).click() })
@@ -278,8 +278,8 @@ describe('EvidenceCardDrawerHost 开关隔离与深链行为', () => {
     await flush()
     expect(inFlightSignal.aborted).toBe(true)
     expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
-    // OFF 下 Host 清理深链参数并保留其它 query
-    expect(host.querySelector('[data-testid="loc"]')!.textContent).toBe('/stock-picker?foo=bar')
+    // 初始 OFF 冷进入不篡改地址栏（保留 URL 原样，深链参数留待开关切回 ON 或用户处理）
+    expect(host.querySelector('[data-testid="loc"]')!.textContent).toBe('/stock-picker?foo=bar&evidence_rule=mr_1')
     expect(spy).toHaveBeenCalledTimes(1)
 
     // 再切回 ON（localStorage='1'、session 无预览、URL 已无深链）→ 不复活旧抽屉也不发请求
@@ -369,5 +369,170 @@ describe('Layout 最小挂载集成：全局 Host 与 layout.navigation.extra �
     expect(spy).toHaveBeenCalledTimes(1)
     expect(host.querySelector('[data-testid="evidence-card-drawer"]')).not.toBeNull()
     expect(host.querySelectorAll('aside').length).toBeGreaterThan(0)
+  })
+})
+
+describe('PR #328 R2 对抗测试（Grok R1 5 P2 + P3-3）', () => {
+  it('P2-1 OFF 态冷进入 ?evidence_rule=mr_1 不改写地址栏 URL（location 原样）', async () => {
+    const spy = vi.spyOn(api, 'monitorEvidenceCard').mockResolvedValue(CARD)
+    renderHost('/stock-picker?foo=bar&evidence_rule=mr_1#keep')
+    await flush()
+    expect(spy).not.toHaveBeenCalled()
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
+    expect(host.querySelector('[data-testid="loc"]')!.textContent).toBe('/stock-picker?foo=bar&evidence_rule=mr_1#keep')
+  })
+
+  it('P2-1 Monitor 与 Layout 共享 EvidenceFlagStoreContext：localStorage 开启时两边 flag 状态一致', async () => {
+    const spy = vi.spyOn(api, 'monitorEvidenceCard').mockResolvedValue(CARD)
+    window.sessionStorage.clear()
+    const store = { getItem: (k: string) => (k === 'tf-ui-v9-evidence-card' ? '1' : null), setItem: () => {} }
+    act(() => { root.unmount() })
+    root = createRoot(host)
+    const ctxQc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    act(() => {
+      root.render(
+        <QueryClientProvider client={ctxQc}>
+          <MemoryRouter key="ctx-on" initialEntries={['/stock-picker?evidence_rule=mr_1']}>
+            <EvidenceFlagStoreContext.Provider value={store}>
+              <EvidenceCardDrawerHost />
+            </EvidenceFlagStoreContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+    // localStorage='1' 无 URL 参数无 session 预览 → 开启并读取深链
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).not.toBeNull()
+  })
+
+  it('P2-2 自由文本内嵌 unknown 与错误消息中的 unknown 均清洗为中文「未知」', () => {
+    const dirty = {
+      ...CARD,
+      pool: '覆盖池为 unknown 样本，其他字段 UNKNOWN 补齐',
+      time_window: 'unknown-窗口含 UNKNOWN 字样',
+    }
+    act(() => { root.render(<EvidenceCardDrawer card={dirty} onClose={noopClose} />) })
+    const text = host.textContent ?? ''
+    expect(text.toLowerCase()).not.toContain('unknown')
+    expect(text).toContain('覆盖池为 未知 样本，其他字段 未知 补齐')
+
+    act(() => { root.render(<EvidenceCardDrawer error={new Error('upstream UNKNOWN failure for unknown')} onClose={noopClose} />) })
+    expect((host.textContent ?? '').toLowerCase()).not.toContain('unknown')
+    expect(host.textContent).toContain('未知')
+  })
+
+  it('P2-3 formatTs 对超大数/NaN/Infinity/0 防御显示「未知」不抛 Invalid Date', () => {
+    const badCard = { ...CARD, event_ts: 9e15 as unknown as number, market_asof_ts: NaN as unknown as number, expires_at: Infinity as unknown as number }
+    act(() => { root.render(<EvidenceCardDrawer card={badCard} onClose={noopClose} />) })
+    const footer = host.querySelector('[data-testid="evidence-footer-meta"]')!.textContent!
+    expect(footer).toContain('事件时间：未知')
+    expect(footer).toContain('行情截至：未知')
+    expect(footer).toContain('证据有效期至：未知')
+    expect(footer).not.toContain('Invalid Date')
+  })
+
+  it('P2-4 焦点进入与归还、背景滚动锁恢复、onClose 变化不重抢焦点、高层 dialog 存在时 Escape 不误关', () => {
+    const btn = document.createElement('button')
+    btn.id = 'outside-btn'
+    document.body.append(btn)
+    btn.focus()
+    expect(document.activeElement).toBe(btn)
+    document.body.style.overflow = 'auto'
+
+    let closeCount = 0
+    const onCloseA = () => { closeCount += 1 }
+    const onCloseB = () => { closeCount += 10 }
+
+    act(() => { root.render(<EvidenceCardDrawer card={CARD} onClose={onCloseA} search="?a=1" />) })
+    expect(document.body.style.overflow).toBe('hidden')
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭只读证据抽屉"]')!
+    expect(document.activeElement).toBe(closeBtn)
+
+    // 用户把焦点移到复制深链按钮；父组件重渲染 onClose 引用变化 + search 变化，不应把焦点抢回关闭按钮
+    const copyBtn = host.querySelector<HTMLButtonElement>('[data-testid="evidence-copy-link"]')!
+    act(() => { copyBtn.focus() })
+    act(() => { root.render(<EvidenceCardDrawer card={CARD} onClose={onCloseB} search="?a=2" />) })
+    expect(document.activeElement).toBe(copyBtn)
+
+    // 加入更高层 dialog 后按 Escape：底层证据抽屉不响应
+    const upper = document.createElement('div')
+    upper.setAttribute('role', 'dialog')
+    document.body.append(upper)
+    act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    expect(closeCount).toBe(0)
+
+    // 移除上层 dialog：Escape 冒泡触发最新 onCloseB
+    act(() => { upper.remove() })
+    act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    expect(closeCount).toBe(10)
+
+    // 卸载归还焦点并恢复滚动
+    act(() => { root.unmount() })
+    expect(document.body.style.overflow).toBe('auto')
+    expect(document.activeElement).toBe(btn)
+    root = createRoot(host)
+    document.body.style.overflow = ''
+    btn.remove()
+  })
+
+  it('P2-5 复制深链未带 evidence_card=1 时反馈提示需开启开关；切换 pathname/search 清空残留反馈', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    act(() => { root.render(<EvidenceCardDrawer card={CARD} onClose={noopClose} pathname="/paper" search="?evidence_rule=mr_1" />) })
+    await act(async () => { (host.querySelector('[data-testid="evidence-copy-link"]') as HTMLButtonElement).click() })
+    expect(host.querySelector('[data-testid="evidence-copy-feedback"]')!.textContent).toBe('深链已复制（需开启证据卡开关查看）')
+
+    act(() => { root.render(<EvidenceCardDrawer card={CARD} onClose={noopClose} pathname="/paper" search="?evidence_card=1&evidence_rule=mr_1" />) })
+    expect(host.querySelector('[data-testid="evidence-copy-feedback"]')).toBeNull()
+
+    await act(async () => { (host.querySelector('[data-testid="evidence-copy-link"]') as HTMLButtonElement).click() })
+    expect(host.querySelector('[data-testid="evidence-copy-feedback"]')!.textContent).toBe('深链已复制')
+  })
+
+  it('P3-3 同一 <MemoryRouter> 路由树热切 ON→OFF（不 unmount）：中止在途 AbortSignal、剥离 evidence_rule、再开 ON 不复活', async () => {
+    let capturedSignal: AbortSignal | null = null
+    const spy = vi.spyOn(api, 'monitorEvidenceCard').mockImplementation((p) => {
+      capturedSignal = p.signal ?? null
+      return new Promise(() => {})
+    })
+    function Tree({ initial }: { initial: string }) {
+      return (
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter initialEntries={[initial]}>
+            <EvidenceCardDrawerHost />
+            <NavBridge />
+            <LocProbe />
+          </MemoryRouter>
+        </QueryClientProvider>
+      )
+    }
+    let navFn: ((to: string) => void) | null = null
+    function NavBridge() {
+      const n = useNavigate()
+      navFn = n
+      return null
+    }
+
+    act(() => { root.render(<Tree initial="/stock-picker?evidence_card=1&evidence_rule=mr_1&foo=bar#s" />) })
+    await flush()
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).not.toBeNull()
+    const sig = capturedSignal!
+
+    // 同一路由树内热切 ?evidence_card=0&evidence_rule=mr_1（不 unmount）
+    await act(async () => { navFn!('/stock-picker?evidence_card=0&evidence_rule=mr_1&foo=bar#s') })
+    await flush()
+    expect(sig.aborted).toBe(true)
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
+    expect(host.querySelector('[data-testid="loc"]')!.textContent).toContain('/stock-picker?')
+    expect(host.querySelector('[data-testid="loc"]')!.textContent).not.toContain('evidence_rule')
+    expect(host.querySelector('[data-testid="loc"]')!.textContent).toContain('foo=bar')
+
+    // 再切回 ?evidence_card=1（无 evidence_rule）→ 不复活旧抽屉、不新增请求
+    await act(async () => { navFn!('/stock-picker?evidence_card=1&foo=bar') })
+    await flush()
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
+    expect(spy).toHaveBeenCalledTimes(1)
   })
 })

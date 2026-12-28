@@ -68,3 +68,20 @@ describe('evidenceLinks 深链纯函数', () => {
     expect(EVIDENCE_DRAWER_PARAM_KEYS).not.toContain('evidence_card')
   })
 })
+
+describe('R2 P2-3 时间戳安全边界', () => {
+  it('parse 拒绝小数、负数、0、9e15 超大数、NaN 与指数串，仅收正安全整数 <= 8.64e15', () => {
+    for (const bad of ['1.5', '-5', '0', '9000000000000000', '9e15', 'NaN', '1700000000000.5', '1e12']) {
+      expect(parseEvidenceDrawerParams(`?evidence_rule=mr_1&evidence_ts=${bad}`)?.eventTs, bad).toBeUndefined()
+    }
+    expect(parseEvidenceDrawerParams('?evidence_rule=mr_1&evidence_ts=8640000000000000')?.eventTs).toBe(8.64e15)
+    expect(parseEvidenceDrawerParams('?evidence_rule=mr_1&evidence_ts=1700000000000')?.eventTs).toBe(1700000000000)
+  })
+
+  it('build 仅在合法正安全整数范围写入 evidence_ts，超界/非整数/NaN 不写入', () => {
+    for (const bad of [1.5, -1, 0, 9e15, NaN, Infinity]) {
+      expect(buildEvidenceDrawerSearch('', { ruleId: 'mr_1', eventTs: bad })).not.toContain('evidence_ts')
+    }
+    expect(buildEvidenceDrawerSearch('', { ruleId: 'mr_1', eventTs: 1700000000000 })).toContain('evidence_ts=1700000000000')
+  })
+})

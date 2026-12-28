@@ -455,7 +455,7 @@ export const monitorAlertsApi = {
     if (params.source) qs.set('source', params.source)
     if (params.type) qs.set('type', params.type)
     return request<EvidenceCardV1>(`/api/monitor-rules/evidence-card?${qs.toString()}`, {
-      signal: params.signal,
+      signal: params.signal, quiet: true,
     })
   },
 }

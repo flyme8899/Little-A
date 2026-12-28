@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
+import { useState, useRef, useEffect, useMemo, useCallback, useContext } from 'react'
 import { useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -20,6 +20,7 @@ import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
 import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
 import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
+import { EvidenceFlagStoreContext } from '@/components/evidence/EvidenceCardDrawer'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
 import { buildEvidenceDrawerSearch, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
@@ -167,7 +168,8 @@ export function Monitor() {
   const qc = useQueryClient()
   // 只读信号证据卡开关: 默认 OFF; 仅 `?evidence_card=1` 本标签页临时预览时 ON。
   // OFF 时 AlertsList 不渲染入口、不发起任何请求 (0 渲染 / 0 请求 / 0 回归)。
-  const evidenceCardFlag = useEvidenceCardFlag(null)
+  const evidenceFlagStore = useContext(EvidenceFlagStoreContext)
+  const evidenceCardFlag = useEvidenceCardFlag(evidenceFlagStore)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
   const [editorPreset, setEditorPreset] = useState<Partial<MonitorRule> | null>(null)

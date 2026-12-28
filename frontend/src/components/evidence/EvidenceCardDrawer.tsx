@@ -6,7 +6,7 @@
  * OFF 态 Host 不挂载抽屉、不发任何请求、不弹提示；ON→OFF 清空状态并取消在途请求，
  * 再切回 ON 不复活旧抽屉（除非 URL 仍带合法 `evidence_rule` 深链）。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
@@ -16,6 +16,7 @@ import type { EvidenceCardV1 } from '@/lib/api/monitor'
 import { cn } from '@/lib/cn'
 import {
   EVIDENCE_DRAWER_PARAM_KEYS,
+  isValidEvidenceTs,
   parseEvidenceDrawerParams,
   stripEvidenceDrawerParams,
 } from '@/lib/evidenceLinks'
@@ -30,6 +31,13 @@ import {
   evidenceObservationModeLabel,
   validationStatusLabel,
 } from '@/lib/monitorLabels'
+
+/**
+ * 供 Layout 与 Monitor 共享同一 localStore（KVStoreLike）实例的上下文：
+ * Layout 在 Provider 注入，Monitor 用 useContext 读取，保证 localStorage 显式偏好口径一致；
+ * 独立渲染（测试或脱离 Layout）时默认 null。
+ */
+export const EvidenceFlagStoreContext = createContext<KVStoreLike | null>(null)
 
 const STATUS_STYLE: Record<string, string> = {
   PASS: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
@@ -52,8 +60,8 @@ function evidenceText(value: unknown): string {
   if (typeof value === 'string') {
     const trimmed = value.trim()
     if (!trimmed || trimmed.toLowerCase() === 'unknown') return '未知'
-    // 防御性清理可能嵌在自由文本中的英文 unknown 字面（后端契约保留值不直出）
-    return value
+    // 防御性清洗自由文本中内嵌的英文 unknown 字面（不区分大小写，词边界）
+    return value.replace(/\bunknown\b/gi, '未知')
   }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (Array.isArray(value)) return value.length ? value.map(evidenceText).join('、') : '未知'
@@ -65,8 +73,9 @@ function evidenceText(value: unknown): string {
 }
 
 function formatTs(value: unknown): string {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '未知'
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  if (!isValidEvidenceTs(value)) return '未知'
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? '未知' : d.toLocaleString('zh-CN', { hour12: false })
 }
 
 function isAbortError(err: unknown): boolean {
@@ -96,27 +105,51 @@ export function EvidenceCardDrawer({
 }: EvidenceCardDrawerProps) {
   const closeRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const [copyMsg, setCopyMsg] = useState<string | null>(null)
   const titleId = 'evidence-drawer-title'
 
   useEffect(() => {
+    setCopyMsg(null)
+  }, [pathname, search])
+
+  // P2-4 仅在抽屉挂载/卸载时执行一次：焦点进入、背景滚动锁、Escape 冒泡处理、关闭归还焦点
+  useEffect(() => {
+    const prevActive = document.activeElement as HTMLElement | null
     closeRef.current?.focus()
+
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        onClose()
+      if (e.key !== 'Escape') return
+      const drawerEl = panelRef.current
+      if (!drawerEl) return
+      const allDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'))
+      const topDialog = allDialogs[allDialogs.length - 1]
+      // 若顶层存在更高层或非本抽屉的 dialog，不拦截 Escape（由上层弹窗自行处理）
+      if (topDialog && topDialog !== drawerEl && topDialog !== drawerEl.closest('[role="dialog"]')) return
+      e.stopPropagation()
+      onCloseRef.current()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = prevOverflow
+      if (prevActive && prevActive.isConnected && typeof prevActive.focus === 'function') {
+        prevActive.focus()
       }
     }
-    document.addEventListener('keydown', onKey, true)
-    return () => document.removeEventListener('keydown', onKey, true)
-  }, [onClose])
+  }, [])
 
   const handleCopyLink = async () => {
     const url = `${window.location.origin}${pathname}${search}`
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
       await navigator.clipboard.writeText(url)
-      setCopyMsg('深链已复制')
+      const hasCardOn = new URLSearchParams(search).get('evidence_card') === '1'
+      setCopyMsg(hasCardOn ? '深链已复制' : '深链已复制（需开启证据卡开关查看）')
     } catch {
       try {
         // 剪贴板不可用降级：选中/展示 URL 供手动复制，绝不抛错
@@ -286,19 +319,24 @@ export function EvidenceCardDrawer({
 }
 
 /**
- * 全局 Host：在 Layout 内 1 行挂载（Host 自身管理 `useEvidenceCardFlag`，OFF 时返回 null 0 渲染 0 请求）。
- * 为支持非深链方式受控打开（如测试/其它入口），同时导出受控组件 `ControlledEvidenceCardDrawerHost`。
+ * 全局 Host：在 Layout 全局 Host 区域挂载（内部复用 `useEvidenceCardFlag`，OFF 时返回 null 0 渲染 0 请求）。
+ * 抽屉本体由上方同名 `EvidenceCardDrawer` 组件承担。
  */
 export function EvidenceCardDrawerHost({ localStore }: { localStore?: KVStoreLike | null } = {}) {
-  // 与 Monitor.tsx 的 evidenceCardFlag 同口径：URL/sessionStorage 预览生效，本地显式偏好由注入方传入（默认 null 不直访 localStorage）
-  const flag = useEvidenceCardFlag(localStore ?? null)
+  // 优先读 Layout 注入的 EvidenceFlagStoreContext（与 Monitor.tsx 共用同一 localStore），props 可覆盖（测试用）
+  const ctxStore = useContext(EvidenceFlagStoreContext)
+  const flag = useEvidenceCardFlag(localStore !== undefined ? localStore : ctxStore)
   const location = useLocation()
   const navigate = useNavigate()
   const qc = useQueryClient()
 
-  // 关闭证据开关时清空深链参数并取消在途请求：再开 ON 不复活旧抽屉（除非 URL 仍带合法深链）
+  // P2-1 严格只在 ON→OFF 跃迁时取消在途请求并剥离深链参数；
+  // 初始默认 OFF 冷进入（如 ?evidence_rule=mr_1）绝不篡改地址栏 URL。
+  const prevEnabledRef = useRef(flag.enabled)
   useEffect(() => {
-    if (flag.enabled) return
+    const wasEnabled = prevEnabledRef.current
+    prevEnabledRef.current = flag.enabled
+    if (!wasEnabled || flag.enabled) return
     void qc.cancelQueries({ queryKey: ['evidence-drawer'] })
     if (new URLSearchParams(location.search).has('evidence_rule') || EVIDENCE_DRAWER_PARAM_KEYS.some(k => new URLSearchParams(location.search).has(k))) {
       navigate(

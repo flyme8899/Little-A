@@ -38,12 +38,18 @@ function safeOptionalParam(params: URLSearchParams, key: string): string | undef
   return SAFE_ID_RE.test(raw) ? raw : undefined
 }
 
+export const MAX_SAFE_TS_MS = 8.64e15
+
+export function isValidEvidenceTs(n: unknown): n is number {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n <= MAX_SAFE_TS_MS
+}
+
 function parsePositiveTs(raw: string | null): number | undefined {
   if (raw == null || raw.trim() === '') return undefined
   const t = raw.trim()
-  if (!/^\d+(\.\d+)?$/.test(t)) return undefined
+  if (!/^\d+$/.test(t)) return undefined
   const n = Number(t)
-  return Number.isFinite(n) && n > 0 ? n : undefined
+  return isValidEvidenceTs(n) ? n : undefined
 }
 
 /** 解析深链参数：rule 非法/缺失返回 null（视为抽屉未打开，绝不发请求）。 */
@@ -77,7 +83,10 @@ export function buildEvidenceDrawerSearch(currentSearch: string, target: Evidenc
     ['evidence_source', target.source],
     ['evidence_type', target.type],
   ] as const) {
-    if (val !== undefined && val !== null && val !== '') params.set(param, String(val))
+    if (param === 'evidence_ts') {
+      if (isValidEvidenceTs(val)) params.set(param, String(val))
+      else params.delete(param)
+    } else if (val !== undefined && val !== null && val !== '') params.set(param, String(val))
     else params.delete(param)
   }
   const qs = params.toString()
