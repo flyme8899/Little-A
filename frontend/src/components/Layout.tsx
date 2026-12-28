@@ -67,6 +67,7 @@ import {
   type BrandIconProps,
 } from './BrandIcons'
 import { Logo } from './Logo'
+import { formatDocumentTitle, resolveAppBrand } from '@/lib/brand'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
 import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
@@ -388,12 +389,10 @@ export function Layout() {
   // 自选分组 — 仅当用户开启「显示在侧边栏」时拉取
   const groupsInNav = prefs?.watchlist_groups_in_nav ?? false
   const location = useLocation()
+  const brand = resolveAppBrand()
   useEffect(() => {
-    const baseTitle = 'Tick Stock Panel · Quant Terminal'
-    document.title = location.pathname === '/fund-flow'
-      ? '资金流向 · Tick Stock Panel'
-      : baseTitle
-  }, [location.pathname])
+    document.title = formatDocumentTitle(location.pathname, brand)
+  }, [location.pathname, brand.pageTitle, brand.shortTitle])
   const { data: watchlistGroupsData } = useQuery({
     queryKey: QK.watchlistGroups,
     queryFn: api.watchlistGroups,
@@ -712,15 +711,23 @@ export function Layout() {
           <div className={cn('flex', railMode ? 'flex-col items-center gap-2' : 'items-center gap-2')}>
             <Logo
               size={railMode ? 24 : 26}
+              label={brand.ariaLabel}
               className="shrink-0 drop-shadow-[0_0_8px_rgba(139,92,246,0.4)]"
               style={{ color: BRAND }}
             />
             {!railMode && (
-              <div
-                className="font-bold text-[11px] uppercase tracking-[0.14em] text-foreground whitespace-nowrap"
-                style={{ textShadow: `0 0 10px ${BRAND}44` }}
-              >
-                Tick Stock Panel
+              <div className="min-w-0 leading-tight">
+                <div
+                  className="font-bold text-[12px] tracking-[0.08em] text-foreground truncate"
+                  style={{ textShadow: `0 0 10px ${BRAND}44` }}
+                >
+                  {brand.name}
+                </div>
+                {brand.zhName && (
+                  <div className="text-[10px] tracking-[0.06em] text-muted truncate">
+                    {brand.zhName}
+                  </div>
+                )}
               </div>
             )}
             {/* 收起/展开 按钮 (桌面三态循环) / 移动端抽屉关闭按钮 */}

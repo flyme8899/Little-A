@@ -27,6 +27,7 @@ import { api, type ProviderField } from '@/lib/api'
 import { usePreferences, useSettings } from '@/lib/useSharedQueries'
 import { QK } from '@/lib/queryKeys'
 import { Logo } from '@/components/Logo'
+import { resolveAppBrand } from '@/lib/brand'
 
 // ===== 引导页:5 步向导 =====
 // 0. 声明  1. 欢迎  2. 数据源与 Key  3. 能力路由检测  4. 完成 → 写标记 → 进面板
@@ -50,6 +51,7 @@ const HIGHLIGHTS = [
 export function Onboarding() {
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const brand = resolveAppBrand()
 
   const [step, setStep] = useState(0)
 
@@ -98,13 +100,19 @@ export function Onboarding() {
 
       {/* 顶栏:logo + 进度指示 */}
       <header className="relative z-10 flex items-center justify-between px-6 py-4 border-b border-border">
-        <div className="flex items-center gap-2.5 text-foreground">
+        <div className="flex items-center gap-2.5 text-foreground min-w-0">
           <Logo
             size={24}
+            label={brand.ariaLabel}
             className="shrink-0"
             style={{ color: BRAND, filter: `drop-shadow(0 0 8px ${BRAND}55)` }}
           />
-          <span className="text-sm font-semibold tracking-tight">Tick Stock Panel</span>
+          <div className="flex items-baseline gap-1.5 min-w-0">
+            <span className="text-sm font-semibold tracking-tight truncate">{brand.name}</span>
+            {brand.zhName && (
+              <span className="text-[11px] text-muted truncate">{brand.zhName}</span>
+            )}
+          </div>
         </div>
         {/* 步骤进度条 —— 胶囊式 */}
         <div className="flex items-center gap-1.5">
@@ -210,6 +218,7 @@ function DisclaimerStep({ onNext }: { onNext: () => void }) {
 // ===== Step 1: 欢迎 =====
 
 function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => void }) {
+  const brand = resolveAppBrand()
   return (
     <div className="text-center">
       {/* 品牌 badge */}
@@ -224,11 +233,11 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
       </motion.div>
 
       <h1 className="mt-6 text-3xl font-bold text-foreground tracking-tight">
-        欢迎使用 TSP
+        欢迎使用 {brand.ariaLabel}
       </h1>
       <p className="mt-3 text-sm text-secondary leading-relaxed max-w-md mx-auto">
-        一个本地化的 A 股量化分析面板 —— 行情、选股、回测、监控、财务一体化。
-        花一分钟配置,即可开始使用。
+        {brand.tagline} —— 行情看板、条件选股、异动监控、个股分析、盘后复盘与量化回测一体化。
+        花一分钟配置，即可开始使用。
       </p>
 
       {/* 特性卡片 —— 3×3 网格,横向布局压缩高度 */}

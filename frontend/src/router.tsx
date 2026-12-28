@@ -4,6 +4,7 @@ import { sectorFocusSearch, type SectorKind } from './lib/sectorTab'
 import { Layout } from './components/Layout'
 import { useSettings } from './lib/useSharedQueries'
 import { Logo } from './components/Logo'
+import { resolveAppBrand } from '@/lib/brand'
 import { ExtensionBoundary } from './extensions/ExtensionBoundary'
 import {
   finalizeFrontendExtensions,
@@ -111,11 +112,13 @@ function OnboardingGuard({ children }: { children: React.ReactNode }) {
   // 后台重取 (isFetching) 时本地已有上一份缓存可用, 直接放行, 避免切页时整屏 logo 闪烁。
   // 防误重定向已由 Onboarding/AI 等处 invalidate 前的 setQueryData 同步缓存兜底。
   if (settings.isLoading) {
+    const brand = resolveAppBrand()
     return (
       <div className="min-h-full bg-base grid place-items-center">
-        <div className="flex flex-col items-center gap-3 text-muted">
-          <Logo size={28} className="text-foreground" />
-          <div className="text-xs">加载中…</div>
+        <div className="flex flex-col items-center gap-2.5 text-muted">
+          <Logo size={28} label={brand.ariaLabel} className="text-[#8B5CF6]" />
+          <div className="text-xs font-medium text-foreground/85">{brand.pageTitle}</div>
+          <div className="text-[11px]">加载中…</div>
         </div>
       </div>
     )
@@ -131,9 +134,13 @@ function OnboardingGuard({ children }: { children: React.ReactNode }) {
 
 // 按需路由的加载占位 (与 OnboardingGuard 的加载态同风格)
 function RouteFallback() {
+  const brand = resolveAppBrand()
   return (
     <div className="min-h-full bg-base grid place-items-center">
-      <Logo size={28} className="text-foreground" />
+      <div className="flex flex-col items-center gap-2 text-muted">
+        <Logo size={28} label={brand.ariaLabel} className="text-[#8B5CF6]" />
+        <div className="text-[11px] text-muted">{brand.shortTitle}</div>
+      </div>
     </div>
   )
 }
