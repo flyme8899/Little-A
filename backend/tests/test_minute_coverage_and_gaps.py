@@ -528,21 +528,31 @@ def test_endpoint_table_adversarial_cases(
     auction = datetime(day.year, day.month, day.day, 9, 30)
     variants = {
         "1_full_bar_end": bar_end,
-        "2_bar_end_del1130_add0930": sorted([*bar_end[:-1], auction]),
-        "3_no_meta_del1130_add0930": sorted([*bar_end[:-1], auction]),
-        "4_del1050_add0930": sorted([*bar_end[1:-1], auction, datetime(day.year, day.month, day.day, 10, 50)]),
+        "2_bar_end_del1130_add0930": sorted([t for t in bar_end if t.hour != 11 or t.minute != 30] + [auction]),
+        "3_no_meta_del1130_add0930": sorted([t for t in bar_end if t.hour != 11 or t.minute != 30] + [auction]),
+        "4_del1050_add0930": sorted([t for t in bar_end if t != datetime(day.year, day.month, day.day, 10, 50)] + [auction]),
         "5_full_bar_start": bar_start,
         "6_cross_session_mix": sorted([*bar_start[:120], *bar_end[120:]]),
         "7_both_0930_and_1130_no_auction": sorted([*bar_end, auction]),
     }
     ts = variants[label]
+    if label in ("2_bar_end_del1130_add0930", "3_no_meta_del1130_add0930", "4_del1050_add0930"):
+        assert datetime(day.year, day.month, day.day, 9, 30) in ts
+        dropped = datetime(day.year, day.month, day.day, 10, 50) if label == "4_del1050_add0930" else datetime(day.year, day.month, day.day, 11, 30)
+        assert dropped not in ts
+        if label != "4_del1050_add0930":
+            assert datetime(day.year, day.month, day.day, 11, 30) not in ts
+        assert len(ts) == 240
+        assert len(set(ts) & set(bar_end)) == 239
+        expected_bar_end_stamps = set(bar_end) - {dropped}
+        assert set(ts) & set(bar_end) == expected_bar_end_stamps, label
     df = _make_minute_df(symbol, day, timestamps=ts)
     groups = minute_gaps.minute_groups(
         df, day, 240, declared=declared, auction_explicit=auction_explicit
     )
     assert groups["convention"][0] == expected_conv, label
     assert int(groups["covered"][0]) == expected_covered, label
-    assert minute_gaps.day_bar_convention(df, day, declared=declared) == expected_conv, label
+    assert minute_gaps.declared_bar_convention(df, day, declared=declared) == expected_conv, label
 
     _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
     part = _write_minute(tmp_path, "stock", day, df)
@@ -583,7 +593,7 @@ def test_unknown_partition_never_triggers_auto_full_backfill(tmp_path: Path) -> 
     )
     assert scan["status"] == "ok"
     assert scan["unknown_dates"] == [day.isoformat()]
-    assert scan["auto_repair_allowed"] is True
+    assert scan["auto_repair_allowed"] is False
     assert scan["gaps"] == []
     cov = minute_coverage.summary(tmp_path / "kline_minute")
     assert cov["unknown_days"] == 1
@@ -696,21 +706,325 @@ def test_open_terminal_ui_negative_cases_time_set_drives_coverage(
             ctx.setattr(pl, "read_parquet", _forbid_parquet)
             ctx.setattr(pl, "scan_parquet", _forbid_parquet)
             assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
-        # 仅篡改时间集合：删 11:30 补 09:30（bar_end 声明下不得再 full）
-        swapped = sorted([*_full_day_timestamps(day, close_stamped=True)[:-1], datetime(day.year, day.month, day.day, 9, 30)])
-        _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=swapped))
-        invalidate_data_cache(None)
-        assert minute_coverage.refresh_partition_manifest(part)["level"] == "unknown"
-        with monkeypatch.context() as ctx:
-            ctx.setattr(pl, "read_parquet", _forbid_parquet)
-            ctx.setattr(pl, "scan_parquet", _forbid_parquet)
-            assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 0
-            assert client.get(expected_url).json()["by_asset"]["stock"]["unknown_days"] == 1
-        # 恢复完整 bar_start 时间集合：准确恢复 full
-        _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day)))
-        invalidate_data_cache(None)
-        assert minute_coverage.refresh_partition_manifest(part)["level"] == "full"
-        with monkeypatch.context() as ctx:
-            ctx.setattr(pl, "read_parquet", _forbid_parquet)
-            ctx.setattr(pl, "scan_parquet", _forbid_parquet)
-            assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
+    # 仅篡改时间集合：删 11:30 补 09:30（bar_end 声明下不得再 full）
+    swapped = sorted([*_full_day_timestamps(day, close_stamped=True)[:-1], datetime(day.year, day.month, day.day, 9, 30)])
+    _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=swapped))
+    invalidate_data_cache(None)
+    assert minute_coverage.refresh_partition_manifest(part)["level"] == "unknown"
+    with monkeypatch.context() as ctx:
+        ctx.setattr(pl, "read_parquet", _forbid_parquet)
+        ctx.setattr(pl, "scan_parquet", _forbid_parquet)
+        assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 0
+        assert client.get(expected_url).json()["by_asset"]["stock"]["unknown_days"] == 1
+    # 恢复完整 bar_start 时间集合：准确恢复 full
+    _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day)))
+    invalidate_data_cache(None)
+    assert minute_coverage.refresh_partition_manifest(part)["level"] == "full"
+    with monkeypatch.context() as ctx:
+        ctx.setattr(pl, "read_parquet", _forbid_parquet)
+        ctx.setattr(pl, "scan_parquet", _forbid_parquet)
+        assert client.get(expected_url).json()["by_asset"]["stock"]["full_days"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# R2 复核闭环：P1×4 + P2×4 + P3×4 回归
+# --------------------------------------------------------------------------- #
+
+
+def _symbols_three() -> tuple[str, str, str]:
+    return "600001.SH", "600002.SH", "600003.SH"
+
+
+def test_r2_p1_absent_symbols_never_marked_unknown_and_persisted(tmp_path: Path) -> None:
+    """P1-1: 缺失标的一律不得标 unknown 截断漏报；同日 1 完整+2 缺失报齐 2 条、整日 3 缺失报齐 3 条。"""
+    day = date(2026, 12, 18)
+    s1, s2, s3 = _symbols_three()
+    _write_daily(tmp_path, "stock", day, [(s1, 1000.0, 10000.0), (s2, 1000.0, 10000.0), (s3, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(s1, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    _declare_convention(part, "bar_end")
+
+    stock_dir = tmp_path / "kline_minute"
+    scan = minute_gaps.scan_minute_gaps(stock_dir, today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == []
+    assert scan["auto_repair_allowed"] is True
+    assert sorted((g["symbol"], g["missing_bars"]) for g in scan["gaps"]) == [
+        (s2, 240),
+        (s3, 240),
+    ]
+    assert all(g["expected_bars"] == 240 and g["covered_bars"] == 0 for g in scan["gaps"])
+    state = minute_gaps.record_gap_scan(tmp_path, "stock", scan)
+    assert state["total_gaps"] == 2
+    assert sorted(g["symbol"] for g in state["by_asset"]["stock"]["gaps"]) == [s2, s3]
+
+    # 整日分钟分区缺失：显式请求的 3 只全部报齐，不得因 unknown 截断
+    missing_day = date(2026, 12, 17)
+    _write_daily(tmp_path, "stock", missing_day, [(s1, 1000.0, 10000.0), (s2, 1000.0, 10000.0), (s3, 1000.0, 10000.0)])
+    full_missing = minute_gaps.scan_minute_gaps(
+        stock_dir, today=date(2026, 12, 21), now_hm=(16, 0), dates=[missing_day.isoformat()]
+    )
+    assert full_missing["unknown_dates"] == []
+    assert sorted(g["symbol"] for g in full_missing["gaps"]) == [s1, s2, s3]
+    assert all(g["missing_bars"] == 240 for g in full_missing["gaps"])
+    state2 = minute_gaps.record_gap_scan(tmp_path, "stock", full_missing)
+    assert state2["total_gaps"] == 5
+    assert sorted(g["symbol"] for g in state2["by_asset"]["stock"]["gaps"] if g["date"] == missing_day.isoformat()) == [s1, s2, s3]
+
+
+@pytest.mark.parametrize(
+    "now_hm",
+    [(9, 31), (9, 45), (10, 0), (11, 29), (13, 1), (13, 30), (14, 59)],
+)
+def test_r2_p1_intraday_bar_start_full_timestamps_never_false_gap(now_hm: tuple[int, int]) -> None:
+    """P1-2: 盘中 bar_start 完整时间集合按已判口径折算 expected，covered==expected，零误报。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    h, m = now_hm
+    ts = []
+    for stamp in _full_day_timestamps(day):
+        minute_of_day = stamp.hour * 60 + stamp.minute
+        now_minute = h * 60 + m
+        if minute_of_day < now_minute or (minute_of_day == now_minute and now_minute in (11 * 60 + 29, 14 * 60 + 59)):
+            ts.append(stamp)
+    df = _make_minute_df(symbol, day, timestamps=ts)
+    expected = minute_gaps._expected_bars_for_convention(day, day, now_hm, "bar_start")
+    groups = minute_gaps.minute_groups(df, day, expected)
+    assert groups["convention"][0] == "bar_start"
+    assert int(groups["covered"][0]) == expected == len(ts)
+    bad, _ = minute_gaps._incomplete(groups, None, minute_gaps._expected_for_groups(groups, day, day, now_hm, expected))
+    assert bad.is_empty()
+
+
+def test_r2_p1_declared_unknown_short_circuits_inspect_scan_repair(tmp_path: Path) -> None:
+    """P1-3: 元数据显式声明 unknown 时严禁退回数据推断，inspect/scan/repair 三处一致。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    _declare_convention(part, "unknown")
+
+    inspected = minute_coverage.refresh_partition_manifest(part)
+    assert inspected is not None
+    assert inspected["level"] == "unknown"
+    assert inspected["bar_convention"] == "unknown"
+    assert inspected["convention_source"] == minute_coverage.CONVENTION_SOURCE_UNKNOWN
+
+    scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == [day.isoformat()]
+    assert scan["complete_dates"] == []
+    assert scan["auto_repair_allowed"] is False
+
+    called: list[object] = []
+
+    def _forbidden_sync(*args, **kwargs):
+        called.append((args, kwargs))
+        return 1
+
+    repair = minute_gaps.repair_minute_gaps(
+        KlineRepository(DataStore(tmp_path)),
+        None,
+        asset_type="stock",
+        dates=[day.isoformat()],
+        now=datetime(2026, 12, 21, 16, 0),
+        sync_fn=_forbidden_sync,
+    )
+    assert called == []
+    assert repair["rows_written"] == 0
+    assert repair["skipped_unknown_dates"] == [day.isoformat()]
+
+
+@pytest.mark.parametrize(
+    ("label", "drop_time", "expected_level", "expected_covered"),
+    [
+        ("del1130_add0930", datetime(2026, 12, 18, 11, 30), "partial", 239),
+        ("del1500_add0930", datetime(2026, 12, 18, 15, 0), "partial", 239),
+        ("del1050_add0930", datetime(2026, 12, 18, 10, 50), "partial", 239),
+        ("full240_plus0930", None, "full", 240),
+    ],
+)
+def test_r2_p1_auction_explicit_0930_never_counted_in_240(
+    tmp_path: Path,
+    label: str,
+    drop_time: datetime | None,
+    expected_level: str,
+    expected_covered: int,
+) -> None:
+    """P1-4: auction_explicit=true 下 09:30 只计 auction_rows，窗口完整性严格按 240 根 bar_end 判定。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    auction = datetime(day.year, day.month, day.day, 9, 30)
+    bar_end = _endpoint_table(day, convention="bar_end")
+    if drop_time is None:
+        ts = [*bar_end, auction]
+    else:
+        ts = sorted([*bar_end, *([] if drop_time == auction else [auction])])
+        ts.remove(drop_time)
+    ts.sort()
+    assert auction in ts and len(ts) == (240 if drop_time is not None else 241)
+    assert len(set(ts) & set(bar_end)) == expected_covered
+    if drop_time is not None:
+        assert drop_time not in ts
+    df = _make_minute_df(symbol, day, timestamps=ts)
+    groups = minute_gaps.minute_groups(df, day, 240, declared="bar_end", auction_explicit=True)
+    assert groups["convention"][0] == "bar_end"
+    assert int(groups["covered"][0]) == expected_covered
+
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, df)
+    _declare_convention(part, "bar_end", auction_explicit=True)
+    result = minute_coverage.refresh_partition_manifest(part)
+    assert result is not None
+    assert result["level"] == expected_level, label
+    assert result["bar_convention"] == "bar_end"
+    assert result["auction_explicit"] is True
+    assert result["auction_rows"] == 1
+
+
+def test_r2_p3_11_swap_variants_explicitly_assert_removed_timestamp() -> None:
+    """P3-11: 三组端点表反例精确对应「删 11:30 补 09:30」「删 15:00 补 09:30」「仅删 10:50 补 09:30」。"""
+    day = date(2026, 12, 18)
+    bar_end = _endpoint_table(day, convention="bar_end")
+    auction = datetime(day.year, day.month, day.day, 9, 30)
+    cases = [
+        ("del1130_add0930", datetime(day.year, day.month, day.day, 11, 30), auction),
+        ("del1500_add0930", datetime(day.year, day.month, day.day, 15, 0), auction),
+        ("del1050_add0930", datetime(day.year, day.month, day.day, 10, 50), auction),
+    ]
+    for label, dropped, added in cases:
+        ts = sorted([t for t in bar_end if t != dropped] + [added])
+        assert dropped not in ts, label
+        assert added in ts, label
+        assert len(ts) == 240 and len(set(ts) & set(bar_end)) == 239, label
+        expected_minutes = set(minute_gaps.BAR_END_MINUTES) - {dropped.hour * 60 + dropped.minute}
+        assert {stamp.hour * 60 + stamp.minute for stamp in ts if stamp in set(bar_end)} == expected_minutes, label
+        groups = minute_gaps.minute_groups(
+            _make_minute_df("600001.SH", day, timestamps=ts), day, 240
+        )
+        assert groups["convention"][0] == "unknown", label
+        assert int(groups["covered"][0]) == 0, label
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        "not-json",
+        "[]",
+        '"bar_end"',
+        "{}",
+        '{"bar_convention": "BAR_END"}',
+        '{"bar_convention": []}',
+        '{"bar_convention": {}}',
+        '{"bar_convention": "bar_end", "auction_explicit": "false"}',
+        '{"bar_convention": "bar_end", "auction_explicit": "true"}',
+        '{"bar_convention": "bar_end", "auction_explicit": 1}',
+    ],
+)
+def test_r2_p2_corrupt_convention_meta_fail_closed(tmp_path: Path, corrupt: str) -> None:
+    """P2-5/P2-6: 损坏或非法 minute-convention.json（含 auction_explicit 非 bool）一律 fail-closed unknown。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    (part.parent / "minute-convention.json").write_text(corrupt, encoding="utf-8")
+
+    assert minute_coverage.read_bar_convention(part) == ("unknown", minute_coverage.CONVENTION_SOURCE_UNKNOWN, False)
+    assert minute_coverage.declared_convention_for_frame(part) == ("unknown", False)
+    inspected = minute_coverage.refresh_partition_manifest(part)
+    assert inspected is not None
+    assert inspected["level"] == "unknown"
+    assert inspected["bar_convention"] == "unknown"
+    scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == [day.isoformat()]
+    assert scan["complete_dates"] == []
+    assert scan["auto_repair_allowed"] is False
+
+
+def test_r2_p2_repair_mixed_partial_and_unknown_respects_real_rows(tmp_path: Path) -> None:
+    """P2-7: 多日 repair 混含 partial 与 unknown 时仅跳过 unknown，partial 日保留真实 rows_written/repaired_dates 并复扫回写。"""
+    d_partial = date(2026, 12, 17)
+    d_unknown = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", d_partial, [(symbol, 1000.0, 10000.0)])
+    _write_daily(tmp_path, "stock", d_unknown, [(symbol, 1000.0, 10000.0)])
+    part_p = _write_minute(tmp_path, "stock", d_partial, _make_minute_df(symbol, d_partial, timestamps=_full_day_timestamps(d_partial, close_stamped=True)[:100]))
+    part_u = _write_minute(tmp_path, "stock", d_unknown, _make_minute_df(symbol, d_unknown, timestamps=_full_day_timestamps(d_unknown, close_stamped=True)))
+    _declare_convention(part_p, "bar_end")
+    _declare_convention(part_u, "unknown")
+
+    initial = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    minute_gaps.record_gap_scan(tmp_path, "stock", initial)
+    assert [g["date"] for g in minute_gaps.load_gap_state(tmp_path, asset_type="stock")["by_asset"]["stock"]["gaps"]] == [d_partial.isoformat()]
+
+    def _fake_sync(syms: list[str], day: date, asset: str) -> int:
+        assert day == d_partial
+        df = _make_minute_df(syms[0], day, timestamps=_full_day_timestamps(day, close_stamped=True))
+        _write_minute(tmp_path, asset, day, df)
+        return df.height
+
+    res = minute_gaps.repair_minute_gaps(
+        KlineRepository(DataStore(tmp_path)),
+        None,
+        asset_type="stock",
+        dates=[d_partial.isoformat(), d_unknown.isoformat()],
+        now=datetime(2026, 12, 21, 16, 0),
+        sync_fn=_fake_sync,
+    )
+    assert res["status"] == "unknown"
+    assert res["skipped_unknown_dates"] == [d_unknown.isoformat()]
+    assert res["repaired_dates"] == [d_partial.isoformat()]
+    assert res["rows_written"] == 240
+    assert res["auto_repair_allowed"] is False
+    state = minute_gaps.load_gap_state(tmp_path, asset_type="stock")
+    assert state["by_asset"]["stock"]["gaps"] == []
+
+
+def test_r2_p2_scan_endpoint_auto_repair_allowed_false_when_unknown(tmp_path: Path) -> None:
+    """P2-8: scan HTTP 端点 unknown_dates 非空时 auto_repair_allowed 必须为 False。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True)))
+    _declare_convention(part, "unknown")
+
+    app = FastAPI()
+    app.include_router(data_api.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+        resp = client.post("/api/data/minute/gaps/scan", json={"asset_type": "stock"})
+        assert resp.status_code == 200
+        assert resp.json()["results"]["stock"]["unknown_dates"] == [day.isoformat()]
+        assert resp.json()["results"]["stock"]["auto_repair_allowed"] is False
+
+
+def test_r2_p3_declared_unknown_propagates_to_helper_functions(tmp_path: Path) -> None:
+    """P3-9: 声明 unknown 时 partial_session_coverage/count_remaining_gaps/estimate_missing_bars 一致不误判完整。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    df = _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day, close_stamped=True))
+    part = _write_minute(tmp_path, "stock", day, df)
+    _declare_convention(part, "unknown")
+
+    assert minute_gaps.partial_session_coverage(df, tmp_path / "kline_daily", day, minute_dir=tmp_path / "kline_minute") == 0
+    assert minute_gaps.count_remaining_gaps(tmp_path / "kline_minute", day, [symbol], datetime(2026, 12, 21, 16, 0)) == 1
+    assert minute_gaps.estimate_missing_bars(df, day, [symbol], datetime(2026, 12, 21, 16, 0), minute_dir=tmp_path / "kline_minute") == 240
+
+
+def test_r2_p3_unknown_day_scan_preserves_registered_gaps(tmp_path: Path) -> None:
+    """P3-10: unknown 日扫描不得清空历史缺口登记。"""
+    day = date(2026, 12, 18)
+    symbol = "600001.SH"
+    _write_daily(tmp_path, "stock", day, [(symbol, 1000.0, 10000.0)])
+    part = _write_minute(tmp_path, "stock", day, _make_minute_df(symbol, day, timestamps=_full_day_timestamps(day)[:100]))
+    initial = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert len(initial["gaps"]) == 1
+    state1 = minute_gaps.record_gap_scan(tmp_path, "stock", initial)
+    assert state1["total_gaps"] == 1
+
+    _declare_convention(part, "unknown")
+    scan = minute_gaps.scan_minute_gaps(tmp_path / "kline_minute", today=date(2026, 12, 21), now_hm=(16, 0))
+    assert scan["unknown_dates"] == [day.isoformat()]
+    assert scan["gaps"] == []
+    state2 = minute_gaps.record_gap_scan(tmp_path, "stock", scan)
+    assert state2["total_gaps"] == 1
+    assert state2["by_asset"]["stock"]["gaps"][0]["symbol"] == symbol
+    assert state2["by_asset"]["stock"]["gaps"][0]["date"] == day.isoformat()

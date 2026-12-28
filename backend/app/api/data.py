@@ -892,7 +892,8 @@ async def scan_minute_gaps_endpoint(request: Request) -> dict:
             results[asset] = {
                 **res,
                 "unknown_dates": res.get("unknown_dates", []),
-                "auto_repair_allowed": res.get("auto_repair_allowed", True),
+                "auto_repair_allowed": bool(res.get("unknown_dates")) is False
+                and bool(res.get("auto_repair_allowed", True)),
             }
         return {
             "status": "ok",

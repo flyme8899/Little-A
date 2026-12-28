@@ -25,6 +25,8 @@ import polars as pl
 from app.services.fs_utils import atomic_write_text
 from app.services.minute_gaps import (
     BAR_CONVENTIONS,
+    BAR_END_MINUTES,
+    BAR_START_MINUTES,
     CONVENTION_SOURCE_DECLARED,
     CONVENTION_SOURCE_INFERRED,
     CONVENTION_SOURCE_UNKNOWN,
@@ -35,6 +37,7 @@ from app.services.minute_gaps import (
     _read_minute_activity,
     asset_type_for_minute_dir,
     daily_dir_for,
+    day_bar_convention,
     minute_dir_for_asset,
     minute_groups,
 )
@@ -72,23 +75,31 @@ def read_bar_convention(part: Path) -> tuple[str | None, str | None, bool]:
     返回 `(bar_convention, convention_source, auction_explicit)`：
     - 仅在声明文件明确给出合法口径时返回 declared；
     - `auction_explicit=True` 表示数据源明示 09:30 为竞价行，需单独记列；
-    - 无声明文件返回 `(None, None, False)`，由整日时间戳唯一形态推断或判 unknown。
+    - 无声明文件返回 `(None, None, False)`，由整日时间戳唯一形态推断或判 unknown；
+    - 声明文件存在但读取失败、JSON 损坏、非 dict、字段非法或 `auction_explicit`
+      非 JSON bool 时一律 fail-closed 为 `"unknown"`，绝不退回数据推断。
     """
     meta = part.parent / _CONVENTION_META_NAME
     try:
         payload = json.loads(meta.read_bytes())
+    except FileNotFoundError:
+        return None, None, False
     except (OSError, ValueError, TypeError):
-        return None, None, False
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
     if not isinstance(payload, dict):
-        return None, None, False
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
     convention = payload.get("bar_convention")
     source = payload.get("convention_source")
     auction = payload.get("auction_explicit")
     if convention not in ("bar_end", "bar_start", "unknown"):
-        return None, None, False
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
+    if "auction_explicit" in payload and not isinstance(auction, bool):
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
     if source not in (CONVENTION_SOURCE_DECLARED, CONVENTION_SOURCE_INFERRED, CONVENTION_SOURCE_UNKNOWN):
         source = CONVENTION_SOURCE_DECLARED if convention != "unknown" else CONVENTION_SOURCE_UNKNOWN
-    return convention, source, bool(auction)
+    if source == CONVENTION_SOURCE_INFERRED and convention == "unknown":
+        return "unknown", CONVENTION_SOURCE_UNKNOWN, False
+    return convention, source, auction if isinstance(auction, bool) else False
 
 
 def declare_bar_convention(
@@ -116,10 +127,15 @@ def declare_bar_convention(
 def declared_convention_for_frame(part: Path) -> tuple[str, bool]:
     """供缺口扫描读取入口声明：返回 `(declared_label, auction_explicit)`。"""
     declared, source, auction = read_bar_convention(part)
+    if declared == "unknown":
+        return "unknown", False
     if source == CONVENTION_SOURCE_DECLARED and declared in ("bar_end", "bar_start"):
         return declared, auction
-    # bar_end 声明但数据源未明示竞价时，若实际含 09:30 则降级 unknown，严禁并入 240 根
-    return declared if declared == "unknown" else "", auction
+    if declared is None and source is None and part.is_file():
+        frame = _read_minute_activity(part, None)
+        day = date.fromisoformat(part.parent.name.removeprefix("date="))
+        return day_bar_convention(frame, day)
+    return "", auction
 
 
 def inspect_day(
@@ -139,36 +155,60 @@ def inspect_day(
     if frame is None:
         frame = _read_minute_activity(part, None)
     declared_conv, declared_source, auction_explicit = read_bar_convention(part)
-    declared_label = declared_conv if declared_source == CONVENTION_SOURCE_DECLARED else None
+    auction_rows = (
+        int(frame.filter(_minute_of_day(pl.col("datetime")) == _AUCTION_MINUTE).height)
+        if "datetime" in frame.columns
+        else 0
+    )
+    declared_label = (
+        declared_conv
+        if declared_source in (CONVENTION_SOURCE_DECLARED, CONVENTION_SOURCE_UNKNOWN)
+        or declared_conv == "unknown"
+        else None
+    )
     groups_recomputed = False
     if checked is None:
         groups = minute_groups(frame, date.fromisoformat(day), FULL_DAY_BARS)
         active = _daily_active_symbols(daily_dir_for(part.parent.parent), day)
     else:
         groups, active = checked
-    if declared_label in ("bar_end", "bar_start") and not frame.is_empty():
+    if declared_label == "unknown":
+        groups = minute_groups(frame, date.fromisoformat(day), FULL_DAY_BARS, declared="unknown")
+    elif declared_label in ("bar_end", "bar_start") and not frame.is_empty():
         groups = minute_groups(
             frame,
             date.fromisoformat(day),
             FULL_DAY_BARS,
             declared=declared_label,
             auction_explicit=auction_explicit,
+            auction_rows=auction_rows,
         )
         groups_recomputed = True
 
     conventions = (
         sorted(set(groups["convention"].to_list())) if not groups.is_empty() and "convention" in groups.columns else []
     )
+    bar_end_no_auction_degraded = (
+        declared_label == "bar_end"
+        and not auction_explicit
+        and (not groups.is_empty())
+        and "convention" in groups.columns
+        and (groups["convention"] == "unknown").any()
+    )
+    declared_data_rejected = (
+        declared_label in ("bar_end", "bar_start")
+        and not groups.is_empty()
+        and (groups["convention"] == "unknown").any()
+    )
     mixed_convention = len(conventions) > 1 or "unknown" in conventions
-    if declared_label in ("bar_end", "bar_start") and not (
-        declared_label == "bar_end" and not auction_explicit and any(conventions)
-        and conventions[0] == "unknown"
+    if (
+        declared_label in ("bar_end", "bar_start")
+        and not bar_end_no_auction_degraded
+        and not declared_data_rejected
     ):
         bar_convention = declared_label
         convention_source = CONVENTION_SOURCE_DECLARED
-    elif mixed_convention or declared_label == "unknown" or (
-        declared_label == "bar_end" and not auction_explicit and "unknown" in conventions
-    ):
+    elif mixed_convention or declared_label == "unknown" or declared_data_rejected:
         bar_convention = "unknown"
         convention_source = CONVENTION_SOURCE_UNKNOWN
     elif conventions and conventions[0] in ("bar_end", "bar_start"):
@@ -190,13 +230,38 @@ def inspect_day(
         else set()
     )
     unverified = observed - (active or set())
-    if bar_convention == "unknown" or mixed_convention or (groups_recomputed and not groups.is_empty() and (groups["convention"] == "unknown").any()):
+    window_declared = declared_label in ("bar_end", "bar_start") and not bar_end_no_auction_degraded
+    window_complete = (
+        bool(
+            window_declared
+            and not groups.is_empty()
+            and bool(groups["convention"].eq(declared_label).all())
+            and bool(groups["covered"].ge(FULL_DAY_BARS).all())
+        )
+        if window_declared
+        else None
+    )
+    if declared_label == "bar_end" and not auction_explicit and auction_rows > 0:
+        window_complete = False
+    declared_minutes = set(BAR_END_MINUTES if declared_label == "bar_end" else BAR_START_MINUTES)
+    if window_declared and auction_rows > 0:
+        declared_extra = {
+            int(value)
+            for value in frame.select(_minute_of_day(pl.col("datetime"))).to_series().to_list()
+        } - declared_minutes
+        if declared_extra and (not auction_explicit or declared_extra != {_AUCTION_MINUTE}):
+            window_complete = False
+    if bar_convention == "unknown" or mixed_convention or bar_end_no_auction_degraded or declared_data_rejected or (
+        groups_recomputed and not groups.is_empty() and (groups["convention"] == "unknown").any()
+    ):
         level = "unknown"
-        if declared_label == "bar_end" and list(conventions) == ["bar_end"]:
-            # 声明 bar_end 但数据含 09:30 竞价且未明示竞价：整日口径降级为 unknown
-            bar_convention = "unknown"
-            convention_source = CONVENTION_SOURCE_UNKNOWN
-    elif (observed | (active or set())) - complete:
+    elif (
+        (
+            window_declared
+            or declared_label in ("bar_end", "bar_start")
+        )
+        and window_complete is False
+    ) or (observed | (active or set())) - complete:
         level = "partial"
     elif not active or unverified:
         level = "unknown"
@@ -225,7 +290,9 @@ def inspect_day(
         ),
         "checks": {
             "row_count_sufficient": bool(symbols) and frame.height >= FULL_DAY_BARS * len(symbols),
-            "window_complete": bool(symbols) and len(complete) == len(symbols) and not mixed_convention,
+            "window_complete": bool(window_complete)
+            if window_complete is not None
+            else bool(symbols) and len(complete) == len(symbols) and not mixed_convention,
             "market_data_delivered": bool(observed) and (
                 active is None or bool(observed & set(active))
             ),
