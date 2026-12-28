@@ -187,3 +187,75 @@ export function alertBarStateLabel(barState: unknown): string {
   if (!raw) return ''
   return _alertLabel(ALERT_BAR_STATE_LABELS, raw) ?? '其他'
 }
+
+// ===== 只读信号证据卡 (evidence_card_v1) =====
+
+export const EVIDENCE_CARD_STATUS_LABELS: Record<string, string> = {
+  PASS: '通过',
+  WARN: '警示',
+  BLOCK: '阻断',
+  INDETERMINATE: '不可判',
+}
+
+export const EVIDENCE_CARD_BLOCK_LABELS: Record<string, string> = {
+  stale_market_data: '行情陈旧',
+  evidence_expired: '证据已过期',
+}
+
+export const EVIDENCE_CARD_MISSING_LABELS: Record<string, string> = {
+  sample_purpose: '样本用途',
+  pool: '样本池',
+  time_window: '时间窗',
+  executable_at: '可执行时点',
+  cost_assumption: '成本假设',
+  benchmark_comparison: '基准对比',
+  market_asof_ts: '行情时点',
+  rule_version: '规则版本',
+  validation_status_unknown: '验证状态未知',
+  rule_version_mismatch: '规则参数已变更',
+}
+
+export const EVIDENCE_OBSERVATION_MODE_LABELS: Record<string, string> = {
+  intraday_forming: '盘中形成中',
+  eod_snapshot: '盘后快照',
+  calendar_only: '仅日历',
+}
+
+export const VALIDATION_STATUS_LABELS: Record<string, string> = {
+  reverse: '风险提示',
+  retired: '已下线',
+  unverified: '未经验证',
+  reference_only: '仅供参考',
+  unknown: '未知',
+}
+
+/** 未知/损坏输入一律安全回退, 绝不把英文内部键露给用户。 */
+export function evidenceCardStatusLabel(status: unknown): string {
+  const raw = _alertLabelKey(status)
+  if (!raw) return '未知'
+  return _alertLabel(EVIDENCE_CARD_STATUS_LABELS, raw) ?? '其他'
+}
+
+export function evidenceCardBlockLabel(code: unknown): string {
+  const raw = _alertLabelKey(code)
+  if (!raw) return '其他'
+  return _alertLabel(EVIDENCE_CARD_BLOCK_LABELS, raw) ?? '其他'
+}
+
+export function evidenceCardMissingLabel(field: unknown): string {
+  const raw = _alertLabelKey(field)
+  if (!raw) return '其他'
+  return _alertLabel(EVIDENCE_CARD_MISSING_LABELS, raw) ?? '其他'
+}
+
+export function evidenceObservationModeLabel(mode: unknown): string {
+  const raw = _alertLabelKey(mode)
+  if (!raw) return '未知'
+  return _alertLabel(EVIDENCE_OBSERVATION_MODE_LABELS, raw) ?? '未知'
+}
+
+export function validationStatusLabel(value: unknown): string {
+  const raw = _alertLabelKey(value)
+  if (!raw) return '未知'
+  return _alertLabel(VALIDATION_STATUS_LABELS, raw) ?? '未知'
+}

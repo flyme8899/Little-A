@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 from app.market_time import cn_today
@@ -28,6 +29,7 @@ from app.services.sealed_state import (
     sealed_amount_decimal,
 )
 from app.strategy import monitor_rules
+from app.strategy.evidence_card import build_evidence_card
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
 from app.strategy.monitor import _alert_evidence_metadata
 
@@ -476,6 +478,76 @@ def get_options(request: Request):
         "sector_targets": sector_targets,
         "all_a_member_count": all_a_member_count,
     }
+
+
+# ── 只读信号证据卡 (evidence_card_v1) ──────────────────
+def _find_evidence_event(
+    events: list[dict],
+    *,
+    rule_id: str,
+    event_uid: str | None = None,
+    event_ts: int | None = None,
+    symbol: str | None = None,
+    source: str | None = None,
+    event_type: str | None = None,
+) -> dict | None:
+    """在既有告警里定位一条事件 (list_recent 已按 ts 倒序); 匹配不到返回 None。"""
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("rule_id") != rule_id:
+            continue
+        if event_uid and ev.get("uid") != event_uid:
+            continue
+        if event_ts is not None and ev.get("ts") != event_ts:
+            continue
+        if symbol and ev.get("symbol") != symbol:
+            continue
+        if source and ev.get("source") != source:
+            continue
+        if event_type and ev.get("type") != event_type:
+            continue
+        return ev
+    return None
+
+
+@router.get("/evidence-card")
+def get_evidence_card(
+    request: Request,
+    rule_id: str = Query(..., min_length=1),
+    event_uid: str | None = Query(None),
+    event_ts: int | None = Query(None),
+    symbol: str | None = Query(None),
+    source: str | None = Query(None),
+    event_type: str | None = Query(None, alias="type"),
+):
+    """只读信号证据卡: 读既有告警与规则, 旧记录缺失字段显式 unknown, 绝不落盘。
+
+    - ``rule_id`` 不过 ``monitor_rules.ID_RE`` → 400;
+    - 规则与关联事件都不存在 → 404 (不返回 200 + rule_id: unknown 的假卡);
+    - 仅事件存在 (规则已删除) → 200 且保留事件里的真实 rule_id。
+    """
+    from app.services import alert_store
+
+    rid = (rule_id or "").strip()
+    if not monitor_rules.ID_RE.match(rid):
+        raise HTTPException(status_code=400, detail="规则标识不合法")
+
+    data_dir = _data_dir(request)
+    rule = monitor_rules.load_one(data_dir, rid)
+    events = alert_store.list_recent(
+        data_dir, days=alert_store.MAX_DAYS, limit=alert_store.MAX_RECORDS
+    )
+    matched = _find_evidence_event(
+        events,
+        rule_id=rid,
+        event_uid=event_uid,
+        event_ts=event_ts,
+        symbol=symbol,
+        source=source,
+        event_type=event_type,
+    )
+    if rule is None and matched is None:
+        raise HTTPException(status_code=404, detail="规则与关联告警均不存在")
+    return build_evidence_card(matched, rule, now_ms=int(time.time() * 1000))
 
 
 # ── 列表 ───────────────────────────────────────────────
