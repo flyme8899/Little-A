@@ -1,0 +1,207 @@
+// @vitest-environment jsdom
+import { act, createElement, useState } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  V9_NAV_LOCAL_STORAGE_KEY,
+  V9_NAV_SESSION_PREVIEW_KEY,
+  S2_S4_FLAGS_LOCKED_OFF,
+  readV9UrlParam,
+  resolveUiV9NavEnabled,
+  safeResolveUiV9NavEnabled,
+  useUiV9WorkspaceNavFlag,
+  type KVStoreLike,
+} from './uiV9Flags'
+
+function makeMemStore(init: Record<string, string> = {}) {
+  const data: Record<string, string> = { ...init }
+  const api: KVStoreLike = {
+    getItem: (k: string) => (Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null),
+    setItem: (k: string, v: string) => { data[k] = String(v) },
+  }
+  return { api, data }
+}
+
+let host: HTMLDivElement
+let root: Root
+let store: ReturnType<typeof makeMemStore>
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.sessionStorage.clear()
+  store = makeMemStore()
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  host.remove()
+  vi.restoreAllMocks()
+  window.sessionStorage.clear()
+})
+
+function Probe({ storeProp }: { storeProp: KVStoreLike }) {
+  const { enabled, exitToClassic, enableV9 } = useUiV9WorkspaceNavFlag(storeProp)
+  const location = useLocation()
+  const navigate = useNavigate()
+  const [draft, setDraft] = useState('initial-draft')
+  return createElement(
+    'div',
+    null,
+    createElement('output', { id: 'state' }, JSON.stringify({ enabled, path: location.pathname, search: location.search, hash: location.hash, draft })),
+    createElement('input', {
+      id: 'draft-input',
+      value: draft,
+      onChange: (e: { target: { value: string } }) => setDraft(e.target.value),
+    }),
+    createElement('button', { id: 'exit', type: 'button', onClick: exitToClassic }, '切回经典导航'),
+    createElement('button', { id: 'enable', type: 'button', onClick: enableV9 }, '启用新版导航'),
+    createElement('button', { id: 'inner-nav', type: 'button', onClick: () => navigate('/stock-picker?foo=bar') }, '内部跳转'),
+  )
+}
+
+function readState() {
+  const raw = host.querySelector('#state')?.textContent ?? '{}'
+  return JSON.parse(raw) as { enabled: boolean; path: string; search: string; hash: string; draft: string }
+}
+
+async function renderAt(entry: string, storeProp: KVStoreLike = store.api) {
+  await act(async () => {
+    root.render(createElement(MemoryRouter, { initialEntries: [entry] }, createElement(Probe, { storeProp })))
+  })
+}
+
+async function clickBtn(id: string) {
+  const btn = host.querySelector<HTMLButtonElement>(`#${id}`)
+  expect(btn).not.toBeNull()
+  await act(async () => { btn!.click() })
+}
+
+describe('uiV9Flags 纯函数优先级', () => {
+  it('默认关闭，URL > 本标签页 session 预览 > localStorage 显式偏好', () => {
+    expect(resolveUiV9NavEnabled('', null, null)).toBe(false)
+    expect(resolveUiV9NavEnabled('', '0', null)).toBe(false)
+    expect(resolveUiV9NavEnabled('', '1', null)).toBe(true)
+    expect(resolveUiV9NavEnabled('', '0', '1')).toBe(true)
+    expect(resolveUiV9NavEnabled('', '1', '0')).toBe(false)
+    expect(resolveUiV9NavEnabled('?ui_v9_nav=1', '0', '0')).toBe(true)
+    expect(resolveUiV9NavEnabled('?ui_v9_nav=0', '1', '1')).toBe(false)
+    expect(resolveUiV9NavEnabled('?foo=1&ui_v9_nav=0', '1', '1')).toBe(false)
+    expect(resolveUiV9NavEnabled('?ui_v9_nav=yes', '1', null)).toBe(true)
+    expect(resolveUiV9NavEnabled('?ui_v9_nav=true', null, null)).toBe(false)
+  })
+
+  it('URL 参数解析与存储异常安全回退', () => {
+    expect(readV9UrlParam('?ui_v9_nav=1')).toBe(true)
+    expect(readV9UrlParam('?ui_v9_nav=0')).toBe(false)
+    expect(readV9UrlParam('?ui_v9_nav=2')).toBeNull()
+    const throwingStore: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    expect(safeResolveUiV9NavEnabled('', throwingStore)).toBe(false)
+    expect(safeResolveUiV9NavEnabled('?ui_v9_nav=1', throwingStore)).toBe(false)
+  })
+
+  it('S2–S4 独立开关在 S1 恒为关闭', () => {
+    expect(S2_S4_FLAGS_LOCKED_OFF).toEqual({
+      evidence_card_enabled: false,
+      etf_center_v9_enabled: false,
+      paper_plan_guard_v9_enabled: false,
+    })
+  })
+})
+
+describe('useUiV9WorkspaceNavFlag 交互与刷新不反弹', () => {
+  it('URL 临时预览只写本标签页 sessionStorage，绝不写 localStorage；内部跳转保持本标签页预览，新标签页不污染', async () => {
+    store = makeMemStore({ [V9_NAV_LOCAL_STORAGE_KEY]: '0' })
+    await renderAt('/stock-picker?foo=bar&ui_v9_nav=1#top', store.api)
+    expect(readState().enabled).toBe(true)
+    // URL 访问绝不写 localStore
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('0')
+    expect(window.sessionStorage.getItem(V9_NAV_SESSION_PREVIEW_KEY)).toBe('1')
+
+    await clickBtn('inner-nav')
+    expect(readState().enabled).toBe(true)
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('0')
+
+    // 模拟全新标签页（独立 sessionStorage 为空）：仍按本地显式偏好 '0' 回经典
+    window.sessionStorage.clear()
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderAt('/stock-picker?foo=bar', store.api)
+    expect(readState().enabled).toBe(false)
+  })
+
+  it('切回经典导航用 replace 保留路径/其它 query/锚点与业务草稿，显式关闭后刷新不反弹', async () => {
+    store = makeMemStore({ [V9_NAV_LOCAL_STORAGE_KEY]: '1' })
+    await renderAt('/stock-picker?foo=bar&baz=2&ui_v9_nav=1#top', store.api)
+    expect(readState().enabled).toBe(true)
+
+    const input = host.querySelector<HTMLInputElement>('#draft-input')!
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => {
+      nativeSetter.call(input, 'user-typed-keep')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(readState().draft).toBe('user-typed-keep')
+
+    await clickBtn('exit')
+    const st = readState()
+    expect(st.enabled).toBe(false)
+    expect(st.path).toBe('/stock-picker')
+    expect(st.hash).toBe('#top')
+    const qs = new URLSearchParams(st.search)
+    expect(qs.get('foo')).toBe('bar')
+    expect(qs.get('baz')).toBe('2')
+    expect(qs.get('ui_v9_nav')).toBeNull()
+    expect(st.draft).toBe('user-typed-keep')
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('0')
+
+    window.sessionStorage.clear()
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderAt('/stock-picker?foo=bar&baz=2', store.api)
+    expect(readState().enabled).toBe(false)
+  })
+
+  it('存储读写抛异常时稳定回经典且不崩溃', async () => {
+    const badStore: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await renderAt('/watchlist?group=g1#x', badStore)
+    expect(readState().enabled).toBe(false)
+    await clickBtn('exit')
+    expect(readState().enabled).toBe(false)
+    expect(readState().path).toBe('/watchlist')
+    expect(readState().hash).toBe('#x')
+  })
+
+  it('仅 sessionStorage 抛 SecurityError 时 ?ui_v9_nav=1 仍开启且不崩，内部跳转保持预览', async () => {
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
+    })
+    await renderAt('/stock-picker?foo=bar&ui_v9_nav=1#top')
+    expect(readState().enabled).toBe(true)
+    expect(readState().path).toBe('/stock-picker')
+    // 退出本标签预览（写 localStorage 成功但 sessionStorage 仍不可写）也不崩
+    await clickBtn('inner-nav')
+    expect(readState().enabled).toBe(true)
+  })
+
+  it('?ui_v9_nav=0 临时覆盖 localStorage=\'1\' 且不改写 localStorage 持久值', async () => {
+    store = makeMemStore({ [V9_NAV_LOCAL_STORAGE_KEY]: '1' })
+    await renderAt('/stock-picker?foo=bar&ui_v9_nav=0#top')
+    expect(readState().enabled).toBe(false)
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('1')
+
+    // 内部跳转剥掉 URL 参数后仍保持会话临时关闭，localStorage 依旧未被改写
+    await clickBtn('inner-nav')
+    expect(store.data[V9_NAV_LOCAL_STORAGE_KEY]).toBe('1')
+    expect(readState().enabled).toBe(false)
+  })
+})
