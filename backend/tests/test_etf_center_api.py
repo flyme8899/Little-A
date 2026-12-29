@@ -501,7 +501,7 @@ def test_r4_compare_no_kline_with_shares_no_500(tmp_path: Path):
     assert body["series"] == []
     assert all(item["share_change_period"] is None for item in body["summary"])
 
-def test_coverage_latest_date_from_out_of_window_for_stale_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_coverage_latest_date_from_out_of_window_for_stale_exchange(tmp_path: Path):
     days = [f"2026-01-{d:02d}" for d in range(2, 17)]
     for day in days:
         _write_kline(tmp_path, day, [{
@@ -572,3 +572,38 @@ def test_coverage_exchange_absent_whole_history_latest_none(tmp_path: Path):
     _strict(body)
     assert body["datasets"]["fund_flow/etf_shares_szse"]["latest_trade_date"] is None
     assert body["datasets"]["fund_flow/etf_shares_szse"]["covered_days"] == 0
+
+def test_coverage_out_of_window_scan_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.fund_flow import store as ff_store
+    from app.services import etf_center as svc
+
+    days = [f"2026-01-{d:02d}" for d in range(1, 11)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        ff_store.write_rows(tmp_path, "etf_shares", day, [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": 1e9, "source": "exchange",
+        }])
+    monkeypatch.setattr(svc, "_MAX_OUT_OF_WINDOW_SHARE_SCAN", 3)
+    original = ff_store.read_partition
+    out_of_window_reads = []
+    window = set(svc._kline_dates(tmp_path)[-5:])
+
+    def spy(root, kind, trade_date):
+        if kind == "etf_shares" and trade_date not in window:
+            out_of_window_reads.append(trade_date)
+        return original(root, kind, trade_date)
+
+    monkeypatch.setattr(ff_store, "read_partition", spy)
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    assert len(out_of_window_reads) <= 3
+    szse = body["datasets"]["fund_flow/etf_shares_szse"]
+    assert szse["latest_trade_date"] is None
+    assert "回看 3 日" in szse["note"] and "回看" in szse["note"]
+    assert "最新交易日" in szse["note"] and "覆盖天数" in szse["note"]
+    assert "latest_trade_date" not in szse["note"]
+    assert "latest_trade_date" not in body["datasets"]["fund_flow/etf_shares"]["note"]
