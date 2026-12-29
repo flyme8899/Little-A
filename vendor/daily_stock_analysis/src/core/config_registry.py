@@ -1240,9 +1240,9 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "TOKENHUB_SEARCH_TIMEOUT": {
         "title": "TokenHub Search Timeout",
-        "description": "TokenHub 网页搜索请求超时（秒），默认 20，允许 1-600。",
+        "description": "TokenHub 网页搜索请求超时（秒），默认 20，允许 1-600（可为小数）。",
         "category": "data_source",
-        "data_type": "integer",
+        "data_type": "number",
         "ui_control": "number",
         "is_sensitive": False,
         "is_required": False,

@@ -59,6 +59,24 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in _ENV_TRUE_VALUES
 
 
+def _valid_http_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.netloc)
+        and not parsed.username
+        and not parsed.password
+    )
+
+
+def _tokenhub_search_url(base_url: str) -> Optional[str]:
+    cleaned = ((base_url or "").strip() or _TOKENHUB_SEARCH_DEFAULT_BASE_URL).rstrip("/")
+    suffix = "/tools/search"
+    if not cleaned.endswith(suffix):
+        cleaned = cleaned + suffix
+    return cleaned if _valid_http_url(cleaned) else None
+
+
 def tokenhub_search_config() -> Dict[str, Any]:
     """Read TokenHub Web Search settings from env.
 
@@ -66,10 +84,11 @@ def tokenhub_search_config() -> Dict[str, Any]:
     ``TOKENHUB_SEARCH_ENABLED`` is true, ``TOKENHUB_SEARCH_API_KEY`` is used if set
     (comma-separated keys supported) and otherwise the shared ``TOKENHUB_API_KEY``.
     """
-    raw_keys = os.getenv("TOKENHUB_SEARCH_API_KEY") or ""
-    if not raw_keys.strip():
-        raw_keys = os.getenv("TOKENHUB_API_KEY") or ""
-    api_keys = [key.strip() for key in raw_keys.split(",") if key.strip()]
+    raw_search_keys = os.getenv("TOKENHUB_SEARCH_API_KEY") or ""
+    api_keys = [key.strip() for key in raw_search_keys.split(",") if key.strip()]
+    if not api_keys:
+        raw_shared_keys = os.getenv("TOKENHUB_API_KEY") or ""
+        api_keys = [key.strip() for key in raw_shared_keys.split(",") if key.strip()]
     base_url = (
         (os.getenv("TOKENHUB_BASE_URL") or "").strip()
         or _TOKENHUB_SEARCH_DEFAULT_BASE_URL
@@ -78,7 +97,7 @@ def tokenhub_search_config() -> Dict[str, Any]:
         timeout = float(os.getenv("TOKENHUB_SEARCH_TIMEOUT") or "20")
     except ValueError:
         timeout = 20.0
-    if not 0 < timeout <= 600:
+    if not 1 <= timeout <= 600:
         timeout = 20.0
     try:
         max_results = int(os.getenv("TOKENHUB_SEARCH_MAX_RESULTS") or "5")
@@ -1075,9 +1094,14 @@ class TokenHubSearchProvider(BaseSearchProvider):
     ):
         super().__init__(api_keys, "TokenHub")
         self._base_url = (base_url or _TOKENHUB_SEARCH_DEFAULT_BASE_URL).rstrip("/")
+        self._search_url = _tokenhub_search_url(base_url)
         self._timeout = timeout
         self._max_results_limit = max(1, int(max_results_limit))
         self._need_content = bool(need_content)
+
+    @property
+    def is_available(self) -> bool:
+        return bool(self._search_url) and bool(self._api_keys)
 
     def _record_error(self, key: str) -> None:
         with self._state_lock:
@@ -1091,6 +1115,11 @@ class TokenHubSearchProvider(BaseSearchProvider):
         if api_key:
             message = message.replace(api_key, "***")
         message = re.sub(r"Bearer\s+\S+", "Bearer ***", message, flags=re.IGNORECASE)
+        message = re.sub(
+            r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@",
+            r"\1***@",
+            message,
+        )
         return message[:200]
 
     @staticmethod
@@ -1108,7 +1137,15 @@ class TokenHubSearchProvider(BaseSearchProvider):
         max_results: int,
         days: int = 7,
     ) -> SearchResponse:
-        url = f"{self._base_url}/tools/search"
+        if not self._search_url:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="TOKENHUB_BASE_URL 无效",
+            )
+        url = self._search_url
         count = max(1, min(int(max_results or self._max_results_limit), self._max_results_limit))
         payload = {"query": query, "count": count, "need_content": self._need_content}
         headers = {
@@ -1205,10 +1242,17 @@ class TokenHubSearchProvider(BaseSearchProvider):
             if not isinstance(item, dict):
                 continue
             date_value = item.get("date")
+            summary = str(item.get("summary") or "").strip()
+            snippet = str(item.get("snippet") or "").strip()
+            content = str(item.get("content") or "").strip()
+            if self._need_content and content:
+                snippet_text = content
+            else:
+                snippet_text = summary or snippet or content
             results.append(
                 SearchResult(
                     title=str(item.get("title") or ""),
-                    snippet=str(item.get("summary") or item.get("snippet") or "")[:500],
+                    snippet=snippet_text[:500],
                     url=str(item.get("url") or ""),
                     source=self._source_name(item),
                     published_date=str(date_value) if date_value else None,
@@ -2725,11 +2769,14 @@ class SearchService:
                 max_results_limit=tokenhub_config["max_results"],
                 need_content=tokenhub_config["need_content"],
             )
-            insert_at = 1 if anspire_keys else 0
-            self._providers.insert(insert_at, tokenhub_provider)
-            logger.info(
-                f"已配置 TokenHub 搜索，共 {len(tokenhub_config['api_keys'])} 个 API Key"
-            )
+            if tokenhub_provider.is_available:
+                insert_at = 1 if anspire_keys else 0
+                self._providers.insert(insert_at, tokenhub_provider)
+                logger.info(
+                    f"已配置 TokenHub 搜索，共 {len(tokenhub_config['api_keys'])} 个 API Key"
+                )
+            else:
+                logger.warning("TOKENHUB_BASE_URL 配置无效，已跳过 TokenHub 搜索")
         elif tokenhub_config["enabled"]:
             logger.warning(
                 "已开启 TOKENHUB_SEARCH_ENABLED 但未配置 TOKENHUB_API_KEY / "

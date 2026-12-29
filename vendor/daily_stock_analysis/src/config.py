@@ -3133,9 +3133,11 @@ class Config:
         tokenhub_enabled = parse_env_bool(
             os.getenv("TOKENHUB_SEARCH_ENABLED"), default=False
         )
-        tokenhub_keys = (
-            os.getenv("TOKENHUB_SEARCH_API_KEY") or os.getenv("TOKENHUB_API_KEY") or ""
-        ).strip()
+        raw_search_keys = os.getenv("TOKENHUB_SEARCH_API_KEY") or ""
+        tokenhub_keys = [key.strip() for key in raw_search_keys.split(",") if key.strip()]
+        if not tokenhub_keys:
+            raw_shared_keys = os.getenv("TOKENHUB_API_KEY") or ""
+            tokenhub_keys = [key.strip() for key in raw_shared_keys.split(",") if key.strip()]
         return bool(
             self.anspire_api_keys
             or self.bocha_api_keys

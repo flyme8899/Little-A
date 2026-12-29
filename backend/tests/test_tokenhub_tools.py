@@ -141,6 +141,28 @@ def test_fetch_ai_provider_reuses_ai_base_and_key(clean_fetch_env, monkeypatch):
     assert call["headers"]["Authorization"] == "Bearer sk-ai-secret-abcdef"
 
 
+def test_fetch_ai_provider_reads_saved_secrets_config(clean_fetch_env, monkeypatch):
+    from app import secrets_store
+
+    secrets_store.save(
+        {
+            "ai_base_url": "https://saved-ai.example/v1",
+            "ai_api_key": "sk-saved-ai-secret-654321",
+        }
+    )
+    monkeypatch.delenv("AI_BASE_URL", raising=False)
+    monkeypatch.delenv("AI_API_KEY", raising=False)
+    monkeypatch.setenv("ETF_FLOW_FETCH_PROVIDER", "ai")
+    monkeypatch.setenv("ETF_FLOW_FETCH_FALLBACK", "true")
+    assert mp_fetch.ai_base_url() == "https://saved-ai.example/v1"
+    assert mp_fetch.ai_api_key() == "sk-saved-ai-secret-654321"
+    client = FetchClient([Resp(_fixture("deepseek_fetch_table.json"))])
+    fetch_article(_LONG, client, data_dir=clean_fetch_env)
+    call = client.calls[0]
+    assert call["url"] == "https://saved-ai.example/v1/tools/fetch"
+    assert call["headers"]["Authorization"] == "Bearer sk-saved-ai-secret-654321"
+
+
 def test_fetch_explicit_url_and_key_override_provider(clean_fetch_env, monkeypatch):
     monkeypatch.setenv("TOKENHUB_API_KEY", "sk-tokenhub-secret-123456")
     monkeypatch.setenv("ETF_FLOW_FETCH_PROVIDER", "tokenhub")
@@ -188,16 +210,39 @@ def test_fetch_tokenhub_timeout_5xx_4xx_and_redaction(
     four_xx = FetchClient(
         [Resp({"error": "bad key sk-tokenhub-secret-987654"}, status=401)]
     )
-    with pytest.raises(FetchFallbackError, match="401"):
+    with pytest.raises(FetchFallbackError, match="TokenHub fetch http 401"):
         fetch_article(_LONG, four_xx, data_dir=clean_fetch_env)
     assert len(four_xx.calls) == 1
     assert "sk-tokenhub-secret-987654" not in caplog.text
+    assert "TokenHub fetch" in caplog.text
+    assert "DeepSeek fetch" not in caplog.text
 
 
 def test_fetch_requires_provider_key_message(clean_fetch_env, monkeypatch):
     monkeypatch.setenv("ETF_FLOW_FETCH_PROVIDER", "tokenhub")
     with pytest.raises(FetchFallbackError, match="TOKENHUB_API_KEY"):
         fetch_article(_LONG, FetchClient([]), data_dir=clean_fetch_env)
+
+
+def test_fallback_ready_validates_provider_and_url(clean_fetch_env, monkeypatch):
+    from app.api.settings import get_settings
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-legacy-123456")
+    monkeypatch.setenv("ETF_FLOW_FETCH_FALLBACK", "true")
+    assert mp_fetch.fallback_ready() is True
+
+    monkeypatch.setenv("ETF_FLOW_FETCH_PROVIDER", "bogus")
+    assert mp_fetch.fallback_ready() is False
+    assert get_settings()["web_tools"]["fetch_ready"] is False
+
+    monkeypatch.setenv("ETF_FLOW_FETCH_PROVIDER", "tokenhub")
+    monkeypatch.setenv("TOKENHUB_API_KEY", "sk-tokenhub-secret-123456")
+    assert mp_fetch.fallback_ready() is True
+    monkeypatch.setenv("ETF_FLOW_FETCH_URL", "ftp://bad.example/fetch")
+    assert mp_fetch.fallback_ready() is False
+    assert get_settings()["web_tools"]["fetch_ready"] is False
+    monkeypatch.setenv("ETF_FLOW_FETCH_URL", "https://custom.fetch.example/v1/fetch")
+    assert mp_fetch.fallback_ready() is True
 
 
 def test_fetch_redaction_covers_all_credentials(clean_fetch_env, monkeypatch):
@@ -233,6 +278,8 @@ def test_tokenhub_search_config_defaults_and_bounds(clean_fetch_env, monkeypatch
     assert mp_fetch.tokenhub_search_api_key() == "sk-tokenhub-shared-111111"
     monkeypatch.setenv("TOKENHUB_SEARCH_API_KEY", "sk-tokenhub-search-222222")
     assert mp_fetch.tokenhub_search_api_key() == "sk-tokenhub-search-222222"
+    monkeypatch.setenv("TOKENHUB_SEARCH_API_KEY", " , ")
+    assert mp_fetch.tokenhub_search_api_key() == "sk-tokenhub-shared-111111"
 
     monkeypatch.setenv("TOKENHUB_SEARCH_ENABLED", "true")
     monkeypatch.setenv("TOKENHUB_SEARCH_NEED_CONTENT", "1")
@@ -246,6 +293,8 @@ def test_tokenhub_search_config_defaults_and_bounds(clean_fetch_env, monkeypatch
     monkeypatch.setenv("TOKENHUB_SEARCH_MAX_RESULTS", "0")
     assert mp_fetch.tokenhub_search_timeout() == 12.5
     assert mp_fetch.tokenhub_search_max_results() == 1
+    monkeypatch.setenv("TOKENHUB_SEARCH_TIMEOUT", "0.5")
+    assert mp_fetch.tokenhub_search_timeout() == 20.0
 
 
 def test_settings_web_tools_status_is_masked(clean_fetch_env, monkeypatch):
@@ -396,6 +445,12 @@ def test_tokenhub_search_config_parsing(vendor_search, monkeypatch):
     assert config["timeout"] == 12.5
     assert config["max_results"] == 1
     assert config["base_url"] == "https://tokenhub.example/v2"
+    monkeypatch.setenv("TOKENHUB_SEARCH_API_KEY", " , ")
+    monkeypatch.setenv("TOKENHUB_API_KEY", "shared-1, shared-2")
+    monkeypatch.setenv("TOKENHUB_SEARCH_TIMEOUT", "0.5")
+    config = vendor_search.tokenhub_search_config()
+    assert config["api_keys"] == ["shared-1", "shared-2"]
+    assert config["timeout"] == 20.0
 
 
 def test_tokenhub_search_provider_parses_results_and_request(
@@ -531,6 +586,103 @@ def test_tokenhub_search_empty_results_and_errors(vendor_search, monkeypatch, ca
     assert key[:8] not in caplog.text
 
 
+def test_tokenhub_search_need_content_and_content_fallback(vendor_search, monkeypatch):
+    key = "sk-tokenhub-search-secret-0002"
+    monkeypatch.setenv("TOKENHUB_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("TOKENHUB_API_KEY", key)
+    base_url = "https://tokenhub.example/v1"
+    monkeypatch.setenv("TOKENHUB_BASE_URL", base_url)
+    payload = {
+        "type": "text",
+        "results": [
+            {
+                "title": "有摘要也有正文",
+                "url": "https://example.test/1",
+                "site_name": "证券时报",
+                "summary": "摘要",
+                "snippet": "片段",
+                "content": "正文内容" * 200,
+            },
+            {
+                "title": "仅正文",
+                "url": "https://example.test/2",
+                "summary": "",
+                "snippet": "",
+                "content": "回退正文",
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        vendor_search.requests, "post", lambda *a, **k: _SearchResp(payload)
+    )
+    monkeypatch.setenv("TOKENHUB_SEARCH_NEED_CONTENT", "true")
+    provider_on = vendor_search.TokenHubSearchProvider(
+        ["key"], base_url=base_url, need_content=True
+    )
+    response_on = provider_on.search("query", max_results=2)
+    assert response_on.success is True
+    assert response_on.results[0].snippet.startswith("正文内容")
+    assert len(response_on.results[0].snippet) == 500
+    assert "摘要" not in response_on.results[0].snippet
+
+    provider_off = vendor_search.TokenHubSearchProvider(
+        ["key"], base_url=base_url, need_content=False
+    )
+    response_off = provider_off.search("query", max_results=2)
+    assert response_off.success is True
+    assert response_off.results[0].snippet == "摘要"
+    assert response_off.results[1].snippet == "回退正文"
+
+
+def test_tokenhub_search_url_validation_dedupe_and_userinfo_redaction(
+    vendor_search, monkeypatch
+):
+    monkeypatch.setenv("TOKENHUB_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("TOKENHUB_API_KEY", "tokenhub-key")
+    calls: list[str] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(url)
+        return _SearchResp({"type": "text", "results": []})
+
+    monkeypatch.setattr(vendor_search.requests, "post", fake_post)
+    monkeypatch.setenv("TOKENHUB_BASE_URL", "https://tokenhub.example/v1/tools/search/")
+    provider = vendor_search.TokenHubSearchProvider(
+        ["tokenhub-key"], base_url="https://tokenhub.example/v1/tools/search/"
+    )
+    assert provider.is_available is True
+    assert provider._search_url == "https://tokenhub.example/v1/tools/search"
+    result = provider.search("q", max_results=1)
+    assert result.success is True
+    assert calls == ["https://tokenhub.example/v1/tools/search"]
+
+    for bad_url in (
+        "ftp://tokenhub.example/v1",
+        "https://alice:secret@tokenhub.example/v1",
+        "not-a-url",
+    ):
+        monkeypatch.setenv("TOKENHUB_BASE_URL", bad_url)
+        bad = vendor_search.TokenHubSearchProvider(["tokenhub-key"], base_url=bad_url)
+        assert bad.is_available is False
+        monkeypatch.setattr(
+            vendor_search.requests,
+            "post",
+            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not call")),
+        )
+        no_call = bad.search("q", max_results=1)
+        assert no_call.success is False
+        assert no_call.error_message == "TOKENHUB_BASE_URL 无效"
+        service = vendor_search.SearchService(bocha_keys=["bocha-key"])
+        assert [p.name for p in service._providers] == ["Bocha"]
+
+    safe = vendor_search.TokenHubSearchProvider._safe_error(
+        "proxy http://alice:secret@host.example/x failed", "tokenhub-key"
+    )
+    assert "alice" not in safe
+    assert "secret" not in safe
+    assert "http://***@host.example/x" in safe
+
+
 def test_tokenhub_priority_and_default_off(vendor_search, monkeypatch):
     default_service = vendor_search.SearchService(
         bocha_keys=["bocha-key"], anspire_keys=["anspire-key"]
@@ -625,6 +777,12 @@ def test_dsa_config_and_registry_cover_tokenhub(monkeypatch):
     assert capability() is False
     monkeypatch.setenv("TOKENHUB_SEARCH_ENABLED", "true")
     assert capability() is False
+    monkeypatch.setenv("TOKENHUB_API_KEY", " , ")
+    assert capability() is False
+    monkeypatch.setenv("TOKENHUB_SEARCH_API_KEY", "   ")
+    monkeypatch.setenv("TOKENHUB_API_KEY", "  ")
+    assert capability() is False
+    monkeypatch.setenv("TOKENHUB_SEARCH_API_KEY", " , ")
     monkeypatch.setenv("TOKENHUB_API_KEY", "tokenhub-key")
     assert capability() is True
     monkeypatch.setenv("TOKENHUB_SEARCH_ENABLED", "false")
@@ -647,6 +805,10 @@ def test_dsa_config_and_registry_cover_tokenhub(monkeypatch):
         field = registry.get_field_definition(key)
         assert field["is_sensitive"] is False
         assert field["is_editable"] is True
+    timeout_field = registry.get_field_definition("TOKENHUB_SEARCH_TIMEOUT")
+    assert timeout_field["data_type"] == "number"
+    assert timeout_field["ui_control"] == "number"
+    assert timeout_field["validation"] == {"min": 1, "max": 600}
     schema_keys = {
         field["key"]
         for category in registry.build_schema_response()["categories"]

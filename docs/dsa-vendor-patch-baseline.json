@@ -85,7 +85,7 @@
     },
     {
       "path": "src/config.py",
-      "sha256_lf": "755b06262108a31e30539d1f26f58391d5abd16ce890070369aa188a58e7e9b6",
+      "sha256_lf": "cc2a772c8f14c3b5f2c9047a60f8cc08681054dd922728ff9c639c144bc7bb11",
       "purpose": "Local config keys including DSA_REVIEW_DINGTALK_WEBHOOK_URL"
     },
     {
@@ -95,7 +95,7 @@
     },
     {
       "path": "src/core/config_registry.py",
-      "sha256_lf": "6fcbf43672ecc0e334dc029c2a37722f8e24f1730e0973564d2f8670bbfd4d67",
+      "sha256_lf": "fec161452d42f564655d8bff41c6db5271f00e2c4e80adcc1a61acc232369a72",
       "purpose": "Registry entries for local config fields"
     },
     {
@@ -120,7 +120,7 @@
     },
     {
       "path": "src/search_service.py",
-      "sha256_lf": "82cc0eb1af20c53e2bb1a8362fbce50d09ab1ff0f73fd1455a163796c6c36661",
+      "sha256_lf": "cc08d051ac102e90cf2016d778b854829a3c920c7abc155b6972b11006b39c74",
       "purpose": "TokenHub Web Search provider (env-configurable, default off, priority after Anspire)"
     },
     {

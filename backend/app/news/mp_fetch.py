@@ -125,9 +125,12 @@ def ai_base_url() -> str:
     raw = os.environ.get("AI_BASE_URL")
     if raw is not None and raw.strip():
         return raw.strip()
-    return str(getattr(settings, "ai_base_url", "") or "").strip() or (
-        "https://api.deepseek.com/v1"
-    )
+    from app import secrets_store
+
+    saved = str(
+        secrets_store.get_ai_config("ai_base_url", settings.ai_base_url) or ""
+    ).strip()
+    return saved or "https://api.deepseek.com/v1"
 
 
 def fetch_provider() -> str:
@@ -186,6 +189,17 @@ def fetch_api_key() -> str:
     return ""
 
 
+def fetch_label() -> str:
+    provider = fetch_provider()
+    if provider == "deepseek":
+        return "DeepSeek fetch"
+    if provider == "tokenhub":
+        return "TokenHub fetch"
+    if provider == "ai":
+        return "AI fetch"
+    return "Web fetch"
+
+
 def redaction_secrets() -> tuple[str, ...]:
     """可能出现在报错里的全部密钥，供对外报错统一替换成 ***。"""
     values = (
@@ -202,7 +216,13 @@ def redaction_secrets() -> tuple[str, ...]:
 
 
 def fallback_ready() -> bool:
-    return fallback_enabled() and bool(fetch_api_key())
+    if not fallback_enabled() or fetch_provider() not in FETCH_PROVIDERS:
+        return False
+    try:
+        fetch_url()
+    except FetchFallbackError:
+        return False
+    return bool(fetch_api_key())
 
 
 def _env_bool_or_setting(name: str, attr: str) -> bool:
@@ -212,7 +232,8 @@ def _env_bool_or_setting(name: str, attr: str) -> bool:
 
 def tokenhub_search_api_key() -> str:
     raw = _env_or_setting("TOKENHUB_SEARCH_API_KEY", "tokenhub_search_api_key")
-    return raw or tokenhub_api_key()
+    keys = [key.strip() for key in raw.split(",") if key.strip()]
+    return keys[0] if keys else tokenhub_api_key()
 
 
 def tokenhub_search_enabled() -> bool:
@@ -225,7 +246,7 @@ def tokenhub_search_timeout() -> float:
         value = float(raw)
     except (TypeError, ValueError):
         value = 20.0
-    return value if 0 < value <= 600 else 20.0
+    return value if 1 <= value <= 600 else 20.0
 
 
 def tokenhub_search_max_results() -> int:
@@ -345,7 +366,8 @@ def fetch_article(url: str, client=None, *, data_dir: Path | None = None) -> dic
         raise FetchFallbackError("微信文章地址无效")
     own = client is None
     client = client or httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False)
-    last = "DeepSeek fetch 失败"
+    label = fetch_label()
+    last = f"{label} 失败"
     try:
         for attempt in range(FETCH_RETRIES + 1):
             # 临时链没有另一种 __biz 写法。重试仍用同一条签名地址。
@@ -360,26 +382,26 @@ def fetch_article(url: str, client=None, *, data_dir: Path | None = None) -> dic
                 )
                 status = int(getattr(response, "status_code", 200) or 200)
                 if status >= 400:
-                    last = f"DeepSeek fetch http {status}"
+                    last = f"{label} http {status}"
                     if status < 500:
                         break
                     continue
                 payload = response.json()
             except httpx.TimeoutException:
-                last = "DeepSeek fetch 超时"
+                last = f"{label} 超时"
                 continue
             except httpx.HTTPError:
-                last = "DeepSeek fetch 连接失败"
+                last = f"{label} 连接失败"
                 continue
             except (ValueError, TypeError):
-                last = "DeepSeek fetch 返回不是 JSON"
+                last = f"{label} 返回不是 JSON"
                 continue
             if not isinstance(payload, dict):
-                last = "DeepSeek fetch 返回格式不对"
+                last = f"{label} 返回格式不对"
                 continue
             content = unescape_markdown(str(payload.get("content") or ""))
             if len(content) < MIN_CONTENT_CHARS:
-                last = "DeepSeek fetch 正文过短"
+                last = f"{label} 正文过短"
                 continue
             _count(data_dir, "ok")
             return {
@@ -390,7 +412,7 @@ def fetch_article(url: str, client=None, *, data_dir: Path | None = None) -> dic
         if own:
             client.close()
     _count(data_dir, "failed")
-    logger.warning("ETF领航者 DeepSeek fetch 兜底失败: %s", last)
+    logger.warning("ETF领航者 %s 兜底失败: %s", label, last)
     raise FetchFallbackError(last)
 
 
@@ -607,10 +629,11 @@ def _count(data_dir: Path | None, field: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     except OSError:
-        logger.warning("DeepSeek fetch 用量写不进去")
+        logger.warning("Web fetch 用量写不进去")
     if field == "requests":
         logger.info(
-            "ETF领航者 DeepSeek fetch 请求：今日第 %s 次，累计 %s 次",
+            "ETF领航者 %s 请求：今日第 %s 次，累计 %s 次",
+            fetch_label(),
             day[field],
             total[field],
         )
