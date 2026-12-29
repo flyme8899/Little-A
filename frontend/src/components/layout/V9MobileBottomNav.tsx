@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { LayoutDashboard, Coins, Crosshair, Radar, LayoutGrid, X, CornerUpLeft } from 'lucide-react'
-import { getS1VisibleNavTree } from '@/lib/uiV9WorkspaceMap'
+import { ETF_CENTER_V9_NAV_ITEM, getS1VisibleNavTree, type V9SubNavItem } from '@/lib/uiV9WorkspaceMap'
+import { resolveEtfCenterEnabled, ETF_CENTER_LOCAL_STORAGE_KEY, ETF_CENTER_SESSION_PREVIEW_KEY, UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { cn } from '@/lib/cn'
 
 export interface V9MobileBottomNavProps {
@@ -30,7 +31,21 @@ export function V9MobileBottomNav({ onExitToClassic, onNavigate, onBeforeOpenMor
   const location = useLocation()
   const [moreOpen, setMoreOpen] = useState(false)
   const activeKey = activeMobileBottomSlot(location.pathname)
-  const tree = getS1VisibleNavTree()
+  const baseTree = getS1VisibleNavTree()
+  const localStore = useContext(UiV9LocalStoreContext)
+  let localPref: string | null = null
+  let sessionPreview: string | null = null
+  try { localPref = localStore ? localStore.getItem(ETF_CENTER_LOCAL_STORAGE_KEY) : null } catch { localPref = null }
+  try { sessionPreview = window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY) } catch { sessionPreview = null }
+  const etfOn = resolveEtfCenterEnabled(location.search, localPref, sessionPreview)
+  const tree = etfOn
+    ? {
+        ...baseTree,
+        workspaces: baseTree.workspaces.map(w => w.workspaceIndex === 6
+          ? { ...w, children: [...w.children, ETF_CENTER_V9_NAV_ITEM as V9SubNavItem] }
+          : w),
+      }
+    : baseTree
 
   useEffect(() => {
     if (!moreOpen) return

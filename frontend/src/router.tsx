@@ -39,6 +39,7 @@ const Regime = lazy(() => import('./pages/Regime').then(m => ({ default: m.Regim
 const HotEvents = lazy(() => import('./pages/HotEvents').then(m => ({ default: m.HotEvents })))
 const ThemeBoard = lazy(() => import('./pages/ThemeBoard').then(m => ({ default: m.ThemeBoard })))
 const FundFlow = lazy(() => import('./pages/FundFlow').then(m => ({ default: m.FundFlow })))
+const EtfCenterPage = lazy(() => import('./pages/etf/EtfCenterPage').then(m => ({ default: m.EtfCenterPage })))
 const AbnormalMoves = lazy(() => import('./pages/AbnormalMoves').then(m => ({ default: m.AbnormalMoves })))
 const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
 const Help = lazy(() => import('./pages/Help').then(m => ({ default: m.Help })))
@@ -73,6 +74,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/hot-events',
   '/theme-board',
   '/fund-flow',
+  '/etf',
   '/abnormal',
   '/branding',
   '/settings',
@@ -197,6 +199,7 @@ export const router = createBrowserRouter([
       { path: 'hot-events', element: <HotEvents /> },
       { path: 'theme-board', element: <ThemeBoard /> },
       { path: 'fund-flow', element: <FundFlow /> },
+      { path: 'etf', element: <EtfCenterPage /> },
       { path: 'abnormal', element: <AbnormalMoves /> },
       { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },

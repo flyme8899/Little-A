@@ -72,7 +72,7 @@ import { formatDocumentTitle, resolveAppBrand } from '@/lib/brand'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
 import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
-import { useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
+import { UiV9LocalStoreContext, useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
 import { V9WorkspaceNav } from '@/components/layout/V9WorkspaceNav'
 import { V9MobileBottomNav } from '@/components/layout/V9MobileBottomNav'
 import { useIsDesktop } from '@/lib/useMediaQuery'
@@ -662,6 +662,7 @@ export function Layout() {
   }
 
   return (
+    <UiV9LocalStoreContext.Provider value={uiV9LocalStore}>
     <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
     <div
       className="h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth"
@@ -785,6 +786,7 @@ export function Layout() {
               collapsed={railMode}
               onNavigate={() => setDrawerOpen(false)}
               onExitToClassic={exitV9ToClassic}
+              etfLocalStore={uiV9LocalStore}
             />
           ) : (
             visibleNavItems.map(({ to, label, icon: Icon, badge, accessory: Accessory }) => {
@@ -1174,5 +1176,6 @@ export function Layout() {
       )}
     </div>
     </EvidenceFlagStoreContext.Provider>
+    </UiV9LocalStoreContext.Provider>
   )
 }

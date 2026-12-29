@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { ChevronDown, ChevronRight, LayoutGrid, X, CornerUpLeft } from 'lucide-react'
 import {
+  ETF_CENTER_V9_NAV_ITEM,
   getS1VisibleNavTree,
   isV9ItemTargetActive,
   type V9SubNavItem,
 } from '@/lib/uiV9WorkspaceMap'
+import { useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
 import { cn } from '@/lib/cn'
 
 export interface V9WorkspaceNavProps {
@@ -14,9 +16,27 @@ export interface V9WorkspaceNavProps {
   onExitToClassic: () => void
 }
 
-export function V9WorkspaceNav({ collapsed = false, onNavigate, onExitToClassic }: V9WorkspaceNavProps) {
+export function V9WorkspaceNav({
+  collapsed = false,
+  onNavigate,
+  onExitToClassic,
+  etfLocalStore,
+}: V9WorkspaceNavProps & { etfLocalStore?: KVStoreLike | null }) {
   const location = useLocation()
-  const tree = getS1VisibleNavTree()
+  const baseTree = useMemo(() => getS1VisibleNavTree(), [])
+  const etfFlag = useEtfCenterFlag(etfLocalStore ?? null)
+  // OFF（默认）保持 S1 严格 2 入口；ON 在 ETF 工作区追加「ETF 中心（盘后日频）」/etf 入口
+  const tree = useMemo(() => {
+    if (!etfFlag.enabled) return baseTree
+    const groups = baseTree.groups.map(g => ({
+      ...g,
+      workspaces: g.workspaces.map(w => w.workspaceIndex === 6
+        ? { ...w, children: [...w.children, { ...ETF_CENTER_V9_NAV_ITEM, mergedFromLabels: [...ETF_CENTER_V9_NAV_ITEM.mergedFromLabels] }] }
+        : w),
+    }))
+    const workspaces = groups.flatMap(g => g.workspaces)
+    return { groups, workspaces, allChildren: workspaces.flatMap(w => w.children) }
+  }, [baseTree, etfFlag.enabled])
   const [expanded, setExpanded] = useState<Record<number, boolean>>(() =>
     Object.fromEntries(tree.workspaces.map(w => [w.workspaceIndex, true])),
   )
@@ -114,6 +134,21 @@ export function V9WorkspaceNav({ collapsed = false, onNavigate, onExitToClassic 
                   {isOpen && (
                     <div id={`v9-ws-children-${ws.workspaceIndex}`} className="space-y-0.5">
                       {ws.children.map(c => renderChild(c))}
+                    </div>
+                  )}
+                  {ws.workspaceIndex === 6 && !collapsed && (
+                    <div className="mt-1 space-y-1 border-t border-border/40 pt-1.5 pl-2">
+                      <button
+                        type="button"
+                        data-testid="etf-center-persist-toggle"
+                        onClick={() => (etfFlag.enabled ? etfFlag.disableEtfCenter() : etfFlag.enableEtfCenter())}
+                        className="min-h-[32px] rounded border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
+                      >
+                        {etfFlag.enabled ? '关闭 ETF 中心（日频）' : '开启 ETF 中心（日频）'}
+                      </button>
+                      {etfFlag.localStorageUnavailable && (
+                        <p className="text-[10px] text-warning">当前仅本标签页生效（本地存储不可用）</p>
+                      )}
                     </div>
                   )}
                 </div>

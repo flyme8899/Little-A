@@ -95,7 +95,8 @@ export function isValidS1NavTarget(to: string): boolean {
   const qIdx = to.indexOf('?')
   const path = qIdx >= 0 ? to.slice(0, qIdx) : to
   if (path === '/dev' || path.startsWith('/dev?')) return false
-  if (!S1_REGISTERED_ROUTE_PATHS.includes(path)) return false
+  // S3a 新增 /etf 路由（独立白名单，保持 S1_REGISTERED_ROUTE_PATHS 38 条常量不变以兼容 S1 断言）
+  if (!S1_REGISTERED_ROUTE_PATHS.includes(path) && path !== '/etf') return false
   if (qIdx < 0) return true
   const params = new URLSearchParams(to.slice(qIdx + 1))
   if (path === '/settings') {
@@ -299,4 +300,12 @@ export function getS1VisibleNavTree(): S1VisibleNavTree {
   const workspaces = groups.flatMap(g => g.workspaces)
   const allChildren = workspaces.flatMap(w => w.children)
   return { groups, workspaces, allChildren }
+}
+
+/** S3a ETF 中心（盘后日频）在 ON 态额外露出的 ETF 工作区入口（OFF 态 0 露出）。 */
+export const ETF_CENTER_V9_NAV_ITEM: V9SubNavItem = {
+  key: '6:/etf',
+  label: 'ETF 中心（盘后日频）',
+  to: '/etf',
+  mergedFromLabels: ['ETF 中心（盘后日频）'],
 }

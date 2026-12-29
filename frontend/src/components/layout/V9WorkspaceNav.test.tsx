@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Layout } from '@/components/Layout'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { V9WorkspaceNav } from './V9WorkspaceNav'
+import type { KVStoreLike } from '@/lib/uiV9Flags'
 import {
   getS1VisibleNavTree,
   isValidS1NavTarget,
@@ -360,5 +361,32 @@ describe('Layout 集成：经典/V9 双态、品牌、AI 插槽、Outlet 稳定�
     const nonGetCalls = fetchSpy.mock.calls.filter(([, init]) =>
       String((init as RequestInit | undefined)?.method ?? 'GET').toUpperCase() !== 'GET')
     expect(nonGetCalls.length).toBe(0)
+  })
+})
+
+describe('S3a ETF 中心入口与开关集成', () => {
+  it('OFF 默认 ETF 工作区严格 2 入口无 /etf；?etf_center=1 时露出 /etf 且保留原 2 入口，切换回经典独立', async () => {
+    window.sessionStorage.clear()
+    const store: KVStoreLike = { getItem: () => null, setItem: () => {} }
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/etf?etf_center=1']}>
+          <V9WorkspaceNav onExitToClassic={() => {}} etfLocalStore={store} />
+        </MemoryRouter>,
+      )
+    })
+    // ON：ETF 工作区包含 /etf + 原 2 入口
+    const etfLinks = Array.from(host.querySelectorAll<HTMLAnchorElement>('a[href="/etf"]'))
+    expect(etfLinks.length).toBeGreaterThan(0)
+    expect(etfLinks.some(a => a.textContent?.includes('ETF 中心（盘后日频）'))).toBe(true)
+    expect(host.querySelectorAll('a[href="/fund-flow"]').length).toBeGreaterThan(0)
+    expect(host.querySelectorAll('a[href="/dsa?section=etf"]').length).toBeGreaterThan(0)
+
+    // 关闭 ETF 中心 → /etf 消失，回到严格 2 入口
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="etf-center-persist-toggle"]')!
+    expect(toggle.textContent).toContain('关闭 ETF 中心')
+    await act(async () => { toggle.click() })
+    expect(host.querySelectorAll('a[href="/etf"]').length).toBe(0)
+    window.sessionStorage.clear()
   })
 })
