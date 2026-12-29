@@ -25,7 +25,9 @@ import { cnSignal } from '@/lib/signals'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { SignalPicker } from '@/components/screener/SignalPicker'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
-import { startBacktest, stopBacktest, tryReconnect, useBacktestTask } from '@/lib/backtestTask'
+import { getReconnectShareAsofMode, startBacktest, stopBacktest, tryReconnect, useBacktestTask } from '@/lib/backtestTask'
+import type { ShareAsofMode } from '@/lib/api'
+import { ShareAsofModeSelect } from './components/paramSweep'
 import { useDataStatus, useCapabilities } from '@/lib/useSharedQueries'
 import { EmptyState } from '@/components/EmptyState'
 import { WarmupBadge } from '@/components/WarmupBadge'
@@ -1066,6 +1068,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const [simMode, setSimMode] = useState<'position' | 'full'>(saved?.mode ?? 'position')
   const [holdingDays, setHoldingDays] = useState(saved?.holdingDays ?? '5')
   const [highGranularity, setHighGranularity] = useState(saved?.minuteFill ?? false)
+  const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>(saved?.shareAsofMode === 'strict_pit' ? 'strict_pit' : 'display_compat')
+  // P3-N1 记录当前/最近一次发起回测的真实运行口径，落盘时只写它而非之后用户切到的下拉框值
+  const runShareAsofModeRef = useRef<ShareAsofMode>(saved?.shareAsofMode === 'strict_pit' ? 'strict_pit' : 'display_compat')
   // 市场环境过滤(空=不过滤)
   const [regimeStates, setRegimeStates] = useState<string[]>(saved?.regimeStates ?? [])
   const [regimeMinScore, setRegimeMinScore] = useState<number | ''>(saved?.regimeMinScore ?? '')
@@ -1133,6 +1138,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     if (cfg.mode === 'position' || cfg.mode === 'full') setSimMode(cfg.mode)
     if (cfg.holding_days != null) setHoldingDays(String(cfg.holding_days))
     if (cfg.minute_fill != null) setHighGranularity(Boolean(cfg.minute_fill))
+    // 加载旧候选无 share_asof_mode 时无条件复位回默认 display_compat，防误用 strict_pit 跑旧方案
+    setShareAsofMode(cfg.share_asof_mode === 'strict_pit' ? 'strict_pit' : 'display_compat')
     if (cfg.params && typeof cfg.params === 'object') setStrategyParams(cfg.params)
     if (cfg.overrides && typeof cfg.overrides === 'object') setOverrides(cfg.overrides)
     const rf = cfg.regime_filter
@@ -1260,7 +1267,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
 
   // 刷新页面后: 从 localStorage 恢复未完成的回测任务
   useEffect(() => {
-    tryReconnect()
+    if (tryReconnect()) {
+      const reconnMode = getReconnectShareAsofMode()
+      runShareAsofModeRef.current = reconnMode
+      setShareAsofMode(reconnMode)
+    }
   }, [])
 
   useEffect(() => {
@@ -1312,6 +1323,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         mode: simMode,
         holdingDays,
         minuteFill: isMinuteStrategy ? false : highGranularity,
+        shareAsofMode: runShareAsofModeRef.current,
         regimeStates,
         regimeMinScore,
         params: strategyParams,
@@ -1436,6 +1448,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       // 叠加: 子策略 >=2 才发; strategy_id 传占位 (服务端会覆盖成同一个值),
       // merge_mode 由用户切换决定 (默认 intersect), 权重均等。
       if (!overlayReady) return
+      runShareAsofModeRef.current = shareAsofMode
       startBacktest({
         strategy_id: EPHEMERAL_OVERLAY_STRATEGY_ID,
         overlay_children: overlayChildren,
@@ -1461,6 +1474,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         mode: simMode,
         holding_days: Number(holdingDays) || 5,
         minute_fill: highGranularity,
+        share_asof_mode: shareAsofMode,
       })
       return
     }
@@ -1468,6 +1482,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     const requestOverrides = detail
       ? normalizeStrategyOverrides(detail, overrides)
       : overrides
+    runShareAsofModeRef.current = shareAsofMode
     startBacktest({
       strategy_id: selectedStrategy,
       asset_type: assetType,
@@ -1491,6 +1506,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       mode: simMode,
       holding_days: Number(holdingDays) || 5,
       minute_fill: isMinuteStrategy ? false : highGranularity,
+      share_asof_mode: shareAsofMode,
       regime_filter: regimeStates.length > 0 || regimeMinScore !== ''
         ? {
             ...(regimeStates.length > 0 ? { states: regimeStates } : {}),
@@ -2375,6 +2391,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
           <span className="font-medium text-foreground">全量模拟</span>：每日将策略选出的全部候选独立买入，不受资金/最大持仓数限制；每一笔仍按策略卖点、止损、移动止盈/止损和最长持仓执行，用于评估策略本身的选股 + 交易规则质量。
         </div>
         )}
+
+        <ShareAsofModeSelect value={shareAsofMode} onChange={setShareAsofMode} />
 
         {backtestDataUnavailable && (
           <div className="flex items-start gap-1.5 rounded-btn border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] leading-4 text-danger">

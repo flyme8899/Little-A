@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Play, Square, TrendingDown } from 'lucide-react'
-import { api, type StrategyDetail } from '@/lib/api'
+import { api, type ShareAsofMode, type StrategyDetail } from '@/lib/api'
 import { fmtPct } from '@/lib/format'
 import { EmptyState } from '@/components/EmptyState'
 import { DatePicker } from '@/components/DatePicker'
@@ -10,6 +10,7 @@ import {
   stopWalkForward,
   clearWalkForward,
   tryReconnectWalkForward,
+  getReconnectWalkForwardShareAsofMode,
   useWalkForwardTask,
 } from '@/lib/walkforwardTask'
 import { buildDefaultOverrides } from '@/lib/strategyOverrides'
@@ -21,6 +22,7 @@ import {
   StrategySelect,
   SweepParamList,
   CombosHint,
+  ShareAsofModeSelect,
 } from './components/paramSweep'
 
 const TODAY = new Date().toISOString().slice(0, 10)
@@ -82,12 +84,13 @@ export function StrategyWalkForward() {
   const [start, setStart] = useState(THREE_YEARS_AGO)
   const [end, setEnd] = useState(TODAY)
   const [mode, setMode] = useState<'position' | 'full'>('position')
+  const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>('display_compat')
   const [trainDays, setTrainDays] = useState('252')
   const [testDays, setTestDays] = useState('63')
   const [stepDays, setStepDays] = useState('63')
 
   useEffect(() => {
-    tryReconnectWalkForward()
+    if (tryReconnectWalkForward()) setShareAsofMode(getReconnectWalkForwardShareAsofMode())
   }, [])
 
   const canRun = sweep.strategyId && sweep.combos > 0 && sweep.combos <= GRID_MAX_COMBINATIONS
@@ -111,6 +114,7 @@ export function StrategyWalkForward() {
       start,
       end,
       mode,
+      share_asof_mode: shareAsofMode,
     })
   }
 
@@ -174,6 +178,8 @@ export function StrategyWalkForward() {
             <option value="full">全量独立</option>
           </select>
         </div>
+
+        <ShareAsofModeSelect value={shareAsofMode} onChange={setShareAsofMode} />
 
         <SweepParamList params={sweep.params} sweeps={sweep.sweeps} updateSweep={sweep.updateSweep} />
         <CombosHint show={!!sweep.strategyId} combos={sweep.combos} gridError={sweep.gridError} />

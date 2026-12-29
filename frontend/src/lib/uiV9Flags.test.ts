@@ -489,13 +489,69 @@ describe('PR #330 R2 P2-1/P2-2 状态同步与 tab 不误删', () => {
     expect(host.querySelector('#p-a')!.textContent).toBe('true')
     expect(host.querySelector('#p-b')!.textContent).toBe('true')
 
-    // 模拟跨标签 storage 事件（外部写入 localStorage 改为 '0'）
+    // P3-A 去掩盖测试：绝不清 sessionStorage！本标签 enable 成功后 sessionStorage 预览键应已移除
+    expect(window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY)).toBeNull()
+    // 外部标签改写 localStorage 为 '0' 并派发真实 StorageEvent（不碰 sessionStorage）→ 本标签立即变 false
     await act(async () => {
       shared.data[ETF_CENTER_LOCAL_STORAGE_KEY] = '0'
-      window.sessionStorage.clear()
       window.dispatchEvent(new StorageEvent('storage', { key: ETF_CENTER_LOCAL_STORAGE_KEY }))
     })
+    expect(host.querySelector('#p-a')!.textContent).toBe('false')
     expect(host.querySelector('#p-b')!.textContent).toBe('false')
+
+    // 反向：外部改写回 '1' → 立即变 true
+    await act(async () => {
+      shared.data[ETF_CENTER_LOCAL_STORAGE_KEY] = '1'
+      window.dispatchEvent(new StorageEvent('storage', { key: ETF_CENTER_LOCAL_STORAGE_KEY }))
+    })
+    expect(host.querySelector('#p-b')!.textContent).toBe('true')
+  })
+
+  it('P3-A 历史 URL 预览残留 sessionStorage 也不阻挡 storage 事件同步 localStorage', async () => {
+    const shared = makeMemStore({ [ETF_CENTER_LOCAL_STORAGE_KEY]: '0' })
+    // 先前访问过 ?etf_center=1 留下 session 预览 '1'
+    window.sessionStorage.setItem(ETF_CENTER_SESSION_PREVIEW_KEY, '1')
+    await renderEtfAt('/etf', shared.api)
+    expect(readEtfState().enabled).toBe(true)
+
+    // 外部标签关闭写 local='0'，storage 监听清 sessionPreview 后本标签同步回 false
+    await act(async () => {
+      shared.data[ETF_CENTER_LOCAL_STORAGE_KEY] = '0'
+      window.dispatchEvent(new StorageEvent('storage', { key: ETF_CENTER_LOCAL_STORAGE_KEY }))
+    })
+    expect(window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY)).toBeNull()
+    expect(readEtfState().enabled).toBe(false)
+  })
+
+  it('P3-B localStore=null 且 sessionStorage 写失败开启后卸载再挂载，初始 enabled 为 false 零跨挂载残留', async () => {
+    // sessionStorage.setItem 抛错触发 memoryFallback，而 localStore=null
+    const nativeSet = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem')!.value
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === ETF_CENTER_SESSION_PREVIEW_KEY) throw new DOMException('denied', 'SecurityError')
+      nativeSet.call(this, k, v)
+    })
+
+    function NullProbe() {
+      const f = useEtfCenterFlag(null)
+      return createElement('div', null,
+        createElement('span', { id: 'null-en' }, String(f.enabled)),
+        createElement('button', { id: 'null-enable', type: 'button', onClick: f.enableEtfCenter }, '开'),
+      )
+    }
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/etf'] }, createElement(NullProbe)))
+    })
+    expect(host.querySelector('#null-en')!.textContent).toBe('false')
+    await act(async () => { host.querySelector<HTMLButtonElement>('#null-enable')!.click() })
+    expect(host.querySelector('#null-en')!.textContent).toBe('true')
+
+    // 卸载后重新挂载全新 root：应干净重置为 false
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/etf'] }, createElement(NullProbe)))
+    })
+    expect(host.querySelector('#null-en')!.textContent).toBe('false')
   })
 
   it('读 localStorage 抛 SecurityError 时 localStorageUnavailable 立即 true', async () => {
@@ -519,5 +575,28 @@ describe('PR #330 R2 P2-1/P2-2 状态同步与 tab 不误删', () => {
     expect(qs.get('x')).toBe('1')
     expect(qs.get('etf_center')).toBeNull()
     expect(st.hash).toBe('#h')
+  })
+})
+
+describe('PR #332 R2 P3-1 瞬时读错恢复复位', () => {
+  it('getItem 首次抛 SecurityError → 卸载 → 恢复正常返回 1 后重挂载 → { enabled: true, localStorageUnavailable: false }', async () => {
+    let shouldThrow = true
+    const flakyStore: KVStoreLike = {
+      getItem: () => {
+        if (shouldThrow) throw new DOMException('denied', 'SecurityError')
+        return '1'
+      },
+      setItem: () => {},
+    }
+    await renderEtfAt('/etf', flakyStore)
+    expect(readEtfState().enabled).toBe(false)
+    expect(readEtfState().localStorageUnavailable).toBe(true)
+
+    // 卸载并恢复正常存储后重新挂载同一 store
+    shouldThrow = false
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderEtfAt('/etf', flakyStore)
+    expect(readEtfState()).toMatchObject({ enabled: true, localStorageUnavailable: false })
   })
 })

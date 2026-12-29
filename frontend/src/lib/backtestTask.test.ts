@@ -171,3 +171,31 @@ describe('SSE 预检与取消请求', () => {
     expect(JSON.parse(calls[0].init.body)).toEqual({ qs })
   })
 })
+
+describe('share_asof_mode 透传与取消匹配', () => {
+  it('默认 display_compat 与显式 strict_pit 均写入 stream query 与 reconnect key，取消 cancel 携带同一 share_asof_mode', async () => {
+    // 默认
+    startBacktest({ strategy_id: 'boll_breakout' })
+    for (let i = 0; i < 4; i += 1) await new Promise(r => setTimeout(r, 0))
+    expect(issuedQuery().share_asof_mode).toBe('display_compat')
+
+    const calls: Array<{ url: string; init?: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: any) => {
+      calls.push({ url: String(url), init })
+      return { ok: true, status: 200, statusText: 'OK', json: async () => ({}), body: { cancel: async () => {} } }
+    }))
+
+    // 显式 strict_pit
+    startBacktest({ strategy_id: 'boll_breakout', share_asof_mode: 'strict_pit' })
+    for (let i = 0; i < 4; i += 1) await new Promise(r => setTimeout(r, 0))
+    const qs = localStorage.getItem(RECONNECT_KEY)!
+    expect(new URLSearchParams(qs).get('share_asof_mode')).toBe('strict_pit')
+
+    await stopBacktest()
+    const cancelCall = calls.find(c => c.url.includes('/api/backtest/strategy/cancel'))!
+    expect(cancelCall).toBeTruthy()
+    const bodyQs = JSON.parse(cancelCall.init.body).qs as string
+    expect(new URLSearchParams(bodyQs).get('share_asof_mode')).toBe('strict_pit')
+    expect(new URLSearchParams(bodyQs).toString()).toBe(qs)
+  })
+})

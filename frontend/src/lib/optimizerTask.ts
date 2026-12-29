@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { request } from './api'
+import { request, type ShareAsofMode } from './api'
 
 /**
  * 参数优化任务管理 (SSE 模式 + 重连)。镜像 backtestTask, 结果为排名 dict。
@@ -74,6 +74,7 @@ export interface StartOptimizeParams {
   position_sizing?: string
   mode?: 'position' | 'full'
   holding_days?: number
+  share_asof_mode?: ShareAsofMode
 }
 
 let current: OptimizerTask | null = null
@@ -243,6 +244,7 @@ export function startOptimize(params: StartOptimizeParams): void {
     position_sizing: params.position_sizing,
     mode: params.mode,
     holding_days: params.holding_days,
+    share_asof_mode: params.share_asof_mode ?? 'display_compat',
   })
 
   localStorage.setItem(RECONNECT_KEY, qs)
@@ -296,4 +298,16 @@ export function tryReconnectOptimize(): boolean {
 
 export function useOptimizerTask(): OptimizerTask | null {
   return useSyncExternalStore(subscribe, () => current, () => null)
+}
+
+/** 从当前重连任务参数中读取股本口径（刷新/重连时回填表单，缺键默认 display_compat）。 */
+export function getReconnectOptimizeShareAsofMode(): ShareAsofMode {
+  try {
+    const qs = localStorage.getItem(RECONNECT_KEY)
+    if (!qs) return 'display_compat'
+    const v = new URLSearchParams(qs).get('share_asof_mode')
+    return v === 'strict_pit' ? 'strict_pit' : 'display_compat'
+  } catch {
+    return 'display_compat'
+  }
 }

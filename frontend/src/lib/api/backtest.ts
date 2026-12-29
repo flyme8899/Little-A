@@ -4,6 +4,7 @@ import { COMPUTE_REQUEST_TIMEOUT_MS, request } from './core'
 import type { BacktestCandidate } from './factor'
 
 // ===== Backtest =====
+export type ShareAsofMode = 'display_compat' | 'strict_pit'
 export interface BacktestResult {
   run_id: string
   config: any
@@ -106,6 +107,7 @@ export const backtestApi = {
     max_hold_days?: number
     matching?: 'close_t' | 'open_t+1'
     asset_type?: 'stock' | 'etf' | 'index'
+    share_asof_mode?: ShareAsofMode
   }) =>
     request<BacktestResult>('/api/backtest/run', {
       method: 'POST',
@@ -136,6 +138,7 @@ export const strategyBacktestApi = {
     position_sizing?: 'equal' | 'score_weight'
     asset_type?: 'stock' | 'etf' | 'index'
     minute_fill?: boolean
+    share_asof_mode?: ShareAsofMode
   }) =>
     request<StrategyBacktestResult>('/api/backtest/strategy/run', {
       method: 'POST',

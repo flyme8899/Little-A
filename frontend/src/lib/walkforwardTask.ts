@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { request } from './api'
+import { request, type ShareAsofMode } from './api'
 
 /** Walk-forward 任务管理 (SSE + job_key 回吐 + 重连)。镜像 optimizerTask。 */
 
@@ -66,6 +66,7 @@ export interface StartWalkForwardParams {
   start?: string | null
   end?: string | null
   mode?: 'position' | 'full'
+  share_asof_mode?: ShareAsofMode
 }
 
 let current: WalkForwardTask | null = null
@@ -224,6 +225,7 @@ export function startWalkForward(params: StartWalkForwardParams): void {
     start: params.start ?? undefined,
     end: params.end ?? undefined,
     mode: params.mode,
+    share_asof_mode: params.share_asof_mode ?? 'display_compat',
   })
 
   localStorage.setItem(RECONNECT_KEY, qs)
@@ -275,4 +277,16 @@ export function tryReconnectWalkForward(): boolean {
 
 export function useWalkForwardTask(): WalkForwardTask | null {
   return useSyncExternalStore(subscribe, () => current, () => null)
+}
+
+/** 从当前重连任务参数中读取股本口径（刷新/重连时回填表单，缺键默认 display_compat）。 */
+export function getReconnectWalkForwardShareAsofMode(): ShareAsofMode {
+  try {
+    const qs = localStorage.getItem(RECONNECT_KEY)
+    if (!qs) return 'display_compat'
+    const v = new URLSearchParams(qs).get('share_asof_mode')
+    return v === 'strict_pit' ? 'strict_pit' : 'display_compat'
+  } catch {
+    return 'display_compat'
+  }
 }
