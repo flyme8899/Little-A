@@ -2595,10 +2595,15 @@ def compute_enriched_today(
         (pl.col("close") >= pl.col("high_60d")).alias("signal_n_day_high"),
         (pl.col("close") <= pl.col("low_60d")).alias("signal_n_day_low"),
         (
-        pl.col("vol_ratio_5d").is_not_null()
-        & pl.col("vol_ratio_5d").is_finite()
-        & (pl.col("vol_ratio_5d") >= 2.0)
-    ).alias("signal_volume_surge"),
+            pl.when(has_history_state)
+            .then(
+                pl.col("vol_ratio_5d").is_not_null()
+                & pl.col("vol_ratio_5d").is_finite()
+                & (pl.col("vol_ratio_5d") >= 2.0)
+            )
+            .otherwise(None)
+            .cast(pl.Boolean)
+        ).alias("signal_volume_surge"),
     ])
 
     # ---- 涨跌停 + 换手率 + 炸板 + 连板 ----
