@@ -500,3 +500,75 @@ def test_r4_compare_no_kline_with_shares_no_500(tmp_path: Path):
     assert body["base_trade_date"] is None
     assert body["series"] == []
     assert all(item["share_change_period"] is None for item in body["summary"])
+
+def test_coverage_latest_date_from_out_of_window_for_stale_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    days = [f"2026-01-{d:02d}" for d in range(2, 17)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        rows = [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF",
+            "trade_date": day, "shares": 1e9, "source": "exchange",
+        }]
+        if day <= "2026-01-09":  # SZSE 在窗口前断更
+            rows.append({
+                "code": "159919", "symbol": "159919.SZ", "name": "嘉实300ETF",
+                "trade_date": day, "shares": 5e8, "source": "exchange",
+            })
+        ff_store.write_rows(tmp_path, "etf_shares", day, rows)
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    sse = body["datasets"]["fund_flow/etf_shares_sse"]
+    szse = body["datasets"]["fund_flow/etf_shares_szse"]
+    agg = body["datasets"]["fund_flow/etf_shares"]
+    assert sse["latest_trade_date"] == "2026-01-16" and sse["covered_days"] == 5
+    assert szse["latest_trade_date"] == "2026-01-09"
+    assert szse["covered_days"] == 0 and szse["coverage_ratio"] == 0.0
+    assert szse["record_count"] == 0 and szse["missing_dates"] == ["2026-01-12", "2026-01-13", "2026-01-14", "2026-01-15", "2026-01-16"]
+    assert agg["latest_trade_date"] == "2026-01-16"
+
+
+def test_coverage_no_out_of_window_reads_when_all_exchanges_resolved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    days = [f"2026-01-{d:02d}" for d in range(2, 12)]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        ff_store.write_rows(tmp_path, "etf_shares", day, [
+            {"code": "510300", "symbol": "510300.SH", "name": "沪深300ETF", "trade_date": day, "shares": 1e9, "source": "exchange"},
+            {"code": "159919", "symbol": "159919.SZ", "name": "嘉实300ETF", "trade_date": day, "shares": 5e8, "source": "exchange"},
+        ])
+    original = ff_store.read_partition
+    out_of_window_reads = []
+    window = set(svc._kline_dates(tmp_path)[-5:])
+
+    def spy(root, kind, trade_date):
+        if kind == "etf_shares" and trade_date not in window:
+            out_of_window_reads.append(trade_date)
+        return original(root, kind, trade_date)
+
+    monkeypatch.setattr(ff_store, "read_partition", spy)
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    assert out_of_window_reads == []
+    assert body["datasets"]["fund_flow/etf_shares_sse"]["latest_trade_date"] == "2026-01-11"
+    assert body["datasets"]["fund_flow/etf_shares_szse"]["latest_trade_date"] == "2026-01-11"
+
+
+def test_coverage_exchange_absent_whole_history_latest_none(tmp_path: Path):
+    days = ["2026-01-05", "2026-01-06"]
+    for day in days:
+        _write_kline(tmp_path, day, [{
+            "symbol": "510300.SH", "code": "510300", "trade_date": day,
+            "close": 10.0, "prev_close": 10.0, "amount": 1e8, "volume": 1e5,
+        }])
+        ff_store.write_rows(tmp_path, "etf_shares", day, [{
+            "code": "510300", "symbol": "510300.SH", "name": "沪深300ETF", "trade_date": day, "shares": 1e9, "source": "exchange",
+        }])
+    body = _client(tmp_path).get("/api/etf-center/coverage", params={"days": 5}).json()
+    _strict(body)
+    assert body["datasets"]["fund_flow/etf_shares_szse"]["latest_trade_date"] is None
+    assert body["datasets"]["fund_flow/etf_shares_szse"]["covered_days"] == 0
