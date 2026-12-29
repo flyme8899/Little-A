@@ -278,3 +278,15 @@ export function tryReconnectWalkForward(): boolean {
 export function useWalkForwardTask(): WalkForwardTask | null {
   return useSyncExternalStore(subscribe, () => current, () => null)
 }
+
+/** 从当前重连任务参数中读取股本口径（刷新/重连时回填表单，缺键默认 display_compat）。 */
+export function getReconnectWalkForwardShareAsofMode(): ShareAsofMode {
+  try {
+    const qs = localStorage.getItem(RECONNECT_KEY)
+    if (!qs) return 'display_compat'
+    const v = new URLSearchParams(qs).get('share_asof_mode')
+    return v === 'strict_pit' ? 'strict_pit' : 'display_compat'
+  } catch {
+    return 'display_compat'
+  }
+}

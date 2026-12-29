@@ -10,6 +10,7 @@ import {
   stopWalkForward,
   clearWalkForward,
   tryReconnectWalkForward,
+  getReconnectWalkForwardShareAsofMode,
   useWalkForwardTask,
 } from '@/lib/walkforwardTask'
 import { buildDefaultOverrides } from '@/lib/strategyOverrides'
@@ -89,7 +90,7 @@ export function StrategyWalkForward() {
   const [stepDays, setStepDays] = useState('63')
 
   useEffect(() => {
-    tryReconnectWalkForward()
+    if (tryReconnectWalkForward()) setShareAsofMode(getReconnectWalkForwardShareAsofMode())
   }, [])
 
   const canRun = sweep.strategyId && sweep.combos > 0 && sweep.combos <= GRID_MAX_COMBINATIONS

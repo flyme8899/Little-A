@@ -17,6 +17,8 @@ const state = vi.hoisted(() => ({
   startBacktestCalls: [] as any[],
   stopBacktestCalls: 0,
   taskError: null as string | null,
+  tryReconnectValue: false,
+  reconnectShareAsofMode: 'display_compat' as string,
   pendingTask: false,
   strategyGetCalls: [] as string[],
   screenerCalls: 0,
@@ -53,7 +55,8 @@ function preset(id: string, source: string, name = id) {
 vi.mock('@/lib/backtestTask', () => ({
   startBacktest: (params: any) => { state.startBacktestCalls.push(params) },
   stopBacktest: () => { state.stopBacktestCalls += 1 },
-  tryReconnect: () => false,
+  tryReconnect: () => state.tryReconnectValue,
+  getReconnectShareAsofMode: () => state.reconnectShareAsofMode,
   useBacktestTask: () => (state.taskError || state.pendingTask
     ? { id: 1, isPending: !!state.pendingTask, result: null, progress: null, error: state.taskError, reconnecting: false }
     : null),
@@ -99,7 +102,7 @@ let container: HTMLDivElement
 let root: Root
 let client: QueryClient
 
-function mount() {
+function mount(props?: React.ComponentProps<typeof StrategyBacktest>) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -110,7 +113,7 @@ function mount() {
     root.render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={['/backtest']}>
-          <StrategyBacktest />
+          <StrategyBacktest {...props} />
         </MemoryRouter>
       </QueryClientProvider>,
     )
@@ -133,6 +136,8 @@ beforeEach(() => {
   state.startBacktestCalls.length = 0
   state.stopBacktestCalls = 0
   state.taskError = null
+  state.tryReconnectValue = false
+  state.reconnectShareAsofMode = 'display_compat'
   state.pendingTask = false
   state.strategyGetCalls.length = 0
   state.screenerCalls = 0
@@ -237,5 +242,69 @@ describe('StrategyBacktest share_asof_mode UI 开关', () => {
     expect(container.textContent).toContain('严格时点（strict_pit）仅支持矩阵类策略回测')
     const selAfter = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
     expect(selAfter.value).toBe('strict_pit')
+  })
+})
+
+describe('PR #332 R2 P3-2 / P3-3：旧候选复位与持久化/重连回填', () => {
+  const setSelect = (sel: HTMLSelectElement, v: string) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')!.set!
+    act(() => { setter.call(sel, v); sel.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+
+  it('P3-3 先切 strict_pit 再加载不含 share_asof_mode 的旧候选 → 自动复位 display_compat', async () => {
+    state.presets = [preset('ma_golden_cross', 'builtin', '均线金叉')]
+    mount({ loadCandidate: { config: { strategy_id: 'ma_golden_cross' } } as any, onLoadConsumed: () => {} })
+    await flush()
+    let sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    setSelect(sel, 'strict_pit')
+    expect(sel.value).toBe('strict_pit')
+
+    // 重新挂载并传入不含 share_asof_mode 的旧候选（模拟父组件更新 loadCandidate prop）
+    act(() => root.unmount())
+    container.remove()
+    mount({ loadCandidate: { config: { strategy_id: 'ma_golden_cross', share_asof_mode: 'strict_pit' } } as any, onLoadConsumed: () => {} })
+    await flush()
+    sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('strict_pit')
+
+    act(() => { root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/backtest']}>
+          <StrategyBacktest loadCandidate={{ config: { strategy_id: 'ma_golden_cross' } } as any} onLoadConsumed={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ) })
+    await flush()
+    sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('display_compat')
+  })
+
+  it('P3-2 持久化 strategyBacktestLast 恢复 strict_pit；无保存时严格默认 display_compat；重连任务回填表单', async () => {
+    storage.strategyBacktestLast.set({ ...({} as any), selectedStrategy: null, symbols: '', start: '2026-01-01', end: '2026-04-01', matching: 'open_t+1', entryFill: 'open_t+1', exitFill: 'open_t+1', fees: '2.5', slippage: '5', maxPositions: '10', maxExposure: '100', initialCapital: '1000000', positionSizing: 'equal', mode: 'position', holdingDays: '5', shareAsofMode: 'strict_pit', result: null })
+    state.tryReconnectValue = false // 无运行中任务 → 保留 saved 偏好
+    mount()
+    await flush()
+    let sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('strict_pit')
+
+    // 有运行中任务且 reconnect qs 为 display_compat → 回填 display_compat 与运行口径一致
+    act(() => root.unmount())
+    container.remove()
+    storage.strategyBacktestLast.set(null)
+    state.tryReconnectValue = true
+    state.reconnectShareAsofMode = 'display_compat'
+    mount()
+    await flush()
+    sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('display_compat')
+
+    // 重连任务为 strict_pit 时回填 strict_pit
+    act(() => root.unmount())
+    container.remove()
+    state.reconnectShareAsofMode = 'strict_pit'
+    mount()
+    await flush()
+    sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('strict_pit')
   })
 })

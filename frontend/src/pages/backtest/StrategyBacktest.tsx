@@ -25,7 +25,7 @@ import { cnSignal } from '@/lib/signals'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { SignalPicker } from '@/components/screener/SignalPicker'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
-import { startBacktest, stopBacktest, tryReconnect, useBacktestTask } from '@/lib/backtestTask'
+import { getReconnectShareAsofMode, startBacktest, stopBacktest, tryReconnect, useBacktestTask } from '@/lib/backtestTask'
 import type { ShareAsofMode } from '@/lib/api'
 import { ShareAsofModeSelect } from './components/paramSweep'
 import { useDataStatus, useCapabilities } from '@/lib/useSharedQueries'
@@ -1068,7 +1068,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const [simMode, setSimMode] = useState<'position' | 'full'>(saved?.mode ?? 'position')
   const [holdingDays, setHoldingDays] = useState(saved?.holdingDays ?? '5')
   const [highGranularity, setHighGranularity] = useState(saved?.minuteFill ?? false)
-  const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>('display_compat')
+  const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>(saved?.shareAsofMode === 'strict_pit' ? 'strict_pit' : 'display_compat')
   // 市场环境过滤(空=不过滤)
   const [regimeStates, setRegimeStates] = useState<string[]>(saved?.regimeStates ?? [])
   const [regimeMinScore, setRegimeMinScore] = useState<number | ''>(saved?.regimeMinScore ?? '')
@@ -1136,7 +1136,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     if (cfg.mode === 'position' || cfg.mode === 'full') setSimMode(cfg.mode)
     if (cfg.holding_days != null) setHoldingDays(String(cfg.holding_days))
     if (cfg.minute_fill != null) setHighGranularity(Boolean(cfg.minute_fill))
-    if (cfg.share_asof_mode === 'strict_pit' || cfg.share_asof_mode === 'display_compat') setShareAsofMode(cfg.share_asof_mode)
+    // 加载旧候选无 share_asof_mode 时无条件复位回默认 display_compat，防误用 strict_pit 跑旧方案
+    setShareAsofMode(cfg.share_asof_mode === 'strict_pit' ? 'strict_pit' : 'display_compat')
     if (cfg.params && typeof cfg.params === 'object') setStrategyParams(cfg.params)
     if (cfg.overrides && typeof cfg.overrides === 'object') setOverrides(cfg.overrides)
     const rf = cfg.regime_filter
@@ -1264,7 +1265,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
 
   // 刷新页面后: 从 localStorage 恢复未完成的回测任务
   useEffect(() => {
-    tryReconnect()
+    if (tryReconnect()) setShareAsofMode(getReconnectShareAsofMode())
   }, [])
 
   useEffect(() => {
@@ -1316,6 +1317,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         mode: simMode,
         holdingDays,
         minuteFill: isMinuteStrategy ? false : highGranularity,
+        shareAsofMode,
         regimeStates,
         regimeMinScore,
         params: strategyParams,
@@ -1326,7 +1328,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         result: backtestTask.result,
       })
     }
-  }, [backtestTask])
+  }, [backtestTask, shareAsofMode])
 
   // ── AI 自助创建 (回测页内闭环, 不跳选股页) ──
   /**

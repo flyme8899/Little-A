@@ -156,6 +156,7 @@ export const storage = {
     mode: 'position' | 'full'
     holdingDays: string
     minuteFill?: boolean
+    shareAsofMode?: 'display_compat' | 'strict_pit'
     volumeLimitPct?: string
     benchmarkSymbol?: string
     regimeStates?: string[]

@@ -372,6 +372,8 @@ export function safeResolveEtfCenterEnabled(search: string, localStore: KVStoreL
 interface EtfCenterStoreState {
   version: number
   memoryFallback: boolean | null
+  readFailed: boolean
+  writeFailed: boolean
   storageUnavailable: boolean
   subscribers: Set<() => void>
   storageListener: ((e: StorageEvent) => void) | null
@@ -396,7 +398,7 @@ function getEtfStoreState(store: KVStoreLike | null): EtfCenterStoreState {
 }
 
 function createStoreState(): EtfCenterStoreState {
-  return { version: 0, memoryFallback: null, storageUnavailable: false, subscribers: new Set(), storageListener: null }
+  return { version: 0, memoryFallback: null, readFailed: false, writeFailed: false, storageUnavailable: false, subscribers: new Set(), storageListener: null }
 }
 
 function bumpStoreVersion(st: EtfCenterStoreState) {
@@ -406,13 +408,22 @@ function bumpStoreVersion(st: EtfCenterStoreState) {
 
 function readLocalPrefForState(store: KVStoreLike | null, st: EtfCenterStoreState): string | null {
   if (!store) return null
+  const prevUnavailable = st.storageUnavailable
   try {
     const val = store.getItem(ETF_CENTER_LOCAL_STORAGE_KEY)
+    // P3-1 瞬时读错恢复：读取成功即复位 readFailed；无活跃订阅者时也复位历史 writeFailed
+    if (st.readFailed) st.readFailed = false
+    if (st.subscribers.size === 0) st.writeFailed = false
+    const nextUnavailable = st.readFailed || st.writeFailed
+    st.storageUnavailable = nextUnavailable
+    if (prevUnavailable && !nextUnavailable) {
+      queueMicrotask(() => bumpStoreVersion(st))
+    }
     return val
   } catch {
-    if (!st.storageUnavailable) {
-      st.storageUnavailable = true
-      // 渲染期不做同步 setState 通知，排到微任务异步唤醒其它同 store 订阅者
+    st.readFailed = true
+    st.storageUnavailable = true
+    if (!prevUnavailable) {
       queueMicrotask(() => bumpStoreVersion(st))
     }
     return null
@@ -482,6 +493,8 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
         // P3-B localStore=null 且写失败留下的 memoryFallback 不跨挂载残留
         if (st === nullStoreState) {
           st.memoryFallback = null
+          st.readFailed = false
+          st.writeFailed = false
           st.storageUnavailable = false
           nullStoreState = null
         }
@@ -512,7 +525,9 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
     // 仅在写失败或无 localStore 时写 sessionStorage 兜底。
     if (localOk) removeEtfSessionPreview()
     const sessionOk = localOk ? true : writeEtfSessionPreview('1')
-    st.storageUnavailable = !localOk
+    st.writeFailed = !localOk
+    if (localOk) st.readFailed = false
+    st.storageUnavailable = st.readFailed || st.writeFailed
     st.memoryFallback = sessionOk ? null : true
     bumpStoreVersion(st)
     const loc = locationRef.current
@@ -534,7 +549,9 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
     }
     if (localOk) removeEtfSessionPreview()
     const sessionOk = localOk ? true : writeEtfSessionPreview('0')
-    st.storageUnavailable = !localOk
+    st.writeFailed = !localOk
+    if (localOk) st.readFailed = false
+    st.storageUnavailable = st.readFailed || st.writeFailed
     st.memoryFallback = sessionOk ? null : false
     bumpStoreVersion(st)
     const loc = locationRef.current

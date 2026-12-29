@@ -577,3 +577,26 @@ describe('PR #330 R2 P2-1/P2-2 状态同步与 tab 不误删', () => {
     expect(st.hash).toBe('#h')
   })
 })
+
+describe('PR #332 R2 P3-1 瞬时读错恢复复位', () => {
+  it('getItem 首次抛 SecurityError → 卸载 → 恢复正常返回 1 后重挂载 → { enabled: true, localStorageUnavailable: false }', async () => {
+    let shouldThrow = true
+    const flakyStore: KVStoreLike = {
+      getItem: () => {
+        if (shouldThrow) throw new DOMException('denied', 'SecurityError')
+        return '1'
+      },
+      setItem: () => {},
+    }
+    await renderEtfAt('/etf', flakyStore)
+    expect(readEtfState().enabled).toBe(false)
+    expect(readEtfState().localStorageUnavailable).toBe(true)
+
+    // 卸载并恢复正常存储后重新挂载同一 store
+    shouldThrow = false
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderEtfAt('/etf', flakyStore)
+    expect(readEtfState()).toMatchObject({ enabled: true, localStorageUnavailable: false })
+  })
+})

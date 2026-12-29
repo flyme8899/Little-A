@@ -10,6 +10,7 @@ import {
   stopOptimize,
   clearOptimize,
   tryReconnectOptimize,
+  getReconnectOptimizeShareAsofMode,
   useOptimizerTask,
 } from '@/lib/optimizerTask'
 import { buildDefaultOverrides } from '@/lib/strategyOverrides'
@@ -45,7 +46,7 @@ export function StrategyOptimizer() {
 
   // 刷新/切页后: 恢复未完成的优化任务
   useEffect(() => {
-    tryReconnectOptimize()
+    if (tryReconnectOptimize()) setShareAsofMode(getReconnectOptimizeShareAsofMode())
   }, [])
 
   const canRun = sweep.strategyId && sweep.combos > 0 && sweep.combos <= GRID_MAX_COMBINATIONS
