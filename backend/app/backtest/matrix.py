@@ -73,7 +73,7 @@ _MATRIX_CACHE_VERSION = 1
 # 9: 按分区解析 raw_close 统一 schema 并持久化 allow_close_fallback 与 raw_close_synthesized 元信息。
 # 10: share_asof_mode (display_compat / strict_pit) 进入缓存键与 manifest,
 #     严格模式股本按 PIT 日矩阵计算且独立缓存 (Item 97 PR-1c)。
-_DIRECT_MATRIX_LOADER_VERSION = 10
+_DIRECT_MATRIX_LOADER_VERSION = 11
 _SHARE_ASOF_MODES = ("display_compat", "strict_pit")
 
 
@@ -740,7 +740,7 @@ def build_market_data_matrix(
     high = float_matrix("high")
     low = float_matrix("low")
     close = float_matrix("close")
-    volume = float_matrix("volume", 0.0 if "volume" in panel.columns else 1.0, 0.0)
+    volume = float_matrix("volume", 0.0 if "volume" in panel.columns else 1.0)
     limit_up_locked = _bool_matrix(panel, "signal_limit_up", shape, time_id, asset_id)
     limit_down_locked = _bool_matrix(panel, "signal_limit_down", shape, time_id, asset_id)
     tradable = _tradable_matrix(open_, high, low, close, volume)
@@ -1418,7 +1418,7 @@ def _build_market_data_matrix_from_dataset(
             "high": np.full(shape, np.nan, dtype=np.float32),
             "low": np.full(shape, np.nan, dtype=np.float32),
             "close": np.full(shape, np.nan, dtype=np.float32),
-            "volume": np.zeros(shape, dtype=np.float32),
+            "volume": np.full(shape, np.nan, dtype=np.float32),
         }
         fields = {
             name: np.full(shape, np.nan, dtype=np.float32)
@@ -1936,7 +1936,7 @@ def _scan_matrix_values(
         for name, target in scan_targets.items():
             values = _arrow_float_values(
                 _batch_column(batch, name),
-                null_fill=0.0 if name == "volume" else np.nan,
+                null_fill=np.nan,
             )
             target[time_ids, asset_ids] = values
 

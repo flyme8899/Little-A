@@ -620,7 +620,16 @@ def compute_indicators(
         # 标准量比(同花顺/东财): 今日成交量 / 前5日均量(不含当天)
         # 盘后全量路径: 当日 volume 是完整全天量, 无需时间折算
         df = df.with_columns(
-            (pl.col("volume") / pl.col("_vol_ma5_prev")).alias("vol_ratio_5d"),
+            pl.when(
+                pl.col("volume").is_not_null()
+                & pl.col("_vol_ma5_prev").is_not_null()
+                & pl.col("volume").is_finite()
+                & pl.col("_vol_ma5_prev").is_finite()
+                & (pl.col("_vol_ma5_prev") > 0)
+            )
+            .then(pl.col("volume") / pl.col("_vol_ma5_prev"))
+            .otherwise(pl.lit(None, dtype=pl.Float64))
+            .alias("vol_ratio_5d"),
         )
     _p4mom: list[pl.Expr] = []
     if "momentum_5d" in want:
@@ -795,7 +804,11 @@ def compute_signals(df: pl.DataFrame, needed: set[str] | None = None) -> pl.Data
         "signal_n_day_low": (pl.col("close") <= pl.col("low_60d")).alias("signal_n_day_low"),
         "signal_boll_breakout_upper": (pl.col("close") > pl.col("boll_upper")).alias("signal_boll_breakout_upper"),
         "signal_boll_breakdown_lower": (pl.col("close") < pl.col("boll_lower")).alias("signal_boll_breakdown_lower"),
-        "signal_volume_surge": (pl.col("vol_ratio_5d") >= 2.0).alias("signal_volume_surge"),
+        "signal_volume_surge": (
+            pl.col("vol_ratio_5d").is_not_null()
+            & pl.col("vol_ratio_5d").is_finite()
+            & (pl.col("vol_ratio_5d") >= 2.0)
+        ).alias("signal_volume_surge"),
         "signal_kdj_golden": ((pl.col("kdj_k") > pl.col("kdj_d")) &
          (pl.col("kdj_k").shift(1).over("symbol") <= pl.col("kdj_d").shift(1).over("symbol")))
             .alias("signal_kdj_golden"),
@@ -2394,7 +2407,17 @@ def compute_enriched_today(
     vol_ratio_expr = (
         pl.lit(None, dtype=pl.Float64)
         if time_factor is None
-        else (pl.col("volume") * time_factor) / vol_ma5_prev
+        else pl.when(
+            pl.col("volume").is_not_null()
+            & pl.col("_vol_ma5_prev_sum").is_not_null()
+            & pl.col("_window_len").is_not_null()
+            & (pl.col("_window_len") >= 5)
+            & pl.col("volume").is_finite()
+            & pl.col("_vol_ma5_prev_sum").is_finite()
+            & (pl.col("_vol_ma5_prev_sum") > 0)
+        )
+        .then((pl.col("volume") * time_factor) / vol_ma5_prev)
+        .otherwise(pl.lit(None, dtype=pl.Float64))
     )
     df = df.with_columns([
         vol_ma5.alias("vol_ma5"),
@@ -2571,7 +2594,11 @@ def compute_enriched_today(
     df = df.with_columns([
         (pl.col("close") >= pl.col("high_60d")).alias("signal_n_day_high"),
         (pl.col("close") <= pl.col("low_60d")).alias("signal_n_day_low"),
-        (pl.col("vol_ratio_5d") >= 2.0).alias("signal_volume_surge"),
+        (
+        pl.col("vol_ratio_5d").is_not_null()
+        & pl.col("vol_ratio_5d").is_finite()
+        & (pl.col("vol_ratio_5d") >= 2.0)
+    ).alias("signal_volume_surge"),
     ])
 
     # ---- 涨跌停 + 换手率 + 炸板 + 连板 ----
