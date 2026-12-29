@@ -13,7 +13,6 @@ import {
   priceBasisLabel,
   rebalanceModeLabel,
   sanitizeUiText,
-  splitContiguousSegments,
   validateWeights,
 } from '@/lib/etfCenterUtils'
 
@@ -49,15 +48,18 @@ export function EtfCompareTab({ selectedCodes, onChangeCodes, onLimitExceeded }:
   const [showTable, setShowTable] = useState(false)
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({})
 
+  const selectedCodesKey = selectedCodes.join(',')
   useEffect(() => {
-    // 当已选代码集合变化时同步补齐新代码默认权重并标记「尚未应用」
+    // 当已选代码集合变化时同步补齐新代码默认权重并标记「尚未应用」（以稳定 key 快照为准）
+    const codes = selectedCodesKey ? selectedCodesKey.split(',') : []
     setDraftWeights(prev => {
+      const eq = defaultEqualWeights(codes)
       const next: Record<string, string> = {}
-      for (const s of selectedCodes) next[s] = prev[s] ?? defaultEqualWeights(selectedCodes)[s]
+      for (const s of codes) next[s] = prev[s] ?? eq[s]
       return next
     })
     setDirty(true)
-  }, [selectedCodes.join(',')])
+  }, [selectedCodesKey])
 
   const selectionDirty = useMemo(() => {
     if (!appliedParams) return selectedCodes.length >= 2
@@ -286,7 +288,7 @@ function CompareResult({
   onToggleTable: () => void
   gapInfo: ReturnType<typeof analyzePortfolioGaps> | null
 }) {
-  const series = Array.isArray(data.series) ? data.series : []
+  const series = useMemo(() => (Array.isArray(data.series) ? data.series : []), [data.series])
   const summary = Array.isArray(data.summary) ? data.summary : []
 
   const titleTag = `已应用参数：${appliedParams.symbols.join('、')} · ${appliedParams.days} 日窗口`
@@ -321,13 +323,7 @@ function CompareResult({
   const yOf = (v: number) => padT + (1 - (v - yMin) / Math.max(1e-6, yMax - yMin)) * plotH
 
   const buildPath = (sym: string | null): string => {
-    const segs = splitContiguousSegments(
-      series.map(r => ({ trade_date: r.trade_date, _raw: r })),
-      row => {
-        const raw = (row as unknown as { _raw: EtfCompareResponse['series'][number] })._raw
-        return sym === null ? raw.portfolio_nav : (raw.normalized_nav?.[sym] ?? null)
-      },
-    )
+
     // 直接按 series 索引映射 x，遇 null 中断 path（不连线）
     let d = ''
     let open = false
@@ -340,7 +336,6 @@ function CompareResult({
         open = false
       }
     })
-    void segs
     return d.trim()
   }
 

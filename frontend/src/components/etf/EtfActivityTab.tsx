@@ -4,6 +4,8 @@ import type { EtfHotItem } from '@/lib/api/etfCenter'
 import { etfCenterApi } from '@/lib/api/etfCenter'
 import { cn } from '@/lib/cn'
 import {
+  formatMethodologyFormula,
+  formatMethodologyPolicy,
   formatShareChangeWan,
   formatUnsigned,
   minuteStatusLabel,
@@ -56,8 +58,8 @@ export function EtfActivityTab() {
 
       {method && (
         <div className="text-[11px] leading-relaxed text-muted">
-          <div>方法说明：{method.formula ? `权重 ${method.formula}；` : ''}最小历史样本 {method.min_history_days ?? '未知'} 日；参照样本数 {data?.covered_etf_count ?? 0} 只；统计窗口实际样本 {data?.sample_window_days ?? '未知'} 日。</div>
-          {method.missing_policy && <div>缺失处理：{method.missing_policy.replace(/UNOBSERVABLE_SAMPLING_GAP/g, '分钟级不可评').replace(/hot_score/g, '综合数值')}</div>}
+          <div>方法说明：{method.formula ? `权重公式 ${formatMethodologyFormula(method.formula)}；` : ''}最小历史样本 {method.min_history_days ?? '未知'} 日；参照样本数 {data?.covered_etf_count ?? 0} 只；统计窗口实际样本 {data?.sample_window_days ?? '未知'} 日。</div>
+          {method.missing_policy && <div>缺失处理：{formatMethodologyPolicy(method.missing_policy)}</div>}
         </div>
       )}
 
@@ -105,15 +107,18 @@ export function EtfActivityTab() {
               </tr>
             </thead>
             <tbody>
-              {items.map((item, idx) => (
-                <HotRow
-                  key={item.symbol}
-                  rank={item.hot_score != null ? idx + 1 : null}
+              {(() => {
+                let validRank = 0
+                return items.map(item => (
+                  <HotRow
+                    key={item.symbol}
+                    rank={item.hot_score != null ? ++validRank : null}
                   item={item}
                   expanded={expandedSym === item.symbol}
-                  onToggle={() => setExpandedSym(prev => (prev === item.symbol ? null : item.symbol))}
-                />
-              ))}
+                    onToggle={() => setExpandedSym(prev => (prev === item.symbol ? null : item.symbol))}
+                  />
+                ))
+              })()}
             </tbody>
           </table>
         </div>

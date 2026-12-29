@@ -417,3 +417,63 @@ describe('EtfCenterPage 补充对比异常/覆盖/存储受限测试', () => {
     expect(host.textContent).not.toContain('unknown')
   })
 })
+
+describe('PR #330 R2 对抗回归（P2-3/P3-1/P3-2/P3-3/P2-1 联动）', () => {
+  it('isUrlPreview=true 时显示「保持开启（本设备）」，点击写 localStorage 且剥离 etf_center 保留 tab', async () => {
+    setupApiMocks()
+    const { store } = renderPage('/etf?etf_center=1&tab=hot&foo=keep', makeMemStore())
+    await flush()
+    const btn = host.querySelector('[data-testid="etf-keep-on-device-btn"]') as HTMLButtonElement
+    expect(btn).not.toBeNull()
+    expect(btn.textContent).toContain('保持开启（本设备）')
+    await act(async () => { btn.click() })
+    await flush()
+    expect(store.data['tf-ui-v9-etf-center']).toBe('1')
+    const loc = host.querySelector('[data-testid="loc-probe"]')!.textContent!
+    expect(loc).not.toContain('etf_center=')
+    expect(loc).toContain('tab=hot')
+    expect(loc).toContain('foo=keep')
+    // 持久化后不再是 URL 预览态，「保持开启」按钮消失
+    expect(host.querySelector('[data-testid="etf-keep-on-device-btn"]')).toBeNull()
+  })
+
+  it('正常态页头副标题行尾无悬空「 · 」，存储抛错时显示提示并带分隔符', async () => {
+    setupApiMocks()
+    renderPage('/etf?etf_center=1', makeMemStore())
+    await flush()
+    const sub = Array.from(host.querySelectorAll('header p')).find(p => p.textContent?.includes('三套来源独立分列'))!
+    expect(sub.textContent!.endsWith(' · ')).toBe(false)
+    expect(sub.textContent).toBe('盘后日频数据 · 三套来源独立分列')
+  })
+
+  it('EtfActivityTab：英文 formula / missing_policy 中文映射不外露原字段名或 =null；hot_score 缺分项夹中间名次仍连续 1、2', async () => {
+    setupApiMocks()
+    ;(etfCenterApi.hot as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...HOT_RESP,
+      methodology: {
+        formula: '0.6 * amount_percentile + 0.4 * share_change_abs_rank_pct',
+        missing_policy: '任一核心分项缺失则 hot_score=null 且 unobservable_reason=UNOBSERVABLE_SAMPLING_GAP',
+        min_history_days: 5,
+      },
+      items: [
+        { symbol: '510300', name: '甲', amount_percentile: 0.9, share_change_1d: 100, share_change_abs_rank_pct: 0.9, hot_score: 0.88, unobservable_reason: null },
+        { symbol: '510301', name: '乙缺分', amount_percentile: null, share_change_1d: 0, share_change_abs_rank_pct: null, hot_score: null, unobservable_reason: 'UNOBSERVABLE_SAMPLING_GAP' },
+        { symbol: '510302', name: '丙', amount_percentile: 0.7, share_change_1d: -100, share_change_abs_rank_pct: 0.7, hot_score: 0.65, unobservable_reason: null },
+      ],
+    })
+    renderPage('/etf?etf_center=1&tab=hot')
+    await flush()
+    const mainText = host.querySelector('[data-testid="etf-center-body"]')!.textContent!
+    expect(mainText).not.toContain('amount_percentile')
+    expect(mainText).not.toContain('share_change_abs_rank_pct')
+    expect(mainText).not.toContain('=null')
+    expect(mainText).not.toContain('unobservable_reason=')
+    expect(mainText).toContain('成交额分位')
+
+    const rows = Array.from(host.querySelectorAll('[data-testid="hot-table"] tbody tr')).filter(tr => tr.querySelectorAll('td').length === 6)
+    expect(rows.length).toBe(3)
+    expect(rows[0].querySelector('td')!.textContent).toBe('1')
+    expect(rows[1].querySelector('td')!.textContent).toBe('—')
+    expect(rows[2].querySelector('td')!.textContent).toBe('2')
+  })
+})

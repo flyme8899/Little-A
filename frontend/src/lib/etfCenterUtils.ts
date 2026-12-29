@@ -256,3 +256,27 @@ export function splitContiguousSegments(
   if (cur.length > 0) segs.push(cur)
   return segs
 }
+
+/** 将后端英文 methodology 字段名与表达式清洗为中文可读说明，不外露原字段名或 =null。 */
+export function formatMethodologyFormula(formula: string | undefined): string {
+  if (!formula) return ''
+  return formula
+    .replace(/amount_percentile/g, '成交额分位')
+    .replace(/share_change_abs_rank_pct/g, '份额绝对变化分位')
+    .replace(/hot_score/g, '综合分位')
+    .replace(/\s*\*\s*/g, ' × ')
+    .replace(/\s*\+\s*/g, ' + ')
+}
+
+export function formatMethodologyPolicy(policy: string | undefined): string {
+  if (!policy) return ''
+  return policy
+    .replace(/hot_score\s*=\s*null/g, '综合分位暂缺')
+    .replace(/=\s*null/g, '暂缺')
+    .replace(/unobservable_reason\s*=/g, '不可观测原因：')
+    .replace(/unobservable_reason/g, '不可观测原因')
+    .replace(/UNOBSERVABLE_SAMPLING_GAP/g, '样本不足不可评')
+    .replace(/hot_score/g, '综合分位')
+    .replace(/amount_percentile/g, '成交额分位')
+    .replace(/share_change_abs_rank_pct/g, '份额绝对变化分位')
+}

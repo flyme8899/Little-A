@@ -100,12 +100,22 @@ export function EtfCenterPage({ localStore }: { localStore?: KVStoreLike | null 
           <div>
             <h1 className="text-base font-semibold md:text-lg">ETF 中心 · 盘后日频</h1>
             <p className="mt-0.5 text-[11px] text-muted">
-              盘后日频数据 · 三套来源独立分列 · {flag.localStorageUnavailable && <span className="text-warning">当前仅本标签页生效（本地存储不可用）</span>}
+              盘后日频数据 · 三套来源独立分列{flag.localStorageUnavailable ? <span className="text-warning"> · 当前仅本标签页生效（本地存储不可用）</span> : null}
             </p>
           </div>
 
           {/* 桌面快捷区 */}
           <div className="hidden flex-wrap items-center gap-2 md:flex">
+            {flag.isUrlPreview && (
+              <button
+                type="button"
+                data-testid="etf-keep-on-device-btn"
+                onClick={flag.enableEtfCenter}
+                className="min-h-[44px] rounded-btn border border-accent/40 bg-accent/10 px-3 text-xs font-medium text-accent hover:bg-accent/20"
+              >
+                保持开启（本设备）
+              </button>
+            )}
             <button type="button" onClick={() => setMethodologyOpen(true)} className="min-h-[44px] rounded-btn border border-border px-3 text-xs text-secondary hover:text-foreground">数据口径</button>
             <Link to="/fund-flow" className="flex min-h-[44px] items-center rounded-btn border border-border px-3 text-xs text-secondary hover:text-foreground">份额与资金 ↗</Link>
             <Link to="/dsa?section=etf" className="flex min-h-[44px] items-center rounded-btn border border-border px-3 text-xs text-secondary hover:text-foreground">ETF 轮动 ↗</Link>
@@ -131,6 +141,9 @@ export function EtfCenterPage({ localStore }: { localStore?: KVStoreLike | null 
             </button>
             {mobileMoreOpen && (
               <div className="absolute right-0 z-30 mt-1 flex w-56 flex-col gap-1 rounded-card border border-border bg-surface p-2 shadow-lg" data-testid="mobile-more-menu">
+                {flag.isUrlPreview && (
+                  <button type="button" onClick={() => { flag.enableEtfCenter(); setMobileMoreOpen(false) }} className="min-h-[44px] rounded px-2 text-left text-xs text-accent">保持开启（本设备）</button>
+                )}
                 <button type="button" onClick={() => { setMethodologyOpen(true); setMobileMoreOpen(false) }} className="min-h-[44px] rounded px-2 text-left text-xs">数据口径</button>
                 <Link to="/fund-flow" onClick={() => setMobileMoreOpen(false)} className="flex min-h-[44px] items-center rounded px-2 text-xs">份额与资金 ↗</Link>
                 <Link to="/dsa?section=etf" onClick={() => setMobileMoreOpen(false)} className="flex min-h-[44px] items-center rounded px-2 text-xs">ETF 轮动 ↗</Link>
