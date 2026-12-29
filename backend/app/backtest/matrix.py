@@ -66,7 +66,7 @@ except ImportError:
 
     prange = range
 
-_MATRIX_CACHE_VERSION = 1
+_MATRIX_CACHE_VERSION = 2
 # 6: total_shares 从「当前股本广播」改为按交易日的股本矩阵。
 # 7: price_limit_pct / ST 过滤按 st_history 区间, 不再把当前名称套到每一天。
 # 8: 历史总股本严格按公告日 (缺 announce_date 的行不再回退 period_end), 旧缓存作废。
@@ -740,7 +740,7 @@ def build_market_data_matrix(
     high = float_matrix("high")
     low = float_matrix("low")
     close = float_matrix("close")
-    volume = float_matrix("volume", 0.0 if "volume" in panel.columns else 1.0)
+    volume = float_matrix("volume", np.nan if "volume" in panel.columns else 1.0)
     limit_up_locked = _bool_matrix(panel, "signal_limit_up", shape, time_id, asset_id)
     limit_down_locked = _bool_matrix(panel, "signal_limit_down", shape, time_id, asset_id)
     tradable = _tradable_matrix(open_, high, low, close, volume)
@@ -1614,6 +1614,8 @@ def _build_market_data_matrix_cache_from_dataset(
                 name: _open_matrix_memmap(data_path, spec, mapped)
                 for name, spec in array_specs.items()
             }
+            # 稀疏截断文件默认全 0；缺失成交量必须保持 NaN，与内存面板路径一致
+            arrays["volume"][:] = np.nan
             fields = {
                 name: _open_matrix_memmap(data_path, spec, mapped)
                 for name, spec in field_specs.items()

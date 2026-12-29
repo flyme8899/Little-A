@@ -5,7 +5,6 @@ from datetime import date, timedelta
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
 import pytest
 
 from app.backtest import matrix as matrix_module
@@ -42,18 +41,47 @@ def test_d1_matrix_preserves_null_as_nan_and_true_zero_as_zero():
 
 
 def test_d1_dataset_builder_and_direct_builder_agree_on_null_and_zero(tmp_path):
-    volumes: list[float | None] = [1000.0] * 6 + [None, 0.0, 1500.0]
-    panel = _panel_with_volumes(volumes)
+    from app.backtest.matrix import load_market_data_matrix_from_parquet
+
+    market_root = tmp_path / "kline_daily_enriched"
+    days = [date(2024, 1, 1) + timedelta(days=i) for i in range(7)]
+    rows = []
+    for idx, day in enumerate(days):
+        # A 股：含 None、真 0.0、正常正量；B 股：第 3 日缺行
+        rows.append({
+            "symbol": "000001.SZ", "date": day,
+            "open": 10.0, "high": 10.3, "low": 9.8, "close": 10.1 + idx * 0.01,
+            "volume": [1000.0, 1000.0, 1000.0, None, 0.0, 1200.0, 1500.0][idx],
+            "amount": 10000.0,
+        })
+        if idx != 3:
+            rows.append({
+                "symbol": "000002.SZ", "date": day,
+                "open": 20.0, "high": 20.3, "low": 19.8, "close": 20.1,
+                "volume": 2000.0, "amount": 20000.0,
+            })
+    panel = pl.DataFrame(rows).sort(["symbol", "date"])
+    for day in days:
+        partition = market_root / f"date={day.isoformat()}"
+        partition.mkdir(parents=True)
+        panel.filter(pl.col("date") == day).write_parquet(partition / "part.parquet")
+    instruments = pl.DataFrame({"symbol": ["000001.SZ", "000002.SZ"], "name": ["A", "B"]})
+
     direct = build_market_data_matrix(panel)
-    # 路径 B 的 _arrow_float_values 对 null / NaN / Inf 一律保留 NaN，0.0 原样保留
-    arrow = pa.array([1000.0, None, 0.0, float("nan"), float("inf"), -1.0], type=pa.float64())
-    scanned = matrix_module._arrow_float_values(arrow, null_fill=np.nan)
-    assert np.isnan(scanned[1]) and np.isnan(scanned[3]) and np.isnan(scanned[4])
-    assert scanned[0] == 1000.0 and scanned[2] == 0.0 and scanned[5] == -1.0
-    # 直接路径相同输入（null / 0 / 正量）逐位一致，null_fill 默认值为 np.nan
-    assert np.isnan(direct.volume[6, 0])
-    assert direct.volume[7, 0] == 0.0
-    assert direct.volume[8, 0] == 1500.0
+    from_dataset = load_market_data_matrix_from_parquet(
+        market_root, days[0], days[-1], field_columns=set(),
+        instruments=instruments, cache_root=None,
+    )
+    assert direct.symbols == from_dataset.symbols
+    assert np.array_equal(direct.volume, from_dataset.volume, equal_nan=True)
+    a = direct.symbols.index("000001.SZ")
+    b = direct.symbols.index("000002.SZ")
+    assert np.isnan(direct.volume[3, a]) and np.isnan(from_dataset.volume[3, a])
+    assert np.isnan(direct.volume[3, b]) and np.isnan(from_dataset.volume[3, b])
+    assert direct.volume[4, a] == 0.0 and from_dataset.volume[4, a] == 0.0
+    assert direct.volume[6, a] == 1500.0 and from_dataset.volume[6, a] == 1500.0
+    prev5_mean = float(np.nanmean(direct.volume[0:3, a]))
+    assert not (direct.volume[3, a] / prev5_mean <= 0.7)
     assert matrix_module._DIRECT_MATRIX_LOADER_VERSION >= 11
 
 
