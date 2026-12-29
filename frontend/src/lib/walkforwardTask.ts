@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { request } from './api'
+import { request, type ShareAsofMode } from './api'
 
 /** Walk-forward 任务管理 (SSE + job_key 回吐 + 重连)。镜像 optimizerTask。 */
 
@@ -66,6 +66,7 @@ export interface StartWalkForwardParams {
   start?: string | null
   end?: string | null
   mode?: 'position' | 'full'
+  share_asof_mode?: ShareAsofMode
 }
 
 let current: WalkForwardTask | null = null
@@ -224,6 +225,7 @@ export function startWalkForward(params: StartWalkForwardParams): void {
     start: params.start ?? undefined,
     end: params.end ?? undefined,
     mode: params.mode,
+    share_asof_mode: params.share_asof_mode ?? 'display_compat',
   })
 
   localStorage.setItem(RECONNECT_KEY, qs)

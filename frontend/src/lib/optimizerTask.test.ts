@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const requestMock = vi.hoisted(() => vi.fn())
 vi.mock('./api', () => ({ request: requestMock }))
+vi.stubGlobal('EventSource', class { addEventListener() {} close() {} })
 
 const storage = vi.hoisted(() => {
   const data = new Map<string, string>()
@@ -21,7 +22,7 @@ const storage = vi.hoisted(() => {
   }
 })
 
-import { stopOptimize } from './optimizerTask'
+import { startOptimize, stopOptimize } from './optimizerTask'
 
 beforeEach(() => {
   storage.data.clear()
@@ -58,4 +59,16 @@ it('取消请求失败被静默吞掉，不产生未处理异常', async () => {
 
   expect(requestMock).toHaveBeenCalledTimes(1)
   expect(storage.api.getItem('optimizer_job_key')).toBeNull()
+})
+
+it('startOptimize 默认 display_compat 与显式 strict_pit 透传到 /api/backtest/optimize/stream', () => {
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} })
+  startOptimize({ strategy_id: 's1', param_grid: { a: [1, 2] }, objective: 'sortino' })
+  expect(storage.data.get('optimizer_reconnect')).toContain('share_asof_mode=display_compat')
+  stopOptimize()
+  storage.data.set('optimizer_reconnect', '')
+
+  startOptimize({ strategy_id: 's1', param_grid: { a: [1, 2] }, objective: 'sortino', share_asof_mode: 'strict_pit' })
+  expect(storage.data.get('optimizer_reconnect')).toContain('share_asof_mode=strict_pit')
+  stopOptimize()
 })

@@ -21,7 +21,7 @@ const storage = vi.hoisted(() => {
   }
 })
 
-import { stopWalkForward } from './walkforwardTask'
+import { startWalkForward, stopWalkForward } from './walkforwardTask'
 
 beforeEach(() => {
   storage.data.clear()
@@ -58,4 +58,16 @@ it('取消请求失败被静默吞掉，不产生未处理异常', async () => {
 
   expect(requestMock).toHaveBeenCalledTimes(1)
   expect(storage.api.getItem('walkforward_job_key')).toBeNull()
+})
+
+it('startWalkForward 默认 display_compat 与显式 strict_pit 透传到 /api/backtest/walkforward/stream', () => {
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} })
+  startWalkForward({ strategy_id: 's1', param_grid: { a: [1] }, objective: 'sortino', train_days: 60, test_days: 20, step_days: 20 })
+  expect(storage.data.get('walkforward_reconnect')).toContain('share_asof_mode=display_compat')
+  stopWalkForward()
+  storage.data.set('walkforward_reconnect', '')
+
+  startWalkForward({ strategy_id: 's1', param_grid: { a: [1] }, objective: 'sortino', train_days: 60, test_days: 20, step_days: 20, share_asof_mode: 'strict_pit' })
+  expect(storage.data.get('walkforward_reconnect')).toContain('share_asof_mode=strict_pit')
+  stopWalkForward()
 })

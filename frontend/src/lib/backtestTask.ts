@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { ApiError, request, requestRaw, type StrategyBacktestResult } from './api'
+import { ApiError, request, requestRaw, type ShareAsofMode, type StrategyBacktestResult } from './api'
 
 /**
  * 全局回测任务管理 (SSE 模式 + 任务缓存 + 重连支持)。
@@ -220,6 +220,7 @@ export function startBacktest(params: {
   overlay_children?: OverlayChild[] | null
   merge_mode?: 'union' | 'intersect'
   min_confirm?: number
+  share_asof_mode?: ShareAsofMode
 }): void {
   // 取消之前的任务状态
   if (eventSource) {
@@ -265,6 +266,7 @@ export function startBacktest(params: {
     min_confirm: params.overlay_children && params.overlay_children.length >= 2
       ? (params.min_confirm ?? 0)
       : undefined,
+    share_asof_mode: params.share_asof_mode ?? 'display_compat',
   })
 
   // 存 reconnect 信息 (刷新后用)

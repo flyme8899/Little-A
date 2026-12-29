@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Play, Square, Trophy } from 'lucide-react'
-import { api, type StrategyDetail } from '@/lib/api'
+import { api, type ShareAsofMode, type StrategyDetail } from '@/lib/api'
 import { fmtPct } from '@/lib/format'
 import { EmptyState } from '@/components/EmptyState'
 import { DatePicker } from '@/components/DatePicker'
@@ -21,6 +21,7 @@ import {
   StrategySelect,
   SweepParamList,
   CombosHint,
+  ShareAsofModeSelect,
 } from './components/paramSweep'
 
 const TODAY = new Date().toISOString().slice(0, 10)
@@ -40,6 +41,7 @@ export function StrategyOptimizer() {
   const [start, setStart] = useState(ONE_YEAR_AGO)
   const [end, setEnd] = useState(TODAY)
   const [mode, setMode] = useState<'position' | 'full'>('position')
+  const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>('display_compat')
 
   // 刷新/切页后: 恢复未完成的优化任务
   useEffect(() => {
@@ -63,6 +65,7 @@ export function StrategyOptimizer() {
       start,
       end,
       mode,
+      share_asof_mode: shareAsofMode,
     })
   }
 
@@ -103,6 +106,8 @@ export function StrategyOptimizer() {
             <option value="full">全量独立</option>
           </select>
         </div>
+
+        <ShareAsofModeSelect value={shareAsofMode} onChange={setShareAsofMode} />
 
         <SweepParamList params={sweep.params} sweeps={sweep.sweeps} updateSweep={sweep.updateSweep} />
         <CombosHint show={!!sweep.strategyId} combos={sweep.combos} gridError={sweep.gridError} />

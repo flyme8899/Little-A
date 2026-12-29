@@ -330,6 +330,14 @@ function readEtfSessionPreview(): string | null {
   }
 }
 
+function removeEtfSessionPreview(): void {
+  try {
+    window.sessionStorage.removeItem(ETF_CENTER_SESSION_PREVIEW_KEY)
+  } catch {
+    // sessionStorage 不可用时静默降级
+  }
+}
+
 function writeEtfSessionPreview(value: string): boolean {
   try {
     window.sessionStorage.setItem(ETF_CENTER_SESSION_PREVIEW_KEY, value)
@@ -400,10 +408,13 @@ function readLocalPrefForState(store: KVStoreLike | null, st: EtfCenterStoreStat
   if (!store) return null
   try {
     const val = store.getItem(ETF_CENTER_LOCAL_STORAGE_KEY)
-    if (st.subscribers.size === 0) st.storageUnavailable = false
     return val
   } catch {
-    st.storageUnavailable = true
+    if (!st.storageUnavailable) {
+      st.storageUnavailable = true
+      // 渲染期不做同步 setState 通知，排到微任务异步唤醒其它同 store 订阅者
+      queueMicrotask(() => bumpStoreVersion(st))
+    }
     return null
   }
 }
@@ -453,6 +464,8 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
       const onStorage = (e: StorageEvent) => {
         if (e.key === null || e.key === ETF_CENTER_LOCAL_STORAGE_KEY) {
           st.memoryFallback = null
+          // P3-A 跨标签同步时清掉本标签非当前 URL 预览的历史 sessionPreview，避免遮挡 localStorage 新值
+          removeEtfSessionPreview()
           bumpStoreVersion(st)
         }
       }
@@ -461,9 +474,17 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
     }
     return () => {
       st.subscribers.delete(onStoreChange)
-      if (st.subscribers.size === 0 && st.storageListener) {
-        window.removeEventListener('storage', st.storageListener)
-        st.storageListener = null
+      if (st.subscribers.size === 0) {
+        if (st.storageListener) {
+          window.removeEventListener('storage', st.storageListener)
+          st.storageListener = null
+        }
+        // P3-B localStore=null 且写失败留下的 memoryFallback 不跨挂载残留
+        if (st === nullStoreState) {
+          st.memoryFallback = null
+          st.storageUnavailable = false
+          nullStoreState = null
+        }
       }
     }
   }, [st])
@@ -481,16 +502,18 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
   }, [location.search, st])
 
   const enableEtfCenter = useCallback(() => {
-    let localOk = true
+    let localOk = localStore !== null
     try {
       localStore?.setItem(ETF_CENTER_LOCAL_STORAGE_KEY, '1')
     } catch {
       localOk = false
     }
-    const sessionOk = writeEtfSessionPreview('1')
+    // P3-A 显式写 localStorage 成功时清掉本标签 session 预览，让 localStorage 成为真源（跨标签不被 session 遮蔽）；
+    // 仅在写失败或无 localStore 时写 sessionStorage 兜底。
+    if (localOk) removeEtfSessionPreview()
+    const sessionOk = localOk ? true : writeEtfSessionPreview('1')
     st.storageUnavailable = !localOk
-    const persisted = localOk && sessionOk
-    st.memoryFallback = persisted ? null : true
+    st.memoryFallback = sessionOk ? null : true
     bumpStoreVersion(st)
     const loc = locationRef.current
     if (readEtfCenterUrlParam(loc.search) !== null) {
@@ -503,16 +526,16 @@ export function useEtfCenterFlag(localStore: KVStoreLike | null): {
   }, [localStore, st, navigate])
 
   const disableEtfCenter = useCallback(() => {
-    let localOk = true
+    let localOk = localStore !== null
     try {
       localStore?.setItem(ETF_CENTER_LOCAL_STORAGE_KEY, '0')
     } catch {
       localOk = false
     }
-    const sessionOk = writeEtfSessionPreview('0')
+    if (localOk) removeEtfSessionPreview()
+    const sessionOk = localOk ? true : writeEtfSessionPreview('0')
     st.storageUnavailable = !localOk
-    const persisted = localOk && sessionOk
-    st.memoryFallback = persisted ? null : false
+    st.memoryFallback = sessionOk ? null : false
     bumpStoreVersion(st)
     const loc = locationRef.current
     navigate(

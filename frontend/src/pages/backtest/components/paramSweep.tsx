@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { StrategyDetail, StrategyParamDef } from '@/lib/api'
+import type { ShareAsofMode, StrategyDetail, StrategyParamDef } from '@/lib/api'
 
 /** 参数扫描配置的共享逻辑与 UI — 优化器与 walk-forward 复用。 */
 
@@ -193,6 +193,33 @@ export function CombosHint({ show, combos, gridError }: { show: boolean; combos:
         : combos === 0
           ? '请至少勾选一个参数'
           : `共 ${combos} 组参数组合${combos > GRID_MAX_COMBINATIONS ? ` — 超过上限 ${GRID_MAX_COMBINATIONS}, 请增大 step 或缩小范围` : ''}`}
+    </div>
+  )
+}
+
+/** 股本与换手率口径选择（回测 / 优化 / Walk-Forward 共用，默认 display_compat，纯中文零生硬术语）。 */
+export function ShareAsofModeSelect({
+  value,
+  onChange,
+}: {
+  value: ShareAsofMode
+  onChange: (v: ShareAsofMode) => void
+}) {
+  return (
+    <div data-testid="share-asof-mode-field">
+      <label className="mb-1 block text-xs font-medium text-secondary">股本与换手率口径</label>
+      <select
+        aria-label="股本与换手率口径"
+        value={value}
+        onChange={e => onChange(e.target.value as ShareAsofMode)}
+        className={INPUT_CLS}
+      >
+        <option value="display_compat">显示兼容（默认）</option>
+        <option value="strict_pit">严格时点（PIT）</option>
+      </select>
+      <p className="mt-1 text-[10px] leading-4 text-muted">
+        严格时点仅使用回测当日已公告股本与不复权价重算市值/换手率，缺数据时不回填；仅支持矩阵类策略，不支持的策略将由后端显式提示。
+      </p>
     </div>
   )
 }

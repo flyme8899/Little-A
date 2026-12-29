@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { request } from './api'
+import { request, type ShareAsofMode } from './api'
 
 /**
  * 参数优化任务管理 (SSE 模式 + 重连)。镜像 backtestTask, 结果为排名 dict。
@@ -74,6 +74,7 @@ export interface StartOptimizeParams {
   position_sizing?: string
   mode?: 'position' | 'full'
   holding_days?: number
+  share_asof_mode?: ShareAsofMode
 }
 
 let current: OptimizerTask | null = null
@@ -243,6 +244,7 @@ export function startOptimize(params: StartOptimizeParams): void {
     position_sizing: params.position_sizing,
     mode: params.mode,
     holding_days: params.holding_days,
+    share_asof_mode: params.share_asof_mode ?? 'display_compat',
   })
 
   localStorage.setItem(RECONNECT_KEY, qs)
