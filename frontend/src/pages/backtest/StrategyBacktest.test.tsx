@@ -17,6 +17,9 @@ const state = vi.hoisted(() => ({
   startBacktestCalls: [] as any[],
   stopBacktestCalls: 0,
   taskError: null as string | null,
+  taskResult: null as any,
+  taskCache: null as any,
+  taskIsPending: false,
   tryReconnectValue: false,
   reconnectShareAsofMode: 'display_compat' as string,
   pendingTask: false,
@@ -57,9 +60,18 @@ vi.mock('@/lib/backtestTask', () => ({
   stopBacktest: () => { state.stopBacktestCalls += 1 },
   tryReconnect: () => state.tryReconnectValue,
   getReconnectShareAsofMode: () => state.reconnectShareAsofMode,
-  useBacktestTask: () => (state.taskError || state.pendingTask
-    ? { id: 1, isPending: !!state.pendingTask, result: null, progress: null, error: state.taskError, reconnecting: false }
-    : null),
+  useBacktestTask: () => {
+    const key = `${state.taskError}|${state.pendingTask}|${state.taskIsPending}|${!!state.taskResult}`
+    if (state.taskCache?.key !== key) {
+      state.taskCache = {
+        key,
+        val: (state.taskError || state.pendingTask || state.taskResult)
+          ? { id: 1, isPending: state.taskResult ? state.taskIsPending : !!state.pendingTask, result: state.taskResult, progress: null, error: state.taskError, reconnecting: false }
+          : null,
+      }
+    }
+    return state.taskCache.val
+  },
 }))
 
 vi.mock('@/lib/api', async () => {
@@ -136,6 +148,9 @@ beforeEach(() => {
   state.startBacktestCalls.length = 0
   state.stopBacktestCalls = 0
   state.taskError = null
+  state.taskResult = null
+  state.taskCache = null
+  state.taskIsPending = false
   state.tryReconnectValue = false
   state.reconnectShareAsofMode = 'display_compat'
   state.pendingTask = false
@@ -306,5 +321,65 @@ describe('PR #332 R2 P3-2 / P3-3：旧候选复位与持久化/重连回填', ()
     await flush()
     sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
     expect(sel.value).toBe('strict_pit')
+  })
+})
+
+describe('PR #332 R3 P3-N1：切口径不覆写旧结果口径与页签', () => {
+  it('回测完成后切换口径选择框：strategyBacktestLast.shareAsofMode 保持原运行口径，结果页签不重置回 daily', async () => {
+    state.presets = [preset('ma_golden_cross', 'builtin', '均线金叉')]
+    // 先以 display_compat 运行
+    mount()
+    await flush()
+    await act(async () => { (container.querySelector('[data-strategy-id="ma_golden_cross"]') as HTMLButtonElement).click() })
+    await flush()
+
+    const sel = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    expect(sel.value).toBe('display_compat')
+    await act(async () => { buttonByText('运行回测')!.click() })
+    await flush()
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
+
+    // 模拟任务完成返回 result（需触发 backtestTask 引用变化以跑持久化 effect）
+    state.taskResult = {
+      run_id: 'r1', config: {}, stats: {}, equity_curve: [],
+      trades: [{ symbol: '000001', entry_date: '2026-01-01', exit_date: '2026-01-02', entry_price: 1, exit_price: 1.1, pnl_pct: 10, duration: 1, exit_reason: 'sell' }],
+      per_symbol_stats: [{ symbol: '000001', n_trades: 1, total_return: 10, win_rate: 100, best: 10, worst: 10 }],
+      strategy_info: { id: 'ma_golden_cross', name: '均线金叉' }, elapsed_ms: 100, error: null,
+    }
+    state.taskIsPending = false
+    const renderWithTask = () => act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/backtest']}><StrategyBacktest /></MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    renderWithTask()
+    await flush()
+
+    const savedAfterRun = storage.strategyBacktestLast.get(null)
+    expect(savedAfterRun?.shareAsofMode).toBe('display_compat')
+
+    // 切结果页签到「交易明细」
+    const tradesTabBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.startsWith('交易明细')) as HTMLButtonElement | undefined
+    expect(tradesTabBtn, 'trades tab button').toBeTruthy()
+    await act(async () => { tradesTabBtn!.click() })
+    const beforeActive = Array.from(container.querySelectorAll('button')).find(b => b.className.includes('border-accent') && b.textContent?.startsWith('交易明细'))
+    expect(beforeActive).toBeTruthy()
+
+    // 用户切换口径选择框为 strict_pit
+    const selNow = container.querySelector('select[aria-label="股本与换手率口径"]') as HTMLSelectElement
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')!.set!
+    act(() => { setter.call(selNow, 'strict_pit'); selNow.dispatchEvent(new Event('change', { bubbles: true })) })
+    await flush(3)
+
+    // 1) 存储 shareAsofMode 不被错配成 strict_pit
+    expect(storage.strategyBacktestLast.get(null)?.shareAsofMode).toBe('display_compat')
+    // 2) 结果页签不被重置回 daily（交易明细面板仍在）
+    expect(container.textContent).toContain('000001')
+    const activeTab = Array.from(container.querySelectorAll('button')).find(b =>
+      (b.textContent?.startsWith('交易明细') || b.textContent?.startsWith('每日交易')) && b.className.includes('border-accent'),
+    )
+    expect(activeTab?.textContent).toContain('交易明细')
   })
 })

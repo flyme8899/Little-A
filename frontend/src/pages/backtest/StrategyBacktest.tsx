@@ -1069,6 +1069,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const [holdingDays, setHoldingDays] = useState(saved?.holdingDays ?? '5')
   const [highGranularity, setHighGranularity] = useState(saved?.minuteFill ?? false)
   const [shareAsofMode, setShareAsofMode] = useState<ShareAsofMode>(saved?.shareAsofMode === 'strict_pit' ? 'strict_pit' : 'display_compat')
+  // P3-N1 记录当前/最近一次发起回测的真实运行口径，落盘时只写它而非之后用户切到的下拉框值
+  const runShareAsofModeRef = useRef<ShareAsofMode>(saved?.shareAsofMode === 'strict_pit' ? 'strict_pit' : 'display_compat')
   // 市场环境过滤(空=不过滤)
   const [regimeStates, setRegimeStates] = useState<string[]>(saved?.regimeStates ?? [])
   const [regimeMinScore, setRegimeMinScore] = useState<number | ''>(saved?.regimeMinScore ?? '')
@@ -1265,7 +1267,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
 
   // 刷新页面后: 从 localStorage 恢复未完成的回测任务
   useEffect(() => {
-    if (tryReconnect()) setShareAsofMode(getReconnectShareAsofMode())
+    if (tryReconnect()) {
+      const reconnMode = getReconnectShareAsofMode()
+      runShareAsofModeRef.current = reconnMode
+      setShareAsofMode(reconnMode)
+    }
   }, [])
 
   useEffect(() => {
@@ -1317,7 +1323,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         mode: simMode,
         holdingDays,
         minuteFill: isMinuteStrategy ? false : highGranularity,
-        shareAsofMode,
+        shareAsofMode: runShareAsofModeRef.current,
         regimeStates,
         regimeMinScore,
         params: strategyParams,
@@ -1328,7 +1334,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         result: backtestTask.result,
       })
     }
-  }, [backtestTask, shareAsofMode])
+  }, [backtestTask])
 
   // ── AI 自助创建 (回测页内闭环, 不跳选股页) ──
   /**
@@ -1442,6 +1448,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       // 叠加: 子策略 >=2 才发; strategy_id 传占位 (服务端会覆盖成同一个值),
       // merge_mode 由用户切换决定 (默认 intersect), 权重均等。
       if (!overlayReady) return
+      runShareAsofModeRef.current = shareAsofMode
       startBacktest({
         strategy_id: EPHEMERAL_OVERLAY_STRATEGY_ID,
         overlay_children: overlayChildren,
@@ -1475,6 +1482,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     const requestOverrides = detail
       ? normalizeStrategyOverrides(detail, overrides)
       : overrides
+    runShareAsofModeRef.current = shareAsofMode
     startBacktest({
       strategy_id: selectedStrategy,
       asset_type: assetType,
