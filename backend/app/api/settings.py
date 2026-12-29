@@ -70,8 +70,13 @@ def get_settings() -> dict:
         current_ai_round_checkpoint,
     )
 
+    from app.news import mp_fetch
+
     key = secrets_store.get_tickflow_key()
     ai_provider = secrets_store.get_ai_config("ai_provider", settings.ai_provider)
+    fetch_key = mp_fetch.fetch_api_key()
+    tokenhub_key = mp_fetch.tokenhub_api_key()
+    tokenhub_search_key = mp_fetch.tokenhub_search_api_key()
     return {
         "mode": tf_client.current_mode(),
         "tickflow_api_key_masked": secrets_store.mask(key),
@@ -99,6 +104,22 @@ def get_settings() -> dict:
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
         "ai_round_checkpoint": current_ai_round_checkpoint(),
+        # 网页搜索与抓取的只读脱敏状态；密钥只回掩码，绝不下发明文。
+        "web_tools": {
+            "fetch_provider": mp_fetch.fetch_provider(),
+            "fetch_fallback_enabled": mp_fetch.fallback_enabled(),
+            "fetch_ready": mp_fetch.fallback_ready(),
+            "has_fetch_api_key": bool(fetch_key),
+            "fetch_api_key_masked": secrets_store.mask(fetch_key),
+            "has_tokenhub_api_key": bool(tokenhub_key),
+            "tokenhub_api_key_masked": secrets_store.mask(tokenhub_key),
+            "tokenhub_search_enabled": mp_fetch.tokenhub_search_enabled(),
+            "has_tokenhub_search_api_key": bool(tokenhub_search_key),
+            "tokenhub_search_api_key_masked": secrets_store.mask(tokenhub_search_key),
+            "tokenhub_search_timeout_seconds": mp_fetch.tokenhub_search_timeout(),
+            "tokenhub_search_max_results": mp_fetch.tokenhub_search_max_results(),
+            "tokenhub_search_need_content": mp_fetch.tokenhub_search_need_content(),
+        },
     }
 
 

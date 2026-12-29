@@ -271,9 +271,24 @@ class Settings(BaseSettings):
     vision_ai_api_key: str = ""
     vision_ai_base_url: str = "https://tokenhub.tencentmaas.com/v1"
     vision_ai_model: str = "deepseek/deepseek-v4-flash-vision-exp"
-    # 微信申赎稿的 DeepSeek Fetch 兜底。开关默认关；密钥只给这个兜底用。
+    # 微信申赎稿的 Fetch 兜底。开关默认关；默认仍走 DeepSeek 官方地址与
+    # DEEPSEEK_API_KEY，可用 ETF_FLOW_FETCH_PROVIDER 切换为 TokenHub 或 AI 配置。
     etf_flow_fetch_fallback: str = ""
     deepseek_api_key: str = ""
+    # TokenHub 搜索/抓取工具共用凭据与接口基址（工具接口为 <base>/tools/<search|fetch>）。
+    tokenhub_api_key: str = ""
+    tokenhub_base_url: str = "https://tokenhub.tencentmaas.com/v1"
+    # Fetch 提供方: deepseek（默认）| ai（复用 AI_BASE_URL/AI_API_KEY）| tokenhub。
+    etf_flow_fetch_provider: str = ""
+    # 显式覆盖 Fetch 地址与 Key，优先级高于提供方默认解析；默认留空。
+    etf_flow_fetch_url: str = ""
+    etf_flow_fetch_api_key: str = ""
+    # 搜索 TokenHub Web Search 提供方（默认关闭；关闭时搜索链路完全不变）。
+    tokenhub_search_enabled: str = ""
+    tokenhub_search_api_key: str = ""
+    tokenhub_search_timeout: float = 20.0
+    tokenhub_search_max_results: int = 5
+    tokenhub_search_need_content: str = ""
     # 钉钉推送默认全关。总开关和每一类都要打开才会发。
     news_push_enabled: str = ""
     news_push_hot_enabled: str = ""

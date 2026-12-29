@@ -41,9 +41,10 @@ reasoning_effort=low，并把上限提到 16384。空内容再试一次；若是
 长链，也用那条。拼不出来，或页面仍然不是微信原文时，把长链交给 DeepSeek Fetch；
 只有临时链时也把临时链交过去。两种地址都没有就改看网易号，不把这一轮直接判死。
 
-微信稿还有一层 DeepSeek Fetch 兜底（``ETF_FLOW_FETCH_FALLBACK=true`` 且配置了
-``DEEPSEEK_API_KEY``）：原文页抓不到、页里没有表格图片、或视觉抽取失败时，把
-清洗过的长链（没有长链时用临时签名链）交给 DeepSeek，解析它识别出的表格。
+微信稿还有一层 Fetch 兜底（``ETF_FLOW_FETCH_FALLBACK=true`` 且配置了 Fetch Key，
+默认 ``DEEPSEEK_API_KEY``，也可切到 TokenHub 或复用 AI 配置）：原文页抓不到、
+页里没有表格图片、或视觉抽取失败时，把清洗过的长链（没有长链时用临时签名链）
+交给 Fetch，解析它识别出的表格。
 网易号没有微信地址，不走兜底。
 兜底结果通常缺全市场和宽基，``raw_json`` 里 ``via`` 记为 ``deepseek_fetch``。
 """
@@ -74,11 +75,12 @@ from app.news.extract import StructuredStock
 from app.news.host_collector import send_dingtalk
 from app.news.mp_fetch import (
     FetchFallbackError,
-    deepseek_api_key,
     fallback_ready,
+    fetch_api_key,
     fetch_article,
     fetchable_wechat_url,
     parse_flow_markdown,
+    redaction_secrets,
     sanitize_wechat_url,
     signed_article_id,
     signed_wechat_url,
@@ -2577,8 +2579,8 @@ def _fetch_check(url: str, root: Path) -> int:
     if not target:
         print("只接受带 __biz/mid/idx/sn 的微信长链，或带 src/signature 的临时链")
         return 2
-    if not deepseek_api_key():
-        print("未配置 DEEPSEEK_API_KEY")
+    if not fetch_api_key():
+        print("未配置 Fetch API Key（DEEPSEEK_API_KEY / TOKENHUB_API_KEY / ETF_FLOW_FETCH_API_KEY）")
         return 1
     client = _page_client()
     try:
@@ -3790,7 +3792,7 @@ def _load_budget(path: Path) -> dict:
 
 def _public_error(exc: BaseException) -> str:
     text = str(exc).replace("\n", " ")
-    for key in (vision_api_key(), deepseek_api_key()):
+    for key in (vision_api_key(), *redaction_secrets()):
         if key and len(key) >= 6:
             text = text.replace(key, "***")
     text = re.sub(r"Bearer\s+\S+", "Bearer ***", text)

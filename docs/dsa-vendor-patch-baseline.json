@@ -85,7 +85,7 @@
     },
     {
       "path": "src/config.py",
-      "sha256_lf": "c27c592e10ca6b21c2a1f957c55b646a4a341666ae231c5ab668e4cedb588a82",
+      "sha256_lf": "cc2a772c8f14c3b5f2c9047a60f8cc08681054dd922728ff9c639c144bc7bb11",
       "purpose": "Local config keys including DSA_REVIEW_DINGTALK_WEBHOOK_URL"
     },
     {
@@ -95,7 +95,7 @@
     },
     {
       "path": "src/core/config_registry.py",
-      "sha256_lf": "929918b745ed7b07594d3dfc887be64e65541fa7bb7f5ffc95797f2ebb783baf",
+      "sha256_lf": "fec161452d42f564655d8bff41c6db5271f00e2c4e80adcc1a61acc232369a72",
       "purpose": "Registry entries for local config fields"
     },
     {
@@ -117,6 +117,11 @@
       "path": "src/notification_sender/dingtalk_sender.py",
       "sha256_lf": "e691c1248bd930a86cab5f461a5c8586e57bc74bc0d10e4c08c7f849f0e4f339",
       "purpose": "DingTalk review sender isolation patch"
+    },
+    {
+      "path": "src/search_service.py",
+      "sha256_lf": "cc08d051ac102e90cf2016d778b854829a3c920c7abc155b6972b11006b39c74",
+      "purpose": "TokenHub Web Search provider (env-configurable, default off, priority after Anspire)"
     },
     {
       "path": "src/services/backtest_service.py",
@@ -517,7 +522,6 @@
     "src/schemas/market_light.py": "7407fa0c3cf94480bf302df78376a743bb54378c31d0656e32001cf9a2313c20",
     "src/schemas/market_structure.py": "546c9c39b1dcc34027dc37664eb335da007985447624b598936650bb67c72f15",
     "src/schemas/report_schema.py": "ce90f790650761a958295ea91b3196ae58debcb5e1349b084b004ceec513a3b4",
-    "src/search_service.py": "8fb9ec8993f3b2440e7dc94d1f55ab72ab23e87c1d469dcfbc7c647927adc5c4",
     "src/services/__init__.py": "5b5000f38999630da054a78098da8e82d949180b70b2bc09d2b0aee93b080959",
     "src/services/agent_backend_status_service.py": "5dd5711c76df2165ea5b4ed9148d9b907a8359a66596b1720c66fe545d53d75c",
     "src/services/agent_chat_session_service.py": "00f06904c0e65a305e22cb4165100631978e4ce6ccdf5755983def05e1244d5c",
