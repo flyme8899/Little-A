@@ -30,6 +30,7 @@ DEFERRED_CAPABILITIES = [
     "intraday_iopv_premium_discount",
     "intraday_minute_style_thermometer",
 ]
+_MAX_OUT_OF_WINDOW_SHARE_SCAN = 250
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ETF_CODE_RE = re.compile(r"^\d{6}$")
 _SORT_FIELDS = frozenset({
@@ -603,14 +604,28 @@ def _share_window_scan(
     for ex, counts in per_exchange_day_counts.items():
         if counts:
             latest_by_exchange[ex] = max(counts)
-    for d in reversed(all_share_dates):
-        unresolved = [ex for ex, latest in latest_by_exchange.items() if latest is None or d > latest]
-        if not unresolved:
-            break
-        if d in window_set:
-            continue
-        # 窗口外日仅用目录名无法判定交易所归属，不猜测覆盖已解析的最新日
-        _ = unresolved
+    unresolved = {ex for ex, latest in latest_by_exchange.items() if latest is None}
+    scanned = 0
+    if unresolved:
+        # 窗口外分区仅用于补全全盘最新交易日，最多回看 _MAX_OUT_OF_WINDOW_SHARE_SCAN 个分区
+        for d in reversed(all_share_dates):
+            if not unresolved or scanned >= _MAX_OUT_OF_WINDOW_SHARE_SCAN:
+                break
+            if d in window_set:
+                continue
+            scanned += 1
+            frame = ff_store.read_partition(root, "etf_shares", d)
+            if frame.is_empty() or "code" not in frame.columns:
+                continue
+            symbols_col = frame["symbol"].to_list() if "symbol" in frame.columns else frame["code"].to_list()
+            codes = [str(c or "").strip() for c in frame["code"].to_list()]
+            for code, sym in zip(codes, symbols_col, strict=False):
+                ex = _exchange_of(str(sym or "").strip(), meta) or _exchange_of(code.split(".")[0], meta)
+                if ex in unresolved:
+                    latest_by_exchange[ex] = d
+                    unresolved.remove(ex)
+                    if not unresolved:
+                        break
     return per_exchange_day_counts, latest_by_exchange
 
 
@@ -628,7 +643,10 @@ def _exchange_share_stat(
         "covered_days": len(own_dates), "expected_days": len(trading_dates),
         "coverage_ratio": (len(own_dates) / len(trading_dates)) if trading_dates else None,
         "missing_dates": missing, "record_count": sum(own_dates.values()),
-        "note": f"{exchange}_exchange_specific_reported_shares",
+        "note": (
+            f"{'上交所' if exchange == 'sse' else '深交所'}实披份额；最新交易日按全盘统计（窗口外最多回看 {_MAX_OUT_OF_WINDOW_SHARE_SCAN} 日），"
+            "覆盖天数、缺失日、记录数与覆盖率仅按当前窗口统计"
+        ),
     }
 
 
@@ -682,7 +700,7 @@ def coverage(*, root: Path, days: int = 30) -> dict[str, Any]:
     )
     share_stat = _dataset_stat(
         root, "fund_flow/etf_shares", trading_dates,
-        "交易所实披份额按日分区；缺日显式列出绝不补零",
+        f"交易所实披份额按日分区；最新交易日按全盘统计（窗口外最多回看 {_MAX_OUT_OF_WINDOW_SHARE_SCAN} 日），覆盖天数、缺失日、记录数与覆盖率仅按当前窗口统计；缺日显式列出绝不补零",
     )
     per_exchange_day_counts, latest_by_exchange = _share_window_scan(root, set(trading_dates), meta)
     sse_stat = _exchange_share_stat(per_exchange_day_counts, latest_by_exchange, trading_dates, "sse")
