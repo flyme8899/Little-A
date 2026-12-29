@@ -1,8 +1,15 @@
-"""DeepSeek Fetch 兜底：微信原文页抓不到或表格图片抽不出时，用它取正文。
+"""Fetch 兜底：微信原文页抓不到或表格图片抽不出时，用它取正文。
 
-``POST https://api.deepseek.com/v1/tools/fetch``，body ``{"url": ...}``，Bearer
+默认仍 ``POST https://api.deepseek.com/v1/tools/fetch``，body ``{"url": ...}``，Bearer
 ``DEEPSEEK_API_KEY``，返回 ``{title, content}``。content 是 markdown，表格图片
 已被对方识别成文字，但 ``| . - #`` 等字符带反斜杠转义，要先还原再解析。
+
+接口地址与密钥可配置（默认行为完全不变）：
+
+- ``ETF_FLOW_FETCH_PROVIDER``：``deepseek``（默认）｜``ai``（复用
+  ``AI_BASE_URL`` / ``AI_API_KEY``）｜``tokenhub``（复用 ``TOKENHUB_BASE_URL`` /
+  ``TOKENHUB_API_KEY``，默认基址 ``https://tokenhub.tencentmaas.com/v1``）；
+- ``ETF_FLOW_FETCH_URL`` / ``ETF_FLOW_FETCH_API_KEY``：显式覆盖地址与 Key，优先级最高。
 
 同一篇文章的 content 有两种排版：
 
@@ -15,9 +22,10 @@
 
 全市场汇总和宽基那几张图 DeepSeek 经常不识别，兜底结果多半只有分类和行业 ETF。
 
-只用环境变量 ``DEEPSEEK_API_KEY``，不读文本模型的 ``AI_API_KEY``。开关是
-``ETF_FLOW_FETCH_FALLBACK``，默认关闭。单次 60 秒超时，最多再试 1 次。按 5 元 /
-1000 次计费，次数记在 ``data/news/deepseek_fetch_usage.json``。
+默认只读 ``DEEPSEEK_API_KEY``；显式切到 ``ai`` 提供方时才复用文本模型的
+``AI_API_KEY``。开关是 ``ETF_FLOW_FETCH_FALLBACK``，默认关闭。单次 60 秒超时，
+最多再试 1 次。按 5 元 / 1000 次计费，次数记在
+``data/news/deepseek_fetch_usage.json``。
 """
 
 from __future__ import annotations
@@ -39,6 +47,8 @@ from app.market_time import CN_TZ
 logger = logging.getLogger(__name__)
 
 FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
+TOKENHUB_DEFAULT_BASE_URL = "https://tokenhub.tencentmaas.com/v1"
+FETCH_PROVIDERS = ("deepseek", "ai", "tokenhub")
 FETCH_TIMEOUT = 60.0
 FETCH_RETRIES = 1
 # 少于这么多字的 content 当成没有识别出表格（只剩标题和作者）。
@@ -83,15 +93,152 @@ def fallback_enabled() -> bool:
     return raw.strip().lower() in _TRUE
 
 
-def deepseek_api_key() -> str:
-    raw = os.environ.get("DEEPSEEK_API_KEY")
+def _env_or_setting(name: str, attr: str) -> str:
+    raw = os.environ.get(name)
     if raw is not None and raw.strip():
         return raw.strip()
-    return str(getattr(settings, "deepseek_api_key", "") or "").strip()
+    return str(getattr(settings, attr, "") or "").strip()
+
+
+def deepseek_api_key() -> str:
+    return _env_or_setting("DEEPSEEK_API_KEY", "deepseek_api_key")
+
+
+def tokenhub_api_key() -> str:
+    return _env_or_setting("TOKENHUB_API_KEY", "tokenhub_api_key")
+
+
+def tokenhub_base_url() -> str:
+    return _env_or_setting("TOKENHUB_BASE_URL", "tokenhub_base_url") or TOKENHUB_DEFAULT_BASE_URL
+
+
+def ai_api_key() -> str:
+    raw = os.environ.get("AI_API_KEY")
+    if raw is not None and raw.strip():
+        return raw.strip()
+    from app import secrets_store
+
+    return str(secrets_store.get_ai_key() or "").strip()
+
+
+def ai_base_url() -> str:
+    raw = os.environ.get("AI_BASE_URL")
+    if raw is not None and raw.strip():
+        return raw.strip()
+    return str(getattr(settings, "ai_base_url", "") or "").strip() or (
+        "https://api.deepseek.com/v1"
+    )
+
+
+def fetch_provider() -> str:
+    return (
+        _env_or_setting("ETF_FLOW_FETCH_PROVIDER", "etf_flow_fetch_provider") or "deepseek"
+    ).lower()
+
+
+def _tool_endpoint(base: str, tool: str) -> str:
+    cleaned = (base or "").strip().rstrip("/")
+    suffix = f"/tools/{tool}"
+    return cleaned if cleaned.endswith(suffix) else cleaned + suffix
+
+
+def _valid_endpoint(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.netloc)
+        and not parsed.username
+        and not parsed.password
+    )
+
+
+def fetch_url() -> str:
+    explicit = _env_or_setting("ETF_FLOW_FETCH_URL", "etf_flow_fetch_url")
+    if explicit:
+        if not _valid_endpoint(explicit):
+            raise FetchFallbackError("Fetch 地址配置无效")
+        return explicit
+    provider = fetch_provider()
+    if provider == "tokenhub":
+        url = _tool_endpoint(tokenhub_base_url(), "fetch")
+    elif provider == "ai":
+        url = _tool_endpoint(ai_base_url(), "fetch")
+    elif provider == "deepseek":
+        url = FETCH_URL
+    else:
+        raise FetchFallbackError("Fetch 提供方配置无效")
+    if not _valid_endpoint(url):
+        raise FetchFallbackError("Fetch 地址配置无效")
+    return url
+
+
+def fetch_api_key() -> str:
+    explicit = _env_or_setting("ETF_FLOW_FETCH_API_KEY", "etf_flow_fetch_api_key")
+    if explicit:
+        return explicit
+    provider = fetch_provider()
+    if provider == "tokenhub":
+        return tokenhub_api_key()
+    if provider == "ai":
+        return ai_api_key()
+    if provider == "deepseek":
+        return deepseek_api_key()
+    return ""
+
+
+def redaction_secrets() -> tuple[str, ...]:
+    """可能出现在报错里的全部密钥，供对外报错统一替换成 ***。"""
+    values = (
+        deepseek_api_key(),
+        tokenhub_api_key(),
+        ai_api_key(),
+        _env_or_setting("ETF_FLOW_FETCH_API_KEY", "etf_flow_fetch_api_key"),
+    )
+    ordered: list[str] = []
+    for value in values:
+        if value and value not in ordered:
+            ordered.append(value)
+    return tuple(ordered)
 
 
 def fallback_ready() -> bool:
-    return fallback_enabled() and bool(deepseek_api_key())
+    return fallback_enabled() and bool(fetch_api_key())
+
+
+def _env_bool_or_setting(name: str, attr: str) -> bool:
+    raw = _env_or_setting(name, attr)
+    return raw.strip().lower() in _TRUE
+
+
+def tokenhub_search_api_key() -> str:
+    raw = _env_or_setting("TOKENHUB_SEARCH_API_KEY", "tokenhub_search_api_key")
+    return raw or tokenhub_api_key()
+
+
+def tokenhub_search_enabled() -> bool:
+    return _env_bool_or_setting("TOKENHUB_SEARCH_ENABLED", "tokenhub_search_enabled")
+
+
+def tokenhub_search_timeout() -> float:
+    raw = _env_or_setting("TOKENHUB_SEARCH_TIMEOUT", "tokenhub_search_timeout")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 20.0
+    return value if 0 < value <= 600 else 20.0
+
+
+def tokenhub_search_max_results() -> int:
+    raw = _env_or_setting("TOKENHUB_SEARCH_MAX_RESULTS", "tokenhub_search_max_results")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 5
+    return min(max(value, 1), 50)
+
+
+def tokenhub_search_need_content() -> bool:
+    return _env_bool_or_setting("TOKENHUB_SEARCH_NEED_CONTENT", "tokenhub_search_need_content")
 
 
 def unescape_markdown(text: str) -> str:
@@ -186,9 +333,12 @@ def fetch_article(url: str, client=None, *, data_dir: Path | None = None) -> dic
 
     超时、连接失败、5xx 或正文过短时再试 1 次（换一种地址写法）。4xx 不重试。
     """
-    key = deepseek_api_key()
+    if fetch_provider() not in FETCH_PROVIDERS:
+        raise FetchFallbackError("Fetch 提供方配置无效")
+    key = fetch_api_key()
     if not key:
-        raise FetchFallbackError("未配置 DEEPSEEK_API_KEY")
+        raise FetchFallbackError("未配置 DEEPSEEK_API_KEY（或 TOKENHUB_API_KEY / ETF_FLOW_FETCH_API_KEY）")
+    endpoint = fetch_url()
     long_link = sanitize_wechat_url(url)
     target = long_link or signed_wechat_url(url)
     if not target:
@@ -203,7 +353,7 @@ def fetch_article(url: str, client=None, *, data_dir: Path | None = None) -> dic
             _count(data_dir, "requests")
             try:
                 response = client.post(
-                    FETCH_URL,
+                    endpoint,
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                     json={"url": address},
                     timeout=FETCH_TIMEOUT,

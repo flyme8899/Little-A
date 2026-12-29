@@ -13,6 +13,7 @@ A股自选股智能分析系统 - 搜索服务模块
 
 import logging
 import multiprocessing
+import os
 import re
 import threading
 import time
@@ -46,6 +47,53 @@ from src.data.stock_mapping import (
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
+
+_TOKENHUB_SEARCH_DEFAULT_BASE_URL = "https://tokenhub.tencentmaas.com/v1"
+_ENV_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in _ENV_TRUE_VALUES
+
+
+def tokenhub_search_config() -> Dict[str, Any]:
+    """Read TokenHub Web Search settings from env.
+
+    Default is off so the existing provider chain stays unchanged. When
+    ``TOKENHUB_SEARCH_ENABLED`` is true, ``TOKENHUB_SEARCH_API_KEY`` is used if set
+    (comma-separated keys supported) and otherwise the shared ``TOKENHUB_API_KEY``.
+    """
+    raw_keys = os.getenv("TOKENHUB_SEARCH_API_KEY") or ""
+    if not raw_keys.strip():
+        raw_keys = os.getenv("TOKENHUB_API_KEY") or ""
+    api_keys = [key.strip() for key in raw_keys.split(",") if key.strip()]
+    base_url = (
+        (os.getenv("TOKENHUB_BASE_URL") or "").strip()
+        or _TOKENHUB_SEARCH_DEFAULT_BASE_URL
+    ).rstrip("/")
+    try:
+        timeout = float(os.getenv("TOKENHUB_SEARCH_TIMEOUT") or "20")
+    except ValueError:
+        timeout = 20.0
+    if not 0 < timeout <= 600:
+        timeout = 20.0
+    try:
+        max_results = int(os.getenv("TOKENHUB_SEARCH_MAX_RESULTS") or "5")
+    except ValueError:
+        max_results = 5
+    max_results = min(max(max_results, 1), 50)
+    return {
+        "enabled": _env_flag("TOKENHUB_SEARCH_ENABLED", False),
+        "api_keys": api_keys,
+        "base_url": base_url,
+        "timeout": timeout,
+        "max_results": max_results,
+        "need_content": _env_flag("TOKENHUB_SEARCH_NEED_CONTENT", False),
+    }
+
 
 _SEARCH_TIMEOUT_PROCESS_START_METHOD = "spawn"
 _SEARCH_TIMEOUT_PROCESS_JOIN_GRACE_SECONDS = 1.0
@@ -1006,6 +1054,168 @@ class SerpAPISearchProvider(BaseSearchProvider):
             return f"{snippet}\n\n【网页详情】\n{preview}"
 
         return f"【网页详情】\n{preview}"
+
+
+class TokenHubSearchProvider(BaseSearchProvider):
+    """腾讯云 TokenHub Web Search 提供方。
+
+    ``POST <base_url>/tools/search``，请求体
+    ``{"query": ..., "count": ..., "need_content": ...}``。失败时返回
+    ``success=False`` 并把错误信息脱敏，交给后续搜索引擎降级。
+    """
+
+    def __init__(
+        self,
+        api_keys: List[str],
+        *,
+        base_url: str = _TOKENHUB_SEARCH_DEFAULT_BASE_URL,
+        timeout: float = 20.0,
+        max_results_limit: int = 5,
+        need_content: bool = False,
+    ):
+        super().__init__(api_keys, "TokenHub")
+        self._base_url = (base_url or _TOKENHUB_SEARCH_DEFAULT_BASE_URL).rstrip("/")
+        self._timeout = timeout
+        self._max_results_limit = max(1, int(max_results_limit))
+        self._need_content = bool(need_content)
+
+    def _record_error(self, key: str) -> None:
+        with self._state_lock:
+            self._key_errors[key] = self._key_errors.get(key, 0) + 1
+            error_count = self._key_errors[key]
+        logger.warning(f"[{self._name}] API Key 错误计数: {error_count}")
+
+    @staticmethod
+    def _safe_error(text: Any, api_key: str) -> str:
+        message = str(text or "").replace("\n", " ")
+        if api_key:
+            message = message.replace(api_key, "***")
+        message = re.sub(r"Bearer\s+\S+", "Bearer ***", message, flags=re.IGNORECASE)
+        return message[:200]
+
+    @staticmethod
+    def _source_name(item: Dict[str, Any]) -> str:
+        site_name = str(item.get("site_name") or "").strip()
+        if site_name:
+            return site_name
+        domain = urlparse(str(item.get("url") or "")).netloc.replace("www.", "")
+        return domain or "未知来源"
+
+    def _do_search(
+        self,
+        query: str,
+        api_key: str,
+        max_results: int,
+        days: int = 7,
+    ) -> SearchResponse:
+        url = f"{self._base_url}/tools/search"
+        count = max(1, min(int(max_results or self._max_results_limit), self._max_results_limit))
+        payload = {"query": query, "count": count, "need_content": self._need_content}
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=self._timeout)
+        except requests.exceptions.Timeout:
+            error_msg = "请求超时"
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+        except requests.exceptions.RequestException as exc:
+            error_msg = self._safe_error(f"网络请求失败: {exc}", api_key)
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+        except Exception as exc:  # noqa: BLE001
+            error_msg = self._safe_error(f"未知错误: {exc}", api_key)
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+
+        if response.status_code != 200:
+            detail = self._safe_error(getattr(response, "text", ""), api_key)
+            error_msg = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
+            logger.warning(f"[TokenHub] 搜索失败: {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            error_msg = self._safe_error(f"响应JSON解析失败: {exc}", api_key)
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+
+        if not isinstance(data, dict):
+            error_msg = "响应格式错误"
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+
+        items = data.get("results")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            error_msg = "响应 results 格式错误"
+            logger.error(f"[TokenHub] {error_msg}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=error_msg,
+            )
+
+        results: List[SearchResult] = []
+        for item in items:
+            if len(results) >= count:
+                break
+            if not isinstance(item, dict):
+                continue
+            date_value = item.get("date")
+            results.append(
+                SearchResult(
+                    title=str(item.get("title") or ""),
+                    snippet=str(item.get("summary") or item.get("snippet") or "")[:500],
+                    url=str(item.get("url") or ""),
+                    source=self._source_name(item),
+                    published_date=str(date_value) if date_value else None,
+                )
+            )
+        logger.info(f"[TokenHub] 成功解析 {len(results)} 条结果")
+        return SearchResponse(query=query, results=results, provider=self.name, success=True)
 
 
 class BochaSearchProvider(BaseSearchProvider):
@@ -2504,7 +2714,28 @@ class SearchService:
         if anspire_keys:
             self._providers.insert(0, AnspireSearchProvider(anspire_keys))
             logger.info(f"已配置 Anspire Search 搜索，共 {len(anspire_keys)} 个 API Key")
-            
+
+        # 8. TokenHub Web Search（默认关闭；开启后优先级仅次于 Anspire，高于 Bocha）
+        tokenhub_config = tokenhub_search_config()
+        if tokenhub_config["enabled"] and tokenhub_config["api_keys"]:
+            tokenhub_provider = TokenHubSearchProvider(
+                tokenhub_config["api_keys"],
+                base_url=tokenhub_config["base_url"],
+                timeout=tokenhub_config["timeout"],
+                max_results_limit=tokenhub_config["max_results"],
+                need_content=tokenhub_config["need_content"],
+            )
+            insert_at = 1 if anspire_keys else 0
+            self._providers.insert(insert_at, tokenhub_provider)
+            logger.info(
+                f"已配置 TokenHub 搜索，共 {len(tokenhub_config['api_keys'])} 个 API Key"
+            )
+        elif tokenhub_config["enabled"]:
+            logger.warning(
+                "已开启 TOKENHUB_SEARCH_ENABLED 但未配置 TOKENHUB_API_KEY / "
+                "TOKENHUB_SEARCH_API_KEY，已跳过 TokenHub 搜索"
+            )
+
         if not self._providers:
             logger.warning("未配置任何搜索能力，新闻搜索功能将不可用")
 

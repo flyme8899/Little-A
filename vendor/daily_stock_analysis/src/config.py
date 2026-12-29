@@ -3130,6 +3130,12 @@ class Config:
 
     def has_search_capability_enabled(self) -> bool:
         """Whether any search provider is configured or SearXNG fallback is enabled."""
+        tokenhub_enabled = parse_env_bool(
+            os.getenv("TOKENHUB_SEARCH_ENABLED"), default=False
+        )
+        tokenhub_keys = (
+            os.getenv("TOKENHUB_SEARCH_API_KEY") or os.getenv("TOKENHUB_API_KEY") or ""
+        ).strip()
         return bool(
             self.anspire_api_keys
             or self.bocha_api_keys
@@ -3138,6 +3144,7 @@ class Config:
             or self.brave_api_keys
             or self.serpapi_keys
             or self.has_searxng_enabled()
+            or (tokenhub_enabled and bool(tokenhub_keys))
         )
 
     def is_agent_available(self) -> bool:
@@ -3566,7 +3573,7 @@ class Config:
         if not self.has_search_capability_enabled():
             issues.append(ConfigIssue(
                 severity="info",
-                message="未配置搜索引擎能力 (Bocha/MiniMax/Tavily/Brave/SerpAPI/SearXNG)，新闻搜索功能将不可用",
+                message="未配置搜索引擎能力 (Anspire/TokenHub/Bocha/MiniMax/Tavily/Brave/SerpAPI/SearXNG)，新闻搜索功能将不可用",
                 field="BOCHA_API_KEYS",
             ))
 

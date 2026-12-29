@@ -5,8 +5,8 @@
 - ``--check``（默认）：检查四处钉、6 个钩子文件与 compose sidecar manifest；
 - ``--doctor``：离线脱敏自检（零外网请求、严禁回显密钥/Webhook/密码原文），
   覆盖 Python/关键依赖、目录与核心配置、``templates/`` 模板契约、
-  7 独有 + 25 本地 vendor 补丁基线防漂移、以及 ``custom/dsa/`` 桥接健康边界；
-- ``--baseline``：单独执行 7 独有 + 25 本地 vendor 补丁基线与 ``templates/`` 校验。
+  7 独有 + 26 本地 vendor 补丁基线防漂移、以及 ``custom/dsa/`` 桥接健康边界；
+- ``--baseline``：单独执行 7 独有 + 26 本地 vendor 补丁基线与 ``templates/`` 校验。
 
 退出码：``0`` 全部通过，``1`` 有阻断失败项（逐条打印原因）。
 """
@@ -84,7 +84,7 @@ _RO = "ro"
 _VENDOR_DIR = "vendor/daily_stock_analysis"
 _BASELINE_RELATIVE = "docs/dsa-vendor-patch-baseline.json"
 _EXPECTED_UNIQUE_COUNT = 7
-_EXPECTED_MODIFIED_COUNT = 25
+_EXPECTED_MODIFIED_COUNT = 26
 _IGNORED_VENDOR_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 _IGNORED_VENDOR_SUFFIXES = (".pyc", ".pyo")
 _REQUIRED_TEMPLATES = (
@@ -581,7 +581,7 @@ def check_vendor_baseline(
     *,
     baseline_path: Path | None = None,
 ) -> dict[str, Any]:
-    """离线校验钉死提交下 vendor 全树基线（7 独有 + 25 补丁 + 459 未改上游文件）。
+    """离线校验钉死提交下 vendor 全树基线（7 独有 + 26 补丁 + 458 未改上游文件）。
 
     强制规则：
     - 任一条目 ``sha256_lf`` 为空或非 64 位小写十六进制即直接判 FAIL（绝不静默跳过）；
@@ -893,8 +893,8 @@ def main(argv: list[str] | None = None) -> int:
         description="DSA 钉一致性、钩子挂载、离线脱敏 --doctor 与 vendor 补丁基线自检（只读）"
     )
     parser.add_argument("--check", action="store_true", help="只检查四处钉、钩子与 compose manifest（默认行为）")
-    parser.add_argument("--doctor", action="store_true", help="运行离线脱敏全项体检（含 templates 与 7+25 vendor 补丁基线）")
-    parser.add_argument("--baseline", action="store_true", help="仅校验 7 独有 + 25 本地 vendor 补丁基线与 templates 契约")
+    parser.add_argument("--doctor", action="store_true", help="运行离线脱敏全项体检（含 templates 与 7+26 vendor 补丁基线）")
+    parser.add_argument("--baseline", action="store_true", help="仅校验 7 独有 + 26 本地 vendor 补丁基线与 templates 契约")
     parser.add_argument("--root", default=str(ROOT), help="仓库根目录，默认脚本上一级")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     args = parser.parse_args(argv)

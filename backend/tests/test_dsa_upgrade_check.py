@@ -1,4 +1,4 @@
-"""Wave 1 PR-3 (P5): scripts/dsa_upgrade_check.py --doctor 离线脱敏与 7+25 补丁基线单测。"""
+"""Wave 1 PR-3 (P5): scripts/dsa_upgrade_check.py --doctor 离线脱敏与 7+26 补丁基线单测。"""
 from __future__ import annotations
 
 import importlib.util
@@ -72,10 +72,10 @@ def test_real_repo_passes_doctor_offline_without_network(monkeypatch: pytest.Mon
     assert base["ok"] is True
     assert base["unique_ok"] == 7
     assert base["expected_unique"] == 7
-    assert base["modified_ok"] == 25
-    assert base["expected_modified"] == 25
-    assert base["unmodified_ok"] == 459
-    assert base["expected_unmodified"] == 459
+    assert base["modified_ok"] == 26
+    assert base["expected_modified"] == 26
+    assert base["unmodified_ok"] == 458
+    assert base["expected_unmodified"] == 458
     assert base["expected_total"] == 491
     assert base["unexpected_files"] == []
     assert base["invalid_hashes"] == []
