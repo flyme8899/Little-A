@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 
 /**
@@ -295,3 +295,240 @@ export function usePaperPlanGuardFlag(localStore: KVStoreLike | null): {
 
 /** 别名：与 `usePaperPlanGuardFlag` 同源，供 P3-1 命名语义直接引用。 */
 export const usePaperPlanGuardV9Flag = usePaperPlanGuardFlag
+
+// ===== S3a: etf_center_v9_enabled 完整开关状态机（默认严格 OFF） =====
+// 仅追加独立导出，不改动 ui_v9_workspace_nav / paper_plan_guard 既有逻辑与常量。
+export const ETF_CENTER_LOCAL_STORAGE_KEY = 'tf-ui-v9-etf-center'
+export const ETF_CENTER_SESSION_PREVIEW_KEY = 'tf-ui-v9-etf-center-tab-preview'
+export const ETF_CENTER_URL_PARAM = 'etf_center'
+
+export function readEtfCenterUrlParam(search: string): boolean | null {
+  const raw = new URLSearchParams(search).get(ETF_CENTER_URL_PARAM)
+  if (raw === '1') return true
+  if (raw === '0') return false
+  return null
+}
+
+/** 纯函数优先级：URL 参数 > 本标签页 sessionStorage 预览 > localStorage 显式偏好 > 默认 false。 */
+export function resolveEtfCenterEnabled(
+  search: string,
+  localPref: string | null,
+  sessionPreview: string | null,
+): boolean {
+  const fromUrl = readEtfCenterUrlParam(search)
+  if (fromUrl !== null) return fromUrl
+  if (sessionPreview === '1') return true
+  if (sessionPreview === '0') return false
+  return localPref === '1'
+}
+
+function readEtfSessionPreview(): string | null {
+  try {
+    return window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY)
+  } catch {
+    return null
+  }
+}
+
+function writeEtfSessionPreview(value: string): boolean {
+  try {
+    window.sessionStorage.setItem(ETF_CENTER_SESSION_PREVIEW_KEY, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function stripEtfCenterParams(search: string, pathname = '/etf', keepTab = false): string {
+  const next = new URLSearchParams(search)
+  next.delete(ETF_CENTER_URL_PARAM)
+  // P2-2 仅在 /etf 页内关闭时才删本页 tab 参数；在 /settings 等其它页绝不误删它们的 ?tab
+  // P2-3 持久化「保持开启」时 keepTab=true 保留合法 tab 参数
+  if (pathname === '/etf' && !keepTab) next.delete('tab')
+  const qs = next.toString()
+  return qs ? `?${qs}` : ''
+}
+
+/** 存储抛 SecurityError 时安全回 false 不白屏。 */
+export function safeResolveEtfCenterEnabled(search: string, localStore: KVStoreLike | null): boolean {
+  let localPref: string | null = null
+  try {
+    localPref = localStore ? localStore.getItem(ETF_CENTER_LOCAL_STORAGE_KEY) : null
+  } catch {
+    localPref = null
+  }
+  return resolveEtfCenterEnabled(search, localPref, readEtfSessionPreview())
+}
+
+// P2-1 模块级按 KVStoreLike 实例隔离的外部订阅器：同一标签页所有消费同一 store 的组件共享单调 version 同步
+interface EtfCenterStoreState {
+  version: number
+  memoryFallback: boolean | null
+  storageUnavailable: boolean
+  subscribers: Set<() => void>
+  storageListener: ((e: StorageEvent) => void) | null
+  lastSearch?: string
+}
+
+const etfCenterStoreMap = new WeakMap<KVStoreLike, EtfCenterStoreState>()
+// 兼容传入 null（无 localStore 时按单例隔离，不串测试/实例）
+let nullStoreState: EtfCenterStoreState | null = null
+
+function getEtfStoreState(store: KVStoreLike | null): EtfCenterStoreState {
+  if (!store) {
+    if (!nullStoreState) nullStoreState = createStoreState()
+    return nullStoreState
+  }
+  let st = etfCenterStoreMap.get(store)
+  if (!st) {
+    st = createStoreState()
+    etfCenterStoreMap.set(store, st)
+  }
+  return st
+}
+
+function createStoreState(): EtfCenterStoreState {
+  return { version: 0, memoryFallback: null, storageUnavailable: false, subscribers: new Set(), storageListener: null }
+}
+
+function bumpStoreVersion(st: EtfCenterStoreState) {
+  st.version += 1
+  st.subscribers.forEach(cb => cb())
+}
+
+function readLocalPrefForState(store: KVStoreLike | null, st: EtfCenterStoreState): string | null {
+  if (!store) return null
+  try {
+    const val = store.getItem(ETF_CENTER_LOCAL_STORAGE_KEY)
+    if (st.subscribers.size === 0) st.storageUnavailable = false
+    return val
+  } catch {
+    st.storageUnavailable = true
+    return null
+  }
+}
+
+function makeSnapshotGetter(store: KVStoreLike | null, st: EtfCenterStoreState, getSearch: () => string) {
+  // 缓存上次返回对象避免 useSyncExternalStore 在值未变时无限循环
+  let cached: { version: number; search: string; snap: { enabled: boolean; localStorageUnavailable: boolean } } | null = null
+  return () => {
+    const search = getSearch()
+    const localPref = readLocalPrefForState(store, st)
+    const sessionPreview = readEtfSessionPreview()
+    let enabled = resolveEtfCenterEnabled(search, localPref, sessionPreview)
+    if (readEtfCenterUrlParam(search) === null && st.memoryFallback !== null) {
+      enabled = st.memoryFallback
+    }
+    if (cached && cached.version === st.version && cached.search === search) {
+      // 读 storage 可能刚更新 storageUnavailable，合并检查
+      if (cached.snap.localStorageUnavailable === st.storageUnavailable) return cached.snap
+    }
+    const snap = { enabled, localStorageUnavailable: st.storageUnavailable }
+    cached = { version: st.version, search, snap }
+    return snap
+  }
+}
+
+export function useEtfCenterFlag(localStore: KVStoreLike | null): {
+  enabled: boolean
+  isUrlPreview: boolean
+  localStorageUnavailable: boolean
+  enableEtfCenter: () => void
+  disableEtfCenter: () => void
+} {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const st = getEtfStoreState(localStore)
+  const locationRef = useRef(location)
+  locationRef.current = location
+
+  const getSnapshot = useMemo(
+    () => makeSnapshotGetter(localStore, st, () => locationRef.current.search),
+    [localStore, st],
+  )
+
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    st.subscribers.add(onStoreChange)
+    if (st.subscribers.size === 1 && typeof window !== 'undefined') {
+      const onStorage = (e: StorageEvent) => {
+        if (e.key === null || e.key === ETF_CENTER_LOCAL_STORAGE_KEY) {
+          st.memoryFallback = null
+          bumpStoreVersion(st)
+        }
+      }
+      st.storageListener = onStorage
+      window.addEventListener('storage', onStorage)
+    }
+    return () => {
+      st.subscribers.delete(onStoreChange)
+      if (st.subscribers.size === 0 && st.storageListener) {
+        window.removeEventListener('storage', st.storageListener)
+        st.storageListener = null
+      }
+    }
+  }, [st])
+
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+
+  // URL 参数到达时写入本标签 sessionStorage 预览（不写 localStorage）
+  useEffect(() => {
+    const urlVal = readEtfCenterUrlParam(location.search)
+    if (urlVal !== null) {
+      st.memoryFallback = writeEtfSessionPreview(urlVal ? '1' : '0') ? null : urlVal
+    } else {
+      // URL 无预览参数时不覆盖显式按钮写入产生的 memoryFallback
+    }
+  }, [location.search, st])
+
+  const enableEtfCenter = useCallback(() => {
+    let localOk = true
+    try {
+      localStore?.setItem(ETF_CENTER_LOCAL_STORAGE_KEY, '1')
+    } catch {
+      localOk = false
+    }
+    const sessionOk = writeEtfSessionPreview('1')
+    st.storageUnavailable = !localOk
+    const persisted = localOk && sessionOk
+    st.memoryFallback = persisted ? null : true
+    bumpStoreVersion(st)
+    const loc = locationRef.current
+    if (readEtfCenterUrlParam(loc.search) !== null) {
+      // P2-3 保持开启（本设备）：剥离 etf_center 预览参数但保留合法 tab 等其它参数
+      navigate(
+        { pathname: loc.pathname, search: stripEtfCenterParams(loc.search, loc.pathname, true), hash: loc.hash },
+        { replace: true },
+      )
+    }
+  }, [localStore, st, navigate])
+
+  const disableEtfCenter = useCallback(() => {
+    let localOk = true
+    try {
+      localStore?.setItem(ETF_CENTER_LOCAL_STORAGE_KEY, '0')
+    } catch {
+      localOk = false
+    }
+    const sessionOk = writeEtfSessionPreview('0')
+    st.storageUnavailable = !localOk
+    const persisted = localOk && sessionOk
+    st.memoryFallback = persisted ? null : false
+    bumpStoreVersion(st)
+    const loc = locationRef.current
+    navigate(
+      { pathname: loc.pathname, search: stripEtfCenterParams(loc.search, loc.pathname), hash: loc.hash },
+      { replace: true },
+    )
+  }, [localStore, st, navigate])
+
+  return {
+    enabled: snap.enabled,
+    isUrlPreview: readEtfCenterUrlParam(location.search) !== null,
+    localStorageUnavailable: snap.localStorageUnavailable,
+    enableEtfCenter,
+    disableEtfCenter,
+  }
+}
+
+/** 供壳层子组件（如移动端底栏「更多」抽屉）共享 localStore 的上下文，由 Layout 注入 uiV9LocalStore。 */
+export const UiV9LocalStoreContext = createContext<KVStoreLike | null>(null)

@@ -375,3 +375,149 @@ describe('P2-4 localStorage 异常不短路 sessionStorage 写入', () => {
     expect(usePaperPlanGuardV9Flag).toBe(usePaperPlanGuardFlag)
   })
 })
+
+import {
+  ETF_CENTER_LOCAL_STORAGE_KEY,
+  ETF_CENTER_SESSION_PREVIEW_KEY,
+  readEtfCenterUrlParam,
+  resolveEtfCenterEnabled,
+  safeResolveEtfCenterEnabled,
+  useEtfCenterFlag,
+} from './uiV9Flags'
+
+function EtfProbe({ storeProp }: { storeProp: KVStoreLike | null }) {
+  const { enabled, isUrlPreview, localStorageUnavailable, enableEtfCenter, disableEtfCenter } = useEtfCenterFlag(storeProp)
+  const location = useLocation()
+  return createElement(
+    'div',
+    null,
+    createElement('output', { id: 'etf-state' }, JSON.stringify({
+      enabled, isUrlPreview, localStorageUnavailable, search: location.search, hash: location.hash,
+    })),
+    createElement('button', { id: 'etf-enable', type: 'button', onClick: enableEtfCenter }, '开启'),
+    createElement('button', { id: 'etf-disable', type: 'button', onClick: disableEtfCenter }, '关闭'),
+  )
+}
+
+function readEtfState() {
+  return JSON.parse(host.querySelector('#etf-state')?.textContent ?? '{}') as {
+    enabled: boolean; isUrlPreview: boolean; localStorageUnavailable: boolean; search: string; hash: string
+  }
+}
+
+async function renderEtfAt(entry: string, storeProp: KVStoreLike | null = store.api) {
+  await act(async () => {
+    root.render(createElement(MemoryRouter, { initialEntries: [entry] }, createElement(EtfProbe, { storeProp })))
+  })
+}
+
+describe('etf_center_v9_enabled 开关状态机（S3a）', () => {
+  it('默认 OFF、优先级 URL > session > localStorage、仅认 1/0、安全读取异常回 false', () => {
+    expect(readEtfCenterUrlParam('?etf_center=1')).toBe(true)
+    expect(readEtfCenterUrlParam('?etf_center=0')).toBe(false)
+    expect(readEtfCenterUrlParam('?etf_center=yes')).toBeNull()
+    expect(resolveEtfCenterEnabled('', null, null)).toBe(false)
+    expect(resolveEtfCenterEnabled('', '1', null)).toBe(true)
+    expect(resolveEtfCenterEnabled('', '0', '1')).toBe(true)
+    expect(resolveEtfCenterEnabled('', '1', '0')).toBe(false)
+    expect(resolveEtfCenterEnabled('?etf_center=1', '0', '0')).toBe(true)
+    const bad: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    expect(safeResolveEtfCenterEnabled('?etf_center=1', bad)).toBe(true)
+    expect(safeResolveEtfCenterEnabled('', bad)).toBe(false)
+  })
+
+  it('URL ?etf_center=1 只写本标签 session 预览不写 localStorage；关闭清 etf_center/tab 保留无关 query 与 hash 且刷新不反弹', async () => {
+    store = makeMemStore()
+    await renderEtfAt('/etf?etf_center=1&tab=hot&foo=bar#sec')
+    expect(readEtfState().enabled).toBe(true)
+    expect(store.data[ETF_CENTER_LOCAL_STORAGE_KEY]).toBeUndefined()
+    expect(window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY)).toBe('1')
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('#etf-disable')!.click() })
+    const st = readEtfState()
+    expect(st.enabled).toBe(false)
+    const qs = new URLSearchParams(st.search)
+    expect(qs.get('etf_center')).toBeNull()
+    expect(qs.get('tab')).toBeNull()
+    expect(qs.get('foo')).toBe('bar')
+    expect(st.hash).toBe('#sec')
+    expect(store.data[ETF_CENTER_LOCAL_STORAGE_KEY]).toBe('0')
+  })
+
+  it('localStorage 抛 SecurityError 时不短路 sessionStorage 写入，并提示 localStorageUnavailable', async () => {
+    const bad: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await renderEtfAt('/etf?etf_center=1&foo=bar', bad)
+    expect(readEtfState().enabled).toBe(true)
+    await act(async () => { host.querySelector<HTMLButtonElement>('#etf-disable')!.click() })
+    expect(readEtfState().enabled).toBe(false)
+    expect(readEtfState().localStorageUnavailable).toBe(true)
+    expect(window.sessionStorage.getItem(ETF_CENTER_SESSION_PREVIEW_KEY)).toBe('0')
+
+    // 重新挂载（URL 已无 etf_center），session='0' 防止任何残留状态反弹
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await renderEtfAt('/etf?foo=bar', bad)
+    expect(readEtfState().enabled).toBe(false)
+  })
+})
+
+describe('PR #330 R2 P2-1/P2-2 状态同步与 tab 不误删', () => {
+  it('同标签页双实例共享 store：A 调 enableEtfCenter 后 B 无需路由变更即时开启；storage 事件同步', async () => {
+    const shared = makeMemStore()
+    function TwoProbes() {
+      const a = useEtfCenterFlag(shared.api)
+      const b = useEtfCenterFlag(shared.api)
+      return createElement('div', null,
+        createElement('output', { id: 'p-a' }, String(a.enabled)),
+        createElement('output', { id: 'p-b' }, String(b.enabled)),
+        createElement('button', { id: 'btn-a-enable', type: 'button', onClick: a.enableEtfCenter }, 'A开启'),
+      )
+    }
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/stock-picker'] }, createElement(TwoProbes)))
+    })
+    expect(host.querySelector('#p-a')!.textContent).toBe('false')
+    expect(host.querySelector('#p-b')!.textContent).toBe('false')
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('#btn-a-enable')!.click() })
+    expect(host.querySelector('#p-a')!.textContent).toBe('true')
+    expect(host.querySelector('#p-b')!.textContent).toBe('true')
+
+    // 模拟跨标签 storage 事件（外部写入 localStorage 改为 '0'）
+    await act(async () => {
+      shared.data[ETF_CENTER_LOCAL_STORAGE_KEY] = '0'
+      window.sessionStorage.clear()
+      window.dispatchEvent(new StorageEvent('storage', { key: ETF_CENTER_LOCAL_STORAGE_KEY }))
+    })
+    expect(host.querySelector('#p-b')!.textContent).toBe('false')
+  })
+
+  it('读 localStorage 抛 SecurityError 时 localStorageUnavailable 立即 true', async () => {
+    const bad: KVStoreLike = {
+      getItem: () => { throw new DOMException('denied', 'SecurityError') },
+      setItem: () => { throw new DOMException('denied', 'SecurityError') },
+    }
+    await renderEtfAt('/etf', bad)
+    expect(readEtfState().localStorageUnavailable).toBe(true)
+  })
+
+  it('在 /settings?tab=account&x=1#h 调 disableEtfCenter 完整保留 ?tab=account&x=1#h', async () => {
+    store = makeMemStore({ [ETF_CENTER_LOCAL_STORAGE_KEY]: '1' })
+    await renderEtfAt('/settings?tab=account&x=1#h')
+    expect(readEtfState().enabled).toBe(true)
+    await act(async () => { host.querySelector<HTMLButtonElement>('#etf-disable')!.click() })
+    const st = readEtfState()
+    expect(st.enabled).toBe(false)
+    const qs = new URLSearchParams(st.search)
+    expect(qs.get('tab')).toBe('account')
+    expect(qs.get('x')).toBe('1')
+    expect(qs.get('etf_center')).toBeNull()
+    expect(st.hash).toBe('#h')
+  })
+})
