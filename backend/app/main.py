@@ -38,6 +38,7 @@ from app.api import (
     mining,
     monitor_rules,
     news,
+    news_hub_v2,
     overview,
     paper,
     picker,
@@ -898,6 +899,7 @@ app.include_router(financials.router)
 app.include_router(stock_analysis.router)
 app.include_router(market_recap.router)
 app.include_router(news.router)
+app.include_router(news_hub_v2.router)
 app.include_router(fund_flow.router)
 app.include_router(etf_center.router)
 app.include_router(limit_board.router)
