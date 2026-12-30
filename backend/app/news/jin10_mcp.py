@@ -21,6 +21,7 @@ from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import httpx
 
@@ -146,7 +147,12 @@ QUALITY_PLACEHOLDER = "PLACEHOLDER_OR_EMPTY"
 _TRUE_TOKENS = {"1", "true", "yes", "on"}
 _FALSE_TOKENS = {"0", "false", "no", "off"}
 _BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+")
-_AUTH_HEADER_RE = re.compile(r"(?i)authorization\s*[:=]\s*[^\s,;]+")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)authorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+"
+)
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)([?&](?:api_key|apikey|access_token|token|key|secret|authorization)=)[^&#\s]+"
+)
 
 _SCHEMAS: dict[str, dict[str, Any]] = {
     "get_kline": {"required": ("code",), "optional": ("time", "count")},
@@ -183,19 +189,20 @@ _CALENDAR_REQUIRED = (
 _CALENDAR_PUB_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 _ARTICLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CURSOR_RE = re.compile(r"^\d{13}$")
-_AUDIO_HINTS = (
+_AUDIO_PLACEHOLDER_HINTS = (
     "点击收听",
     "收听音频",
-    "音频",
     "语音播报",
     "语音播放",
     "播放音频",
     "[音频]",
     "（音频）",
     "(音频)",
+    "音频解读",
     "听全文",
-    "录音",
+    "收听全文",
 )
+_AUDIO_SHORT_EFFECTIVE_LIMIT = 80
 _NON_FINITE_TEXT = {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 
 
@@ -261,9 +268,16 @@ def redact_secrets(text: object, secret: str | None = None) -> str:
     value = str(text)
     key = jin10_api_key() if secret is None else str(secret)
     if key:
-        value = value.replace(key, "***")
+        encoded_forms = {
+            key,
+            quote(key, safe=""),
+            quote_plus(key),
+        }
+        for form in sorted((f for f in encoded_forms if f), key=len, reverse=True):
+            value = value.replace(form, "***")
+    value = _BEARER_RE.sub("***", value)
     value = _AUTH_HEADER_RE.sub("***", value)
-    return _BEARER_RE.sub("***", value)
+    return _SENSITIVE_QUERY_RE.sub(r"\1***", value)
 
 
 def _safe_reason(text: object) -> str:
@@ -332,14 +346,10 @@ def _freshness_from_age(age: int | None, *, live: int = 120, delayed: int = 900)
 
 
 def assess_news_content(content: str) -> tuple[str, str]:
-    """B7 正文质量闸：去除空白/标点/中英文引号后 <15 字符或音频提示判占位。"""
+    """B7 正文质量闸：有效字符 <15 判占位；短正文命中强音频占位模板才判占位。"""
     text = content or ""
     if not text.strip():
         return QUALITY_PLACEHOLDER, "空正文"
-    lowered = text.lower()
-    for hint in _AUDIO_HINTS:
-        if hint.lower() in lowered:
-            return QUALITY_PLACEHOLDER, f"音频占位提示: {hint}"
     chars: list[str] = []
     for ch in text:
         if ch.isspace():
@@ -352,6 +362,16 @@ def assess_news_content(content: str) -> tuple[str, str]:
         chars.append(ch)
     if len(chars) < 15:
         return QUALITY_PLACEHOLDER, f"有效字符不足 15（实际 {len(chars)}）"
+    lowered = text.lower()
+    strong_audio_hit = next(
+        (hint for hint in _AUDIO_PLACEHOLDER_HINTS if hint.lower() in lowered),
+        None,
+    )
+    if strong_audio_hit is not None and len(chars) < _AUDIO_SHORT_EFFECTIVE_LIMIT:
+        return QUALITY_PLACEHOLDER, f"音频占位提示: {strong_audio_hit}"
+    compact = "".join(chars).lower()
+    if any(compact == hint.lower() for hint in _AUDIO_PLACEHOLDER_HINTS):
+        return QUALITY_PLACEHOLDER, "音频占位提示: 整段占位"
     return QUALITY_OK, ""
 
 
@@ -518,6 +538,8 @@ def _extract_list_meta(payload: dict[str, Any]) -> tuple[list[Any], bool, str | 
         not isinstance(next_cursor, str) or not _CURSOR_RE.fullmatch(next_cursor)
     ):
         raise ToolValidationError("SCHEMA_INVALID", "next_cursor 必须为 13 位毫秒时间戳字符串")
+    if has_more and not next_cursor:
+        raise ToolValidationError("SCHEMA_INVALID", "has_more=true 但缺少 next_cursor")
     return items, has_more, next_cursor
 
 
@@ -736,12 +758,20 @@ class Jin10MCPClient:
         return day, scopes
 
     def _quota_precheck(
-        self, bucket: str, session_id: str, now: datetime, *, extra_slots: int = 1
+        self,
+        bucket: str,
+        session_id: str,
+        now: datetime,
+        *,
+        extra_slots: int = 1,
+        tool_slots: int = 1,
     ) -> tuple[bool, dict[str, Any]]:
         day, scopes = self._quota_scopes(bucket, session_id, now)
         for kind, key, limit in scopes:
             used = self.store.daily_used(day, kind, key)
-            needed = int(extra_slots) if kind in ("global", "session") else 1
+            needed = (
+                int(extra_slots) if kind in ("global", "session") else int(tool_slots)
+            )
             if used + needed > int(limit):
                 return False, {
                     "scope_kind": kind,
@@ -1083,17 +1113,6 @@ class Jin10MCPClient:
                 reason=f"金十 MCP 返回 isError=true: {reason}",
                 immediate=False,
             )
-        self._current_result_meta = {
-            "http_status": http_status,
-            "request_ts": request_ts,
-            "response_ts": response_ts,
-            "params_hash": params_hash,
-            "params_summary": params_summary,
-            "method": method,
-            "tool": tool,
-            "session_id": session_id,
-            "raw_text": text,
-        }
         return {
             "ok": True,
             "http_status": http_status,
@@ -1379,6 +1398,14 @@ class Jin10MCPClient:
             allowed, detail = self._quota_precheck(
                 bucket, session_id, now, extra_slots=extra_slots
             )
+            if allowed and not self._initialized:
+                allowed, detail = self._quota_precheck(
+                    HANDSHAKE_BUFFER_BUCKET,
+                    session_id,
+                    now,
+                    extra_slots=2,
+                    tool_slots=2,
+                )
             if not allowed:
                 reason = (
                     f"本地保护配额已用尽（{detail.get('scope_kind')}="
@@ -1749,9 +1776,10 @@ class Jin10MCPClient:
         now: datetime,
         *,
         code: str,
-        anchor: int,
+        anchor: int | None,
         count: int,
     ) -> dict[str, Any]:
+        effective_anchor = int(anchor) if anchor is not None else int(now.timestamp())
         raw_bars = _extract_klines(payload)
         parsed: list[dict[str, Any]] = []
         for index, bar in enumerate(raw_bars):
@@ -1776,10 +1804,11 @@ class Jin10MCPClient:
                 }
             )
         parsed.sort(key=lambda item: item["time"])
-        if parsed and max(item["time"] for item in parsed) > int(anchor):
+        if parsed and max(item["time"] for item in parsed) > effective_anchor:
             raise ToolValidationError(
                 "KLINE_FUTURE_BAR",
-                f"K 线时间晚于锚点（max={max(item['time'] for item in parsed)} > anchor={anchor}）",
+                f"K 线时间晚于锚点（max={max(item['time'] for item in parsed)}"
+                f" > anchor={effective_anchor}）",
             )
         if parsed:
             newest = datetime.fromtimestamp(parsed[-1]["time"], tz=CN_TZ)
@@ -1794,7 +1823,7 @@ class Jin10MCPClient:
             pub_time = None
         normalized = {
             "code": code,
-            "anchor": int(anchor),
+            "anchor": effective_anchor,
             "count": len(parsed),
             "bars": parsed,
             "status_marker": status_marker,
@@ -1808,7 +1837,7 @@ class Jin10MCPClient:
         }
         self.store.upsert_kline(
             code,
-            anchor=int(anchor),
+            anchor=effective_anchor,
             count=int(count),
             bars=parsed,
             status_marker=status_marker,
@@ -1819,7 +1848,7 @@ class Jin10MCPClient:
             "pub_time": pub_time,
             "freshness_status": freshness,
             "status_marker": status_marker,
-            "cursor_or_version": f"kline:{code}:{anchor}",
+            "cursor_or_version": f"kline:{code}:{effective_anchor}",
             "normalized_hash": content_hash(normalized),
         }
 
@@ -1882,7 +1911,7 @@ class Jin10MCPClient:
                         data_age_seconds=cache_age,
                         cursor_or_version=f"kline:{args['code']}:{cache['anchor']}",
                     )
-            anchor = int(args["time"]) if "time" in args else int(now.timestamp())
+            anchor = int(args["time"]) if "time" in args else None
             final_count = int(request_count)
             env = self._invoke(
                 tool,
@@ -2065,7 +2094,67 @@ class Jin10MCPClient:
             )
             if env["ok"]:
                 self._touch_windows([("tool:list_calendar", interval), (f"session:{sid}:list_calendar", interval)], self._now())
-            return env
+                return env
+            fallback = self._calendar_failure_fallback(env, holidays=holidays)
+            return fallback if fallback is not None else env
+
+    def _calendar_failure_fallback(
+        self,
+        env: dict[str, Any],
+        *,
+        holidays: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        now = self._now()
+        view = calendar_mod.calendar_view(
+            self.store,
+            holidays=holidays if holidays is not None else self.holidays,
+        )
+        raw_entries = view.get("entries") or []
+        if not raw_entries:
+            return None
+        circuit = self.store.get_circuit("jin10_mcp", now=now)
+        source_state = self.store.get_source_state("jin10_mcp") or {}
+        freshness = "circuit_open" if circuit["is_open"] else "stale_cache"
+        entries = []
+        for entry in raw_entries:
+            item = dict(entry)
+            _annotate_cache_entry(
+                item, now=now, freshness=freshness, source_state=source_state
+            )
+            entries.append(item)
+        view["entries"] = entries
+        view["source"] = "jin10_mcp"
+        view["fetched_at_cst"] = fmt_cst(now)
+        view["freshness_status"] = freshness
+        view["freshness_label"] = FRESHNESS_LABELS.get(freshness, "异常降级")
+        first_pub = entries[0].get("pub_time_iso_cst") or entries[0].get("pub_time")
+        last_success = view.get("last_success_at") or source_state.get("last_success_at")
+        latest_entry_ts = max(
+            (e.get("fetched_at_cst") for e in entries if e.get("fetched_at_cst")),
+            default=last_success,
+        )
+        fallback = _envelope(
+            ok=True,
+            tool="list_calendar",
+            now=now,
+            data=view,
+            pub_time=first_pub,
+            last_success_at=last_success,
+            freshness_status=freshness,
+            reason=f"{env.get('reason') or '金十请求失败'}；日历已回退只读缓存",
+            error_code=env.get("error_code") or "STALE_CACHE_FALLBACK",
+            from_cache=True,
+            degraded=True,
+            next_retry_at=(
+                circuit.get("next_retry_at")
+                if circuit["is_open"]
+                else env.get("next_retry_at")
+            ),
+            data_age_seconds=_age_seconds(now, latest_entry_ts),
+        )
+        fallback["stale_fallback"] = True
+        fallback["http_status"] = env.get("http_status")
+        return fallback
 
     def _calendar_circuit_cache(
         self,
@@ -2147,22 +2236,7 @@ class Jin10MCPClient:
         now: datetime,
         state: dict[str, Any],
     ) -> dict[str, Any]:
-        data = payload.get("data")
-        if isinstance(data, dict):
-            items_raw = None
-            for key in ("items", "list", "flash", "news", "articles", "records"):
-                if isinstance(data.get(key), list):
-                    items_raw = data[key]
-                    break
-            if items_raw is None:
-                raise ToolValidationError("SCHEMA_INVALID", "list_flash 响应缺少 items/list 数组")
-            source_meta: dict[str, Any] = data
-        elif isinstance(data, list):
-            items_raw = data
-            source_meta = payload
-        else:
-            raise ToolValidationError("SCHEMA_INVALID", "list_flash.data 类型错误")
-        has_more, next_cursor = self._flash_page_meta(payload, source_meta, items_raw)
+        items_raw, has_more, next_cursor = _extract_list_meta(payload)
         new_items: list[dict[str, Any]] = []
         seen_page: set[str] = set()
         hit_existing = bool(state.get("hit_existing"))
@@ -2218,25 +2292,6 @@ class Jin10MCPClient:
             "normalized_hash": content_hash(new_items),
         }
 
-    @staticmethod
-    def _flash_page_meta(
-        payload: dict[str, Any], meta: dict[str, Any], items_raw: list[Any]
-    ) -> tuple[bool, str | None]:
-        source_meta = meta or payload
-        has_more = source_meta.get("has_more", payload.get("has_more", False))
-        next_cursor = source_meta.get("next_cursor", payload.get("next_cursor"))
-        if not isinstance(has_more, bool):
-            raise ToolValidationError("SCHEMA_INVALID", "has_more 必须为布尔值")
-        if next_cursor is not None and (
-            not isinstance(next_cursor, str) or not _CURSOR_RE.fullmatch(next_cursor)
-        ):
-            raise ToolValidationError("SCHEMA_INVALID", "next_cursor 必须为 13 位毫秒时间戳字符串")
-        if has_more and not next_cursor:
-            raise ToolValidationError("SCHEMA_INVALID", "has_more=true 但缺少 next_cursor")
-        if not isinstance(items_raw, list):
-            raise ToolValidationError("SCHEMA_INVALID", "list_flash items 不是数组")
-        return has_more, next_cursor
-
     def list_flash(
         self,
         *,
@@ -2278,10 +2333,10 @@ class Jin10MCPClient:
                 page_args: dict[str, Any] = {}
                 if current_cursor:
                     page_args["cursor"] = current_cursor
-                page_hash, _ = _validate_tool_call("list_flash", page_args)
+                page_args_norm, page_hash = _validate_tool_call("list_flash", page_args)
                 env = self._invoke(
                     tool,
-                    page_args,
+                    page_args_norm,
                     sid,
                     page_hash,
                     lambda payload, finish: self._process_flash_page(payload, finish, state),

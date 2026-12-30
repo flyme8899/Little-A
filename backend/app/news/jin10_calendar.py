@@ -110,7 +110,21 @@ def overlay_exchange_holidays(
         if len(pub) >= 10:
             entry_dates.append(pub[:10])
     if entry_dates:
-        start, end = min(entry_dates), max(entry_dates)
+        week_starts: list[date] = []
+        week_ends: list[date] = []
+        for day_text in entry_dates:
+            try:
+                day_value = date.fromisoformat(day_text)
+            except ValueError:
+                continue
+            monday = day_value - timedelta(days=day_value.weekday())
+            week_starts.append(monday)
+            week_ends.append(monday + timedelta(days=6))
+        if week_starts:
+            start = min(week_starts).isoformat()
+            end = max(week_ends).isoformat()
+        else:
+            start, end = min(entry_dates), max(entry_dates)
         week_holidays = {
             day: items for day, items in normalized.items() if start <= day <= end
         }

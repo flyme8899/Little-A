@@ -527,7 +527,7 @@ def _is_macro(record: _Record) -> bool:
     return bool(record.indicators) or record.event_type.startswith("macro_data")
 
 
-def _can_merge(
+def _hard_conflict(
     a: _Record,
     b: _Record,
     *,
@@ -538,30 +538,44 @@ def _can_merge(
         b.record_key,
         a.record_key,
     ) in forced_splits:
-        return False
+        return True
     if abs(a.pub_ts - b.pub_ts) > window_seconds:
-        return False
+        return True
     if a.event_type != b.event_type:
-        return False
+        return True
     if a.is_revision != b.is_revision:
-        return False
+        return True
     if _is_macro(a) or _is_macro(b):
         # C-NEG-1：不同国家同名宏观指标拒并（低置信度/缺国家也不并）。
         if a.indicators != b.indicators or not a.indicators:
-            return False
+            return True
         if a.countries != b.countries or not a.countries:
-            return False
+            return True
         # C-NEG-2：同一指标初值 vs 修订值拒并（值域不一致也不并）。
         if a.value_set != b.value_set:
-            return False
+            return True
     else:
         # C-NEG-3：不同主体同类动作拒并；主体缺失时仅接受完全同名才并。
         if a.subjects and b.subjects and not (set(a.subjects) & set(b.subjects)):
-            return False
+            return True
         if (not a.subjects or not b.subjects) and a.normalized_title != b.normalized_title:
-            return False
+            return True
         if a.value_set and b.value_set and set(a.value_set).isdisjoint(b.value_set):
-            return False
+            return True
+    return False
+
+
+def _can_merge(
+    a: _Record,
+    b: _Record,
+    *,
+    window_seconds: float,
+    forced_splits: set[tuple[str, str]],
+) -> bool:
+    if _hard_conflict(
+        a, b, window_seconds=window_seconds, forced_splits=forced_splits
+    ):
+        return False
     if a.normalized_url and a.normalized_url == b.normalized_url:
         return True
     if a.normalized_title and a.normalized_title == b.normalized_title:
@@ -605,6 +619,9 @@ def cluster_records(
         dedup[rec.record_key] = rec
     ordered = sorted(dedup.values(), key=lambda r: (r.pub_ts, r.record_key))
     parent = {rec.record_key: rec.record_key for rec in ordered}
+    groups_by_root: dict[str, list[_Record]] = {
+        rec.record_key: [rec] for rec in ordered
+    }
 
     def find(x: str) -> str:
         while parent[x] != x:
@@ -612,14 +629,33 @@ def cluster_records(
             x = parent[x]
         return x
 
-    def union(a: str, b: str) -> None:
+    def union(a: str, b: str) -> bool:
         ra, rb = find(a), find(b)
         if ra == rb:
-            return
-        if ra < rb:
-            parent[rb] = ra
-        else:
-            parent[ra] = rb
+            return True
+        members_a = groups_by_root[ra]
+        members_b = groups_by_root[rb]
+        combined = members_a + members_b
+        if max(m.pub_ts for m in combined) - min(m.pub_ts for m in combined) > window_seconds:
+            return False
+        for left in members_a:
+            for right in members_b:
+                if _hard_conflict(
+                    left,
+                    right,
+                    window_seconds=window_seconds,
+                    forced_splits=split_set,
+                ):
+                    return False
+        new_root = ra if ra < rb else rb
+        old_root = rb if new_root == ra else ra
+        parent[old_root] = new_root
+        groups_by_root.pop(ra, None)
+        groups_by_root.pop(rb, None)
+        groups_by_root[new_root] = sorted(
+            combined, key=lambda r: (r.pub_ts, r.record_key)
+        )
+        return True
 
     n = len(ordered)
     for i in range(n):

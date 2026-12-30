@@ -10,7 +10,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -375,13 +375,17 @@ class Jin10Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._clock = clock
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=5.0)
+        self._conn = sqlite3.connect(
+            str(self.path),
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA)
-        self._conn.commit()
         self.table_limits: dict[str, dict[str, Any]] = {}
         for table, base in DEFAULT_TABLE_LIMITS.items():
             self.table_limits[table] = dict(base)
@@ -418,9 +422,23 @@ class Jin10Store:
             dt = dt.replace(tzinfo=CN_TZ)
         return dt.astimezone(CN_TZ)
 
+    @contextmanager
+    def _tx(self):
+        """显式 BEGIN IMMEDIATE 写事务：跨连接串行化读-改-写并支持回滚。"""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
     def _ensure_eviction_rows(self) -> None:
         now_text = fmt_cst(self._now())
-        with self._lock, self._conn:
+        with self._tx():
             for table in TABLES:
                 row = self._conn.execute(
                     "SELECT table_name FROM eviction_stats WHERE table_name=?", (table,)
@@ -446,7 +464,7 @@ class Jin10Store:
                 max_rows = int(limit.get("max_rows") or 0)
                 max_bytes = int(limit.get("max_bytes") or 0)
                 deleted = 0
-                with self._conn:
+                with self._tx():
                     if ttl:
                         cutoff = fmt_cst(current - timedelta(seconds=int(ttl)))
                         cur = self._conn.execute(
@@ -524,7 +542,7 @@ class Jin10Store:
         as_of_text = fmt_cst(parse_cst(as_of_cst)) if as_of_cst else fetched_text
         out_entries: list[dict[str, Any]] = []
         new_count = 0
-        with self._lock, self._conn:
+        with self._tx():
             for entry in entries:
                 entry_key = entry.get("entry_key") or content_hash(
                     {
@@ -691,7 +709,7 @@ class Jin10Store:
         fetched = fetched_at.astimezone(CN_TZ) if fetched_at else self._now()
         fetched_text = fmt_cst(fetched)
         raw = content_hash(payload)
-        with self._lock, self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO quotes_cache(code, name, time_raw, time_cst, close_raw, open_raw,"
                 " high_raw, low_raw, ups_price_raw, ups_percent_raw, volume, close_decimal,"
@@ -777,7 +795,7 @@ class Jin10Store:
                 "status_marker": status_marker,
             }
         )
-        with self._lock, self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO kline_cache(code, anchor, count, bars_json, status_marker,"
                 " last_success_at, schema_version, raw_hash, fetched_at_cst)"
@@ -840,7 +858,7 @@ class Jin10Store:
         fetched_text = fmt_cst(fetched)
         success_text = fmt_cst(last_success_at) if last_success_at else fetched_text
         inserted = 0
-        with self._lock, self._conn:
+        with self._tx():
             for item in items:
                 raw = content_hash(item)
                 cur = self._conn.execute(
@@ -921,7 +939,7 @@ class Jin10Store:
             "quality_status": quality_status,
         }
         raw = content_hash(stored)
-        with self._lock, self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO news_articles(article_id, url, title, pub_time, introduction,"
                 " content, quality_status, source, last_success_at, schema_version, raw_hash,"
@@ -1032,7 +1050,7 @@ class Jin10Store:
         clusters = result.get("clusters") or []
         mapping = result.get("source_to_cluster") or {}
         keep_ids = {str(c["cluster_id"]) for c in clusters}
-        with self._lock, self._conn:
+        with self._tx():
             member_rows = self._conn.execute(
                 "SELECT source, source_record_id, cluster_id FROM cluster_members"
             ).fetchall()
@@ -1205,7 +1223,7 @@ class Jin10Store:
         """原子检查并自增所有 scope；任一超限则全部不增。"""
         current = now.astimezone(CN_TZ) if now else self._now()
         now_text = fmt_cst(current)
-        with self._lock, self._conn:
+        with self._tx():
             used: dict[tuple[str, str], int] = {}
             for kind, key, limit in scopes:
                 row = self._conn.execute(
@@ -1235,11 +1253,11 @@ class Jin10Store:
                 )
                 self._conn.execute(
                     "INSERT INTO quota_daily(day_cst, scope_kind, scope_key, used,"
-                    " schema_version, raw_hash, fetched_at_cst) VALUES (?,?,?,?,?,?,?)"
+                    " schema_version, raw_hash, fetched_at_cst) VALUES (?,?,?,1,?,?,?)"
                     " ON CONFLICT(day_cst, scope_kind, scope_key) DO UPDATE SET"
-                    " used=excluded.used, schema_version=excluded.schema_version,"
+                    " used=quota_daily.used + 1, schema_version=excluded.schema_version,"
                     " raw_hash=excluded.raw_hash, fetched_at_cst=excluded.fetched_at_cst",
-                    (day_cst, kind, key, new_val, SCHEMA_VERSION, raw, now_text),
+                    (day_cst, kind, key, SCHEMA_VERSION, raw, now_text),
                 )
             return True, {
                 "scopes": [
@@ -1269,7 +1287,7 @@ class Jin10Store:
     def set_window_ts(self, window_key: str, ts: float, when: datetime) -> None:
         when_text = fmt_cst(when)
         raw = content_hash({"window": window_key, "ts": ts})
-        with self._lock, self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO quota_windows(window_key, last_call_ts, last_call_cst,"
                 " schema_version, raw_hash, fetched_at_cst) VALUES (?,?,?,?,?,?)"
@@ -1287,6 +1305,11 @@ class Jin10Store:
             row = self._conn.execute(
                 "SELECT * FROM circuit_state WHERE source=?", (source,)
             ).fetchone()
+        return self._circuit_state_from_row(source, row, current)
+
+    def _circuit_state_from_row(
+        self, source: str, row: sqlite3.Row | None, current: datetime
+    ) -> dict[str, Any]:
         if row is None:
             return {
                 "source": source,
@@ -1360,13 +1383,16 @@ class Jin10Store:
                 when_text,
             ),
         )
-        return self.get_circuit(source, now=when)
+        row = self._conn.execute(
+            "SELECT * FROM circuit_state WHERE source=?", (source,)
+        ).fetchone()
+        return self._circuit_state_from_row(source, row, when)
 
     def record_circuit_success(
         self, source: str = "jin10_mcp", now: datetime | None = None
     ) -> dict[str, Any]:
         when = now.astimezone(CN_TZ) if now else self._now()
-        with self._lock, self._conn:
+        with self._tx():
             return self._save_circuit(
                 source,
                 consecutive_failures=0,
@@ -1388,28 +1414,31 @@ class Jin10Store:
     ) -> dict[str, Any]:
         when = now.astimezone(CN_TZ) if now else self._now()
         now_ts = when.timestamp()
-        state = self.get_circuit(source, now=when)
-        prev_level = int(state.get("level") or 0)
-        prev_open = state.get("open_until")
-        probing = prev_level > 0 and prev_open is not None and now_ts >= float(prev_open)
-        failures = int(state.get("consecutive_failures") or 0) + 1
-        trip = immediate_open or probing or failures >= 3
-        if trip:
-            if prev_level <= 0:
-                new_level = 1
-            elif probing or immediate_open:
-                new_level = min(prev_level + 1, len(backoffs))
+        with self._tx():
+            row = self._conn.execute(
+                "SELECT * FROM circuit_state WHERE source=?", (source,)
+            ).fetchone()
+            state = self._circuit_state_from_row(source, row, when)
+            prev_level = int(state.get("level") or 0)
+            prev_open = state.get("open_until")
+            probing = prev_level > 0 and prev_open is not None and now_ts >= float(prev_open)
+            failures = int(state.get("consecutive_failures") or 0) + 1
+            trip = immediate_open or probing or failures >= 3
+            if trip:
+                if prev_level <= 0:
+                    new_level = 1
+                elif probing or immediate_open:
+                    new_level = min(prev_level + 1, len(backoffs))
+                else:
+                    new_level = prev_level
+                backoff = int(backoffs[new_level - 1])
+                open_until = now_ts + backoff
+                next_retry_at = fmt_cst(when + timedelta(seconds=backoff))
+                failures = 0
             else:
                 new_level = prev_level
-            backoff = int(backoffs[new_level - 1])
-            open_until = now_ts + backoff
-            next_retry_at = fmt_cst(when + timedelta(seconds=backoff))
-            failures = 0
-        else:
-            new_level = prev_level
-            open_until = prev_open
-            next_retry_at = state.get("next_retry_at")
-        with self._lock, self._conn:
+                open_until = prev_open
+                next_retry_at = state.get("next_retry_at")
             return self._save_circuit(
                 source,
                 consecutive_failures=failures,
@@ -1454,7 +1483,7 @@ class Jin10Store:
                 "error_code": error_code,
             }
         )
-        with self._lock, self._conn:
+        with self._tx():
             cur = self._conn.execute(
                 "INSERT INTO request_audit(request_ts, response_ts, method, tool, session_id,"
                 " params_hash, params_summary, http_status, cursor_or_version, normalized_hash,"
@@ -1499,7 +1528,7 @@ class Jin10Store:
     ) -> None:
         when = now.astimezone(CN_TZ) if now else self._now()
         when_text = fmt_cst(when)
-        with self._lock, self._conn:
+        with self._tx():
             existing = self._conn.execute(
                 "SELECT last_cursor FROM source_state WHERE source=?", (source,)
             ).fetchone()
@@ -1539,7 +1568,7 @@ class Jin10Store:
     ) -> None:
         when = now.astimezone(CN_TZ) if now else self._now()
         when_text = fmt_cst(when)
-        with self._lock, self._conn:
+        with self._tx():
             existing = self._conn.execute(
                 "SELECT last_success_at, last_cursor FROM source_state WHERE source=?",
                 (source,),

@@ -626,6 +626,10 @@ async def _application_lifespan(app: FastAPI):
         from app.services.quote_service import shutdown_webhook_executor
 
         shutdown_webhook_executor()
+        try:
+            news_hub_v2.close_runtime()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("news_hub_v2 runtime close failed: %s", e)
         logger.info("shutdown")
 
 

@@ -288,6 +288,7 @@ def quotes(
             res = client.get_quote(code, session_id="api")
             if not res.get("ok"):
                 refresh_errors[code] = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
     circuit = store.get_circuit("jin10_mcp", now=now)
     source_state = store.get_source_state("jin10_mcp") or {}
     last_success = source_state.get("last_success_at")
@@ -372,6 +373,7 @@ def calendar(
         res = client.list_calendar(session_id="api", holidays=holidays)
         if not res.get("ok"):
             refresh_error = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
     view = calendar_mod.calendar_view(
         store,
         as_of_cst=normalized_as_of,
@@ -514,6 +516,7 @@ def flash(
         res = client.list_flash(session_id="api")
         if not res.get("ok"):
             refresh_error = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
     circuit = store.get_circuit("jin10_mcp", now=now)
     source_state = store.get_source_state("jin10_mcp") or {}
     last_success = source_state.get("last_success_at")
@@ -588,6 +591,7 @@ def kline(
         )
         if not res.get("ok"):
             refresh_error = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
     circuit = store.get_circuit("jin10_mcp", now=now)
     source_state = store.get_source_state("jin10_mcp") or {}
     last_success = source_state.get("last_success_at")
@@ -630,7 +634,7 @@ def kline(
             "status": "ok",
             "code": normalized_code,
             "anchor": cache["anchor"],
-            "count": cache["count"],
+            "count": len(bars),
             "bars": bars,
             "status_marker": cache["status_marker"],
             "pub_time": pub_time,
@@ -647,7 +651,7 @@ def kline(
 def search(
     request: Request,
     keyword: str = Query(..., min_length=1, max_length=100),
-    scope: str = Query("all", pattern="all|flash|news"),
+    scope: str = Query("all", pattern="^(all|flash|news)$"),
     limit: int = Query(20, ge=1, le=100),
     refresh: bool = Query(False, description="用户主动检索时受控调用 search_news"),
 ) -> dict:
@@ -660,37 +664,37 @@ def search(
     rt = _runtime(_data_dir(request))
     store: Jin10Store = rt["store"]
     client: mcp.Jin10MCPClient = rt["client"]
+    refresh_error: str | None = None
+    live_raw_items: list[dict] | None = None
+    if refresh:
+        res = client.search_news(term, session_id="api")
+        if res.get("ok"):
+            data = res.get("data") or {}
+            live_raw_items = [dict(item) for item in (data.get("items") or [])]
+        else:
+            refresh_error = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
     circuit = store.get_circuit("jin10_mcp", now=now)
     source_state = store.get_source_state("jin10_mcp") or {}
     last_success = source_state.get("last_success_at")
     base_freshness = (
         "circuit_open" if circuit["is_open"] else _freshness_from_ts(now, last_success)
     )
-    refresh_error: str | None = None
-    live_items: list[dict] | None = None
-    if refresh:
-        res = client.search_news(term, session_id="api")
-        if res.get("ok"):
-            data = res.get("data") or {}
-            live_items = []
-            for item in data.get("items") or []:
-                entry = dict(item)
-                entry["kind"] = "news"
-                _annotate_required(
-                    entry,
-                    source=entry.get("source") or "jin10_mcp",
-                    pub_time=entry.get("pub_time"),
-                    fetched_at_cst=entry.get("fetched_at_cst"),
-                    last_success_at=entry.get("last_success_at") or last_success,
-                    freshness_status=entry.get("freshness_status") or "live",
-                )
-                live_items.append(entry)
-        else:
-            refresh_error = str(res.get("reason") or res.get("error_code"))
     local = store.search_local(term, limit=limit, scope=scope)
     items: list[dict] = []
-    if live_items is not None:
-        items = live_items
+    if live_raw_items is not None:
+        for item in live_raw_items:
+            entry = dict(item)
+            entry["kind"] = "news"
+            _annotate_required(
+                entry,
+                source=entry.get("source") or "jin10_mcp",
+                pub_time=entry.get("pub_time"),
+                fetched_at_cst=entry.get("fetched_at_cst"),
+                last_success_at=entry.get("last_success_at") or last_success,
+                freshness_status=entry.get("freshness_status") or "live",
+            )
+            items.append(entry)
     else:
         for row in local.get("flash") or []:
             item = dict(row)
@@ -755,14 +759,15 @@ def news_article(
     rt = _runtime(_data_dir(request))
     store: Jin10Store = rt["store"]
     client: mcp.Jin10MCPClient = rt["client"]
-    circuit = store.get_circuit("jin10_mcp", now=now)
-    source_state = store.get_source_state("jin10_mcp") or {}
-    last_success = source_state.get("last_success_at")
     refresh_error: str | None = None
     if refresh:
         res = client.get_news(article_id, session_id="api")
         if not res.get("ok"):
             refresh_error = str(res.get("reason") or res.get("error_code"))
+    now = now_cst()
+    circuit = store.get_circuit("jin10_mcp", now=now)
+    source_state = store.get_source_state("jin10_mcp") or {}
+    last_success = source_state.get("last_success_at")
     cache = store.get_news_article(article_id)
     if cache is None:
         freshness = "circuit_open" if circuit["is_open"] else "error"

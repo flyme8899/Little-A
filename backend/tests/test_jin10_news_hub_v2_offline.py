@@ -11,6 +11,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 import httpx
 import pytest
@@ -2127,3 +2128,573 @@ def test_x6_cluster_zero_bit_determinism_shuffled():
     assert baseline["source_to_cluster"]["jin10_mcp:d1"] == baseline["source_to_cluster"][
         "jin10_mcp:d2"
     ]
+
+
+# ======================================================================
+# R2 红队回归：3 P1 + 4 P2 + 5 P3
+# ======================================================================
+def test_r2_p1_1_list_flash_quota_and_page2_circuit_no_sqlite_error(
+    tmp_path: Path, enabled, runtime_factory
+):
+    # 场景 1：第 1 页即配额耗尽，params_hash 必须是字符串，审计写库不崩
+    clock = FakeClock()
+    server = FakeJin10Server(clock)
+    store, client = runtime_factory(server, clock, data_dir=tmp_path / "q1")
+    assert client.initialize()["ok"] is True
+    _seed_quota(
+        store, "2026-12-31", "tool", "list_flash", 320, store_mod.fmt_cst(clock())
+    )
+    res = client.list_flash()
+    assert res["ok"] is False
+    assert res["error_code"] == "QUOTA_EXCEEDED"
+    assert len(server.tool_calls("list_flash")) == 0
+    assert any(
+        row["outcome"] == "quota_exceeded" for row in store.list_audit(50)
+    )
+    # 场景 2：第 1 页成功、第 2 页配额耗尽
+    clock2 = FakeClock()
+    server2 = FakeJin10Server(clock2)
+    store2, client2 = runtime_factory(server2, clock2, data_dir=tmp_path / "q2")
+    assert client2.initialize()["ok"] is True
+    _seed_quota(
+        store2, "2026-12-31", "tool", "list_flash", 319, store_mod.fmt_cst(clock2())
+    )
+    res2 = client2.list_flash()
+    assert res2["ok"] is True
+    assert res2["data"]["pages"] == 1
+    assert res2["data"]["partial_pages"] is True
+    assert "配额" in (res2.get("reason") or "")
+    assert len(server2.tool_calls("list_flash")) == 1
+    assert any(
+        row["outcome"] == "quota_exceeded" for row in store2.list_audit(50)
+    )
+    # 场景 3：第 2 页触发 429 熔断，审计写库与分页降级不崩
+    clock3 = FakeClock()
+    server3 = FakeJin10Server(clock3)
+    store3, client3 = runtime_factory(server3, clock3, data_dir=tmp_path / "q3")
+    assert client3.initialize()["ok"] is True
+
+    def page2_429(req, body):
+        if (
+            body.get("method") == "tools/call"
+            and body["params"]["name"] == "list_flash"
+            and "cursor" in (body["params"].get("arguments") or {})
+        ):
+            return httpx.Response(429, text="rate limited")
+        return None
+
+    server3.override = page2_429
+    res3 = client3.list_flash()
+    assert res3["ok"] is True
+    assert res3["data"]["pages"] == 1
+    assert res3["data"]["partial_pages"] is True
+    assert len(server3.tool_calls("list_flash")) == 2
+    assert any(row["error_code"] == "HTTP_429" for row in store3.list_audit(50))
+
+
+def test_r2_p1_2_consume_quota_begin_immediate_concurrent(tmp_path: Path):
+    data_dir = tmp_path / "quota"
+    clock = FakeClock()
+    store_a = Jin10Store(data_dir, clock=clock)
+    store_b = Jin10Store(data_dir, clock=clock)
+    try:
+        day = "2026-12-31"
+        results: list[tuple[int, bool]] = []
+        errors: list[str] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(20)
+
+        def worker(idx: int) -> None:
+            target = store_a if idx % 2 == 0 else store_b
+            try:
+                barrier.wait(timeout=10)
+                ok, _detail = target.consume_quota(
+                    day,
+                    [("global", "global", 10)],
+                    now=clock(),
+                )
+                with lock:
+                    results.append((idx, bool(ok)))
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        granted = sum(1 for _idx, ok in results if ok)
+        assert granted == 10
+        assert store_a.daily_used(day, "global", "global") == 10
+        assert store_b.daily_used(day, "global", "global") == 10
+        # 多桶联合：任一桶超限整批 0 增量
+        blocked_day = "2027-01-01"
+        ok, _ = store_a.consume_quota(
+            blocked_day,
+            [("global", "global", 5), ("tool", "get_quote", 0)],
+            now=clock(),
+        )
+        assert ok is False
+        assert store_a.daily_used(blocked_day, "global", "global") == 0
+        assert store_a.daily_used(blocked_day, "tool", "get_quote") == 0
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_r2_p2_2_record_circuit_failure_concurrent_exact(tmp_path: Path):
+    data_dir = tmp_path / "circuit"
+    clock = FakeClock()
+    store_a = Jin10Store(data_dir, clock=clock)
+    store_b = Jin10Store(data_dir, clock=clock)
+    try:
+        errors: list[str] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(20)
+
+        def worker(idx: int) -> None:
+            target = store_a if idx % 2 == 0 else store_b
+            try:
+                barrier.wait(timeout=10)
+                target.record_circuit_failure(
+                    "jin10_mcp",
+                    now=clock(),
+                    reason="err",
+                    backoffs=(60, 300, 900, 1800),
+                )
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        state = store_a.get_circuit("jin10_mcp", now=clock())
+        assert state["consecutive_failures"] == 20 % 3
+        assert state["level"] == 1
+        assert state["is_open"] is True
+        assert abs(float(state["open_until"]) - (clock().timestamp() + 60)) < 0.01
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_r2_p1_3_redact_secrets_header_query_and_encoded():
+    token = "SECRET_TOKEN_XYZ_999"
+    for secret in ("", token):
+        plain = f"Authorization: Bearer {token}"
+        redacted = mcp.redact_secrets(plain, secret=secret)
+        assert token not in redacted
+        assert "***" in redacted
+    other = "Upstream echoed Authorization: Bearer OTHER_TOKEN_ABC in header"
+    redacted_other = mcp.redact_secrets(other, secret=token)
+    assert "OTHER_TOKEN_ABC" not in redacted_other
+    query = (
+        "https://x.test/mcp?api_key=MY_KEY_123&token=TOK_456&secret=SEC_789"
+        "&key=KEY_ABC&apikey=API_456&access_token=ACC_789&authorization=AUTH_111"
+    )
+    redacted_query = mcp.redact_secrets(query, secret="")
+    for leaked in (
+        "MY_KEY_123",
+        "TOK_456",
+        "SEC_789",
+        "KEY_ABC",
+        "API_456",
+        "ACC_789",
+        "AUTH_111",
+    ):
+        assert leaked not in redacted_query
+    secret_value = "sk-enc/abc+d e?f"
+    encoded1 = quote(secret_value, safe="")
+    encoded2 = quote_plus(secret_value)
+    text = f"url=https://x.test/cb?x={encoded1} plus={encoded2} raw={secret_value}"
+    redacted_encoded = mcp.redact_secrets(text, secret=secret_value)
+    assert secret_value not in redacted_encoded
+    assert encoded1 not in redacted_encoded
+    assert encoded2 not in redacted_encoded
+
+
+def test_r2_p2_1_assess_news_content_audio_threshold_and_long_normal():
+    normal_67 = (
+        "国内某科技企业发布新一代空间音频芯片，支持多声道实时降噪与低功耗蓝牙连接，"
+        "并计划在下季度扩大出货规模，机构认为该产品有望推动消费电子产业链升级。"
+    )
+    assert mcp.assess_news_content(normal_67)[0] == "OK"
+    for placeholder in (
+        "点击收听音频，了解更多市场解读内容。",
+        "语音播报：美联储宣布降息25个基点，市场反应积极。",
+        "[音频] 点击收听今日市场完整解读与重点资讯汇总",
+        "音频解读：美联储宣布降息25个基点，并暗示明年可能继续降息，市场反应积极。",
+        "“”“”“”“”“”“”“”“”",
+        "“”“”“”“”“”“”",
+        "",
+    ):
+        assert mcp.assess_news_content(placeholder)[0] == "PLACEHOLDER_OR_EMPTY"
+    long_template_body = (
+        "市场综述：美联储宣布降息25个基点并暗示明年可能继续降息，美股三大指数集体收涨，"
+        "美元指数震荡回落，国际金价短线走高，原油价格维持高位震荡，机构普遍认为流动性预期改善，"
+        "但通胀路径仍存不确定性，需继续关注后续经济数据与政策表态。"
+        "投资者可点击收听相关音频解读以获取更多背景信息，本段落仍包含大量完整正文内容。"
+    )
+    assert len(long_template_body) > 80
+    assert mcp.assess_news_content(long_template_body)[0] == "OK"
+
+
+def test_r2_p2_3_cluster_chain_window_and_bridge_no_indirect_merge():
+    base = datetime(2026, 12, 31, 1, 0, 0, tzinfo=CST)
+    chain = [
+        {
+            "source_record_id": "c1",
+            "url": "https://flash.jin10.com/detail/5001",
+            "title": "美联储宣布降息25个基点",
+            "content": "美联储宣布降息25个基点，并表示将关注后续数据。",
+            "pub_time": base.isoformat(),
+        },
+        {
+            "source_record_id": "c2",
+            "url": "https://flash.jin10.com/detail/5002",
+            "title": "美联储宣布降息25个基点",
+            "content": "美联储宣布降息25个基点，并表示将关注后续数据。",
+            "pub_time": (base + timedelta(minutes=8)).isoformat(),
+        },
+        {
+            "source_record_id": "c3",
+            "url": "https://flash.jin10.com/detail/5003",
+            "title": "美联储宣布降息25个基点",
+            "content": "美联储宣布降息25个基点，并表示将关注后续数据。",
+            "pub_time": (base + timedelta(minutes=16)).isoformat(),
+        },
+    ]
+    chained = clusters_mod.cluster_records(chain)
+    assert len(chained["clusters"]) == 2
+    assert chained["source_to_cluster"]["jin10_mcp:c1"] == chained["source_to_cluster"][
+        "jin10_mcp:c2"
+    ]
+    assert chained["source_to_cluster"]["jin10_mcp:c3"] not in {
+        chained["source_to_cluster"]["jin10_mcp:c1"],
+    }
+    for cluster in chained["clusters"]:
+        times = [
+            datetime.fromisoformat(member["pub_time"]).timestamp()
+            for member in cluster["members"]
+        ]
+        assert max(times) - min(times) <= 600
+    reversed_chain = clusters_mod.cluster_records(list(reversed(chain)))
+    assert json.dumps(
+        reversed_chain, ensure_ascii=False, sort_keys=True
+    ) == json.dumps(chained, ensure_ascii=False, sort_keys=True)
+    # C-NEG-3 桥梁记录：A — bridge — B 不能间接并成同一簇
+    bridge_records = [
+        {
+            "source_record_id": "ba",
+            "url": "https://flash.jin10.com/detail/5101",
+            "title": "A公司拟回购股份",
+            "pub_time": base.isoformat(),
+            "entities": ["A公司"],
+        },
+        {
+            "source_record_id": "bbridge",
+            "url": "https://flash.jin10.com/detail/5102",
+            "title": "A公司拟回购股份",
+            "pub_time": (base + timedelta(minutes=4)).isoformat(),
+            "entities": ["A公司", "B公司"],
+        },
+        {
+            "source_record_id": "bb",
+            "url": "https://flash.jin10.com/detail/5103",
+            "title": "B公司拟回购股份",
+            "pub_time": (base + timedelta(minutes=8)).isoformat(),
+            "entities": ["B公司"],
+        },
+    ]
+    bridged = clusters_mod.cluster_records(bridge_records)
+    assert bridged["source_to_cluster"]["jin10_mcp:ba"] != bridged["source_to_cluster"][
+        "jin10_mcp:bb"
+    ]
+    assert bridged["source_to_cluster"]["jin10_mcp:ba"] == bridged[
+        "source_to_cluster"
+    ]["jin10_mcp:bbridge"]
+    bridged_rev = clusters_mod.cluster_records(list(reversed(bridge_records)))
+    assert json.dumps(
+        bridged_rev, ensure_ascii=False, sort_keys=True
+    ) == json.dumps(bridged, ensure_ascii=False, sort_keys=True)
+
+
+def test_r2_p2_4_api_refresh_headers_freshness(
+    tmp_path: Path, enabled, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("NEWS_HUB_V2_ENABLED", "true")
+    data_dir = tmp_path / "api_refresh"
+    server = FakeJin10Server(store_mod.now_cst)
+    rt = news_hub_v2._runtime(data_dir)
+    old_client = rt["client"]
+    old_client.close()
+    rt["client"] = mcp.Jin10MCPClient(
+        rt["store"],
+        transport=httpx.MockTransport(server.handler),
+        clock=store_mod.now_cst,
+    )
+    api = _make_api(data_dir)
+    try:
+        def assert_fresh(body: dict, item_ts: list[str]) -> None:
+            assert body["last_success_at"] is not None
+            assert body["freshness_status"] == "live"
+            top_ts = store_mod.parse_cst(body["fetched_at_cst"])
+            for ts in item_ts:
+                assert ts is not None
+                assert top_ts >= store_mod.parse_cst(ts)
+
+        quotes = api.get(
+            "/api/news-hub-v2/quotes",
+            params={"codes": "XAUUSD", "refresh": "true"},
+        ).json()
+        assert quotes["enabled"] is True and quotes["items"]
+        assert_fresh(
+            quotes,
+            [quotes["items"][0]["fetched_at_cst"]],
+        )
+        assert quotes["items"][0]["last_success_at"] is not None
+        calendar = api.get(
+            "/api/news-hub-v2/calendar", params={"refresh": "true"}
+        ).json()
+        assert calendar["enabled"] is True and calendar["entries"]
+        assert_fresh(
+            calendar,
+            [entry["fetched_at_cst"] for entry in calendar["entries"]],
+        )
+        flash = api.get(
+            "/api/news-hub-v2/flash", params={"refresh": "true"}
+        ).json()
+        assert flash["enabled"] is True and flash["items"]
+        assert_fresh(flash, [item["fetched_at_cst"] for item in flash["items"]])
+        kline = api.get(
+            "/api/news-hub-v2/kline",
+            params={"code": "XAUUSD", "count": 3, "refresh": "true"},
+        ).json()
+        assert kline["enabled"] is True and kline["bars"]
+        assert kline["last_success_at"] is not None
+        assert kline["freshness_status"] == "live"
+        assert kline["pub_time"] is not None
+        assert store_mod.parse_cst(kline["fetched_at_cst"]) >= store_mod.parse_cst(
+            kline["pub_time"]
+        )
+        search = api.get(
+            "/api/news-hub-v2/search",
+            params={"keyword": "A股", "refresh": "true"},
+        ).json()
+        assert search["enabled"] is True and search["items"]
+        assert_fresh(search, [item["fetched_at_cst"] for item in search["items"]])
+        news = api.get(
+            "/api/news-hub-v2/news/good", params={"refresh": "true"}
+        ).json()
+        assert news["enabled"] is True and news["article"]
+        assert_fresh(news, [news["article"]["fetched_at_cst"]])
+        assert news["article"]["content"]
+    finally:
+        api.close()
+    # refresh 触发 429 熔断时响应头立即反映 circuit_open
+    data_dir2 = tmp_path / "api_refresh_circuit"
+    server2 = FakeJin10Server(store_mod.now_cst)
+    server2.override = (
+        lambda req, body: httpx.Response(429, text="rate limited")
+        if body.get("method") == "tools/call"
+        and body["params"]["name"] == "get_quote"
+        else None
+    )
+    rt2 = news_hub_v2._runtime(data_dir2)
+    old_client2 = rt2["client"]
+    old_client2.close()
+    rt2["client"] = mcp.Jin10MCPClient(
+        rt2["store"],
+        transport=httpx.MockTransport(server2.handler),
+        clock=store_mod.now_cst,
+    )
+    api2 = _make_api(data_dir2)
+    try:
+        resp = api2.get(
+            "/api/news-hub-v2/quotes",
+            params={"codes": "XAUUSD", "refresh": "true"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["enabled"] is True
+        assert body["freshness_status"] == "circuit_open"
+        assert body["refresh_errors"]
+    finally:
+        api2.close()
+
+
+def test_r2_p3_3_kline_empty_count_search_scope_and_shutdown_hook(
+    tmp_path: Path, enabled, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("NEWS_HUB_V2_ENABLED", "true")
+    data_dir = tmp_path / "p3"
+    rt = news_hub_v2._runtime(data_dir)
+    rt["store"].upsert_kline(
+        "XAUUSD",
+        anchor=1798643820,
+        count=5,
+        bars=[],
+        status_marker="OUT_OF_24H_WINDOW_OR_EMPTY",
+        fetched_at=store_mod.now_cst(),
+    )
+    api = _make_api(data_dir)
+    try:
+        kline = api.get(
+            "/api/news-hub-v2/kline", params={"code": "XAUUSD"}
+        ).json()
+        assert kline["enabled"] is True
+        assert kline["count"] == 0
+        assert kline["bars"] == []
+        assert kline["status_marker"] == "OUT_OF_24H_WINDOW_OR_EMPTY"
+        assert api.get(
+            "/api/news-hub-v2/search", params={"keyword": "x", "scope": "xall"}
+        ).status_code == 422
+        assert api.get(
+            "/api/news-hub-v2/search", params={"keyword": "x", "scope": "all"}
+        ).status_code == 200
+    finally:
+        api.close()
+    main_source = (REPO_ROOT / "backend/app/main.py").read_text(encoding="utf-8")
+    assert "news_hub_v2.close_runtime()" in main_source
+
+
+def test_r2_p3_2_handshake_buffer_precheck(tmp_path: Path, enabled, runtime_factory):
+    clock = FakeClock()
+    server = FakeJin10Server(clock)
+    store, client = runtime_factory(server, clock, data_dir=tmp_path / "hs1")
+    _seed_quota(
+        store,
+        "2026-12-31",
+        "tool",
+        "handshake_buffer",
+        65,
+        store_mod.fmt_cst(clock()),
+    )
+    res = client.get_quote("XAUUSD")
+    assert res["ok"] is False
+    assert res["error_code"] == "QUOTA_EXCEEDED"
+    assert server.count() == 0
+    assert store.daily_used("2026-12-31", "tool", "handshake_buffer") == 65
+    clock2 = FakeClock()
+    server2 = FakeJin10Server(clock2)
+    store2, client2 = runtime_factory(server2, clock2, data_dir=tmp_path / "hs2")
+    _seed_quota(
+        store2,
+        "2026-12-31",
+        "tool",
+        "handshake_buffer",
+        64,
+        store_mod.fmt_cst(clock2()),
+    )
+    ok = client2.get_quote("XAUUSD")
+    assert ok["ok"] is True
+    assert store2.daily_used("2026-12-31", "tool", "handshake_buffer") == 66
+    assert server2.count() == 3
+
+
+def test_r2_p3_4_monday_holiday_not_clipped_by_tuesday_entries():
+    entries = [
+        {
+            "title": "美国12月消费者信心指数",
+            "pub_time": "2026-12-29 23:00",
+            "star": 1,
+        },
+        {
+            "title": "美国12月芝加哥PMI",
+            "pub_time": "2026-12-30 22:45",
+            "star": 1,
+        },
+    ]
+    holidays = {
+        "2026-12-28": {"SSE": "周一休市", "SZSE": "周一休市"},
+        "2026-12-31": {"SSE": "周四休市"},
+        "2027-01-02": {"SSE": "周六休市"},
+    }
+    annotated, week_holidays = calendar_mod.overlay_exchange_holidays(entries, holidays)
+    assert "2026-12-28" in week_holidays
+    assert "2026-12-31" in week_holidays
+    assert "2027-01-02" in week_holidays
+    assert week_holidays["2026-12-28"][0]["reason"] == "周一休市"
+    assert all(entry["exchange_closed"] is False for entry in annotated)
+
+
+def test_r2_p3_5_list_calendar_failure_fallback_and_kline_anchor(
+    tmp_path: Path, enabled, runtime_factory
+):
+    clock = FakeClock()
+    server = FakeJin10Server(clock)
+    _, client = runtime_factory(server, clock, data_dir=tmp_path / "cal_fb")
+    assert client.initialize()["ok"] is True
+    first = client.list_calendar()
+    assert first["ok"] is True
+    clock.advance(601)
+
+    def cal_500(req, body):
+        if (
+            body.get("method") == "tools/call"
+            and body["params"]["name"] == "list_calendar"
+        ):
+            return httpx.Response(500, text="upstream boom")
+        return None
+
+    server.override = cal_500
+    fallback = client.list_calendar()
+    assert fallback["ok"] is True
+    assert fallback["from_cache"] is True
+    assert fallback["degraded"] is True
+    assert fallback["freshness_status"] == "stale_cache"
+    assert fallback["data"]["entries"]
+    assert "缓存" in (fallback.get("reason") or "")
+    assert fallback["error_code"] == "HTTP_500"
+    server.override = lambda req, body: (
+        httpx.Response(429, text="rate limited")
+        if body.get("method") == "tools/call"
+        and body["params"]["name"] == "list_calendar"
+        else None
+    )
+    circuit_fallback = client.list_calendar()
+    assert circuit_fallback["ok"] is True
+    assert circuit_fallback["from_cache"] is True
+    assert circuit_fallback["freshness_status"] == "circuit_open"
+    assert circuit_fallback["next_retry_at"] is not None
+    # get_kline 未显式传 anchor_time：以响应完成时刻校验 <= anchor
+    clock2 = FakeClock()
+    server2 = FakeJin10Server(clock2)
+    _, client2 = runtime_factory(server2, clock2, data_dir=tmp_path / "kline_anchor")
+    assert client2.initialize()["ok"] is True
+
+    def kline_cross_second(req, body):
+        if (
+            body.get("method") == "tools/call"
+            and body["params"]["name"] == "get_kline"
+        ):
+            clock2.advance(2)
+            bar_time = int(clock2().timestamp())
+            data = {
+                "klines": [
+                    {
+                        "open": "1",
+                        "high": "2",
+                        "low": "1",
+                        "close": "1.5",
+                        "time": bar_time,
+                        "volume": 5,
+                    }
+                ]
+            }
+            return _sse_tool_response(body, data)
+        return None
+
+    server2.override = kline_cross_second
+    res = client2.get_kline("XAUUSD", count=1)
+    assert res["ok"] is True
+    assert res["data"]["bars"][0]["time"] == int(clock2().timestamp())
+    assert res["data"]["anchor"] == int(clock2().timestamp())
