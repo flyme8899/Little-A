@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 import uuid
 from collections.abc import Mapping
@@ -43,6 +44,76 @@ FACTOR_COLUMNS: list[dict] = _factor_columns_view()
 FACTOR_WARMUP_DAYS = 120
 FACTOR_METHODOLOGY_VERSION = "factor_v2"
 _DAILY_FORWARD_HORIZONS = (1, 3, 5)
+
+# ── Newey-West HAC 滞后阶数口径 ─────────────────────────────────────────────
+# 统计依据: h 日前瞻收益在逐日采样时, 相邻 IC 的收益窗口重叠 h-1 期, 序列含
+# h-1 阶移动平均自相关, Bartlett 核滞后阶数至少覆盖 h-1; 另按 Newey-West
+# (1994) 经验带宽 floor(4*(n/100)^(2/9)) 兜底纯序列相关。stats_v2.newey_west_t
+# 要求 n > lag + 2, 故统一以 n-3 为样本量上限, 保证返回值可估且不触发
+# sqrt(<0)/NaN。1 日前瞻与调仓日非重叠采样 (周/月频只在调仓日计算 IC) 沿用
+# 既有 lag=1 口径, 保证既有指标与响应契约零变化。
+_NW_LEGACY_LAG = 1
+_NW_MIN_OBSERVATIONS = 4
+_NW_MIN_RESIDUAL_OBSERVATIONS = 3
+
+
+def _nw_bandwidth_rule_of_thumb(n_obs: int) -> int:
+    """Newey-West (1994) 自动带宽经验式 floor(4*(n/100)^(2/9))。"""
+    return math.floor(4.0 * (max(n_obs, 0) / 100.0) ** (2.0 / 9.0))
+
+
+def _resolve_newey_west_lag(horizon: int, n_obs: int) -> int | None:
+    """按有效前瞻窗口 horizon (交易日) 与有效样本量 n_obs 解析 Bartlett 滞后阶数。
+
+    horizon 指 IC 采样下真正重叠的前瞻窗口: 逐日采样 h 日前瞻收益传 h (相邻 IC
+    的收益窗口重叠 h-1 期); 1 日前瞻或只在调仓日采样的非重叠持有期 IC 传 1。
+
+    - horizon <= 1 (1 日 / 非重叠采样): 沿用既有 lag=1 口径;
+    - horizon > 1 (多日重叠前瞻): max(horizon - 1, 经验带宽);
+    - 样本上限: 取 min(candidate, n_obs - 3), 与 stats_v2 的 n > lag + 2
+      约束一致; n_obs < 4 无法估 lag>=1 的 HAC 时返回 None。
+    """
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise ValueError(f"horizon 必须是 >=1 的整数, 收到 {horizon!r}")
+    if n_obs < _NW_MIN_OBSERVATIONS:
+        return None
+    if horizon <= 1:
+        candidate = _NW_LEGACY_LAG
+    else:
+        candidate = max(horizon - 1, _nw_bandwidth_rule_of_thumb(n_obs))
+    max_lag = n_obs - _NW_MIN_RESIDUAL_OBSERVATIONS
+    return max(1, min(candidate, max_lag))
+
+
+def _finite_observation_count(values) -> int:
+    """与 stats_v2._clean_values 同口径统计有效样本: 非 None 且有限数值。"""
+    count = 0
+    for value in values:
+        if value is None:
+            continue
+        try:
+            if np.isfinite(value):
+                count += 1
+        except TypeError:
+            continue
+    return count
+
+
+def _safe_newey_west_t(values, lag: int) -> tuple[float, float, float] | None:
+    """调用 stats_v2.newey_west_t, 守住负方差 sqrt 异常与 NaN/±inf 泄漏。"""
+    if lag < 0:
+        return None
+    try:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            result = stats_v2.newey_west_t(values, lag=lag)
+    except (ArithmeticError, ValueError, Warning):
+        return None
+    if result is None:
+        return None
+    t_stat, mean, se = result
+    if not all(math.isfinite(part) for part in (t_stat, mean, se)) or se <= 0.0:
+        return None
+    return t_stat, mean, se
 
 
 @dataclass
@@ -144,7 +215,7 @@ class FactorBatchItem:
     yearly_ic: list[dict] = field(default_factory=list)
     ic_decay: list[dict] = field(default_factory=list)
     regime_stats: list[dict] = field(default_factory=list)
-    # metrics_v2 (P3): NW HAC t 值 (滞后=1, 日频 1 日前瞻) 与 BH-FDR q 值; 样本不足为 None
+    # metrics_v2 (P3): NW HAC t 值 (主 IC 为 1 日前瞻/非重叠采样 → 滞后=1) 与 BH-FDR q 值; 样本不足为 None
     t_naive: float | None = None
     t_newey_west: float | None = None
     nw_lag: int | None = None
@@ -357,10 +428,19 @@ class FactorBacktestService:
                     **evaluate_kwargs,
                 )
                 long_short = result.long_short_stats
-                # metrics_v2: 由 IC 序列推导 NW HAC t 值与 p 值 (日频 1 日前瞻 → 滞后 1)
+                # metrics_v2: 主 IC 序列为 1 日前瞻 (日频调仓) 或仅调仓日采样的非重叠
+                # 持有期收益 (周/月频), 无重叠前瞻窗口; 经统一解析器仍取兼容 lag=1
                 ic_values = [row.get("ic") for row in result.ic_series]
                 t_naive = stats_v2.naive_t(ic_values)
-                nw = stats_v2.newey_west_t(ic_values, lag=1)
+                nw_lag = _resolve_newey_west_lag(
+                    horizon=1,
+                    n_obs=_finite_observation_count(ic_values),
+                )
+                nw = (
+                    _safe_newey_west_t(ic_values, nw_lag)
+                    if nw_lag is not None
+                    else None
+                )
                 items.append(FactorBatchItem(
                     factor_name=factor_name,
                     label=str(meta.get("label", factor_name)),
@@ -383,7 +463,7 @@ class FactorBacktestService:
                     error=result.error,
                     t_naive=t_naive,
                     t_newey_west=nw[0] if nw else None,
-                    nw_lag=1 if nw else None,
+                    nw_lag=nw_lag if nw else None,
                     p_value=(
                         stats_v2.normal_two_sided_p(nw[0]) if nw
                         else stats_v2.normal_two_sided_p(t_naive) if t_naive is not None
@@ -904,13 +984,18 @@ class FactorBacktestService:
         result: list[dict] = []
         for horizon, _ in columns:
             column = f"ic_{horizon}d"
-            values = decay_df.filter(
+            selected = decay_df.filter(
                 pl.col(column).is_not_null() & pl.col(column).is_finite()
             )[column]
+            values = selected.to_list()
+            lag = _resolve_newey_west_lag(horizon, _finite_observation_count(values))
+            nw = _safe_newey_west_t(values, lag) if lag is not None else None
             result.append({
                 "horizon": horizon,
-                "ic_mean": round(float(values.mean()), 4) if len(values) else None,
-                "n_dates": len(values),
+                "ic_mean": round(float(selected.mean()), 4) if len(selected) else None,
+                "n_dates": len(selected),
+                "t_newey_west": round(float(nw[0]), 4) if nw else None,
+                "nw_lag": lag if nw else None,
             })
         return result
 
