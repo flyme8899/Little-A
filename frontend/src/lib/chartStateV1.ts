@@ -22,7 +22,7 @@ export type ChartStateInterval = (typeof CHART_STATE_V1_INTERVALS)[number]
 export const CHART_STATE_V1_SHARE_ASOF_MODES = ['display_compat', 'strict_pit'] as const
 export type ChartStateShareAsofMode = (typeof CHART_STATE_V1_SHARE_ASOF_MODES)[number]
 
-export const CHART_STATE_V1_ADJUSTMENTS = ['raw', 'qfq'] as const
+export const CHART_STATE_V1_ADJUSTMENTS = ['none', 'forward'] as const
 export type ChartStateAdjustment = (typeof CHART_STATE_V1_ADJUSTMENTS)[number]
 
 export type ChartStateLatestBarTime = string | number
@@ -219,18 +219,19 @@ function parseRawFields(
     })
   }
 
-  // 7) adjustment：缺省 'raw'，仅显式 'qfq' 才为 'qfq'；其余（含 hfq）显式报错
-  let adjustment: ChartStateAdjustment = 'raw'
+  // 7) adjustment：仅 none / forward，缺省 'none'，仅显式 'forward' 才为 'forward'；
+  //    其它任何值（含旧口径枚举）一律显式报错，绝不静默降级或映射
+  let adjustment: ChartStateAdjustment = 'none'
   const adjustmentRaw = raw.adjustment
   if (adjustmentRaw === undefined) {
-    adjustment = 'raw'
-  } else if (adjustmentRaw === 'raw' || adjustmentRaw === 'qfq') {
+    adjustment = 'none'
+  } else if (adjustmentRaw === 'none' || adjustmentRaw === 'forward') {
     adjustment = adjustmentRaw
   } else {
     errors.push({
       field: 'adjustment',
       code: 'invalid_adjustment',
-      message: `adjustment 仅支持 'raw' | 'qfq'（缺省默认 'raw'），收到 ${formatValue(adjustmentRaw)}；禁止降级`,
+      message: `adjustment 仅支持 'none' | 'forward'（缺省默认 'none'），收到 ${formatValue(adjustmentRaw)}；禁止降级或映射`,
     })
   }
 
@@ -397,7 +398,9 @@ export function parseChartStateV1(input: unknown): ChartStateV1ParseResult {
 /**
  * 规范化 queryKey 状态维度（确定性序列化）：
  * - `null` / `undefined`（无激活 chart state）→ 空串 `''`，保持默认 OFF 行为零漂移；
- * - 有状态 → 按固定 10 字段顺序序列化为 JSON 数组字符串，字段/类型任一不同均产生不同 key。
+ * - 有状态 → 按固定字段顺序序列化为 JSON 数组字符串，字段/类型任一不同均产生不同 key。
+ * - `latest_bar_time` 是只读回执，不参与 queryKey 序列化（防缓存键抖动）；
+ *   仅 `latest_bar_time` 变化时复用同一 queryKey，其余字段变更均严格隔离。
  */
 export function chartStateQueryDimension(state: ChartStateV1 | null | undefined): string {
   if (!state) return ''
@@ -411,6 +414,5 @@ export function chartStateQueryDimension(state: ChartStateV1 | null | undefined)
     state.adjustment,
     state.snapshot_version ?? null,
     state.source_page ?? null,
-    state.latest_bar_time ?? null,
   ])
 }

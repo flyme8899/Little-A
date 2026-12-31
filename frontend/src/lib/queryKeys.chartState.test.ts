@@ -19,12 +19,12 @@ const START = '2026-12-01'
 const END = '2026-12-31'
 const DATE = '2026-12-31'
 
-function parseOk(raw: Record<string, unknown>): ChartStateV1 {
+function parseOk(input: Record<string, unknown>): ChartStateV1 {
   const result = parseChartStateV1({
     schema_version: 'chart_state_v1',
     symbol: SYMBOL,
     interval: 'day',
-    ...raw,
+    ...input,
   })
   if (!result.ok) throw new Error(`fixture parse failed: ${JSON.stringify(result.errors)}`)
   return result.value
@@ -41,7 +41,7 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
     expect(base[4]).toBe('')
     expect(base[5]).toBe('')
 
-    const state = parseOk({ adjustment: 'qfq', as_of: '2026-12-30' })
+    const state = parseOk({ adjustment: 'forward', as_of: '2026-12-30' })
     const withState = QK.kline(SYMBOL, START, END, 'ext', state)
     expect(withState).toHaveLength(6)
     expect(withState[0]).toBe('kline')
@@ -61,7 +61,7 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
     expect(base[2]).toBe(DATE)
     expect(base[3]).toBe('')
 
-    const state = parseOk({ interval: '1m', adjustment: 'qfq' })
+    const state = parseOk({ interval: '1m', adjustment: 'forward' })
     const withState = QK.klineMinute(SYMBOL, DATE, state)
     expect(withState).toHaveLength(4)
     expect(withState[0]).toBe('kline-minute')
@@ -72,8 +72,8 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
   })
 
   it('确定性序列化：同一状态重复构造 key 相等；不同状态维度严格隔离', () => {
-    const raw = parseOk({ adjustment: 'raw' })
-    const qfq = parseOk({ adjustment: 'qfq' })
+    const noneState = parseOk({ adjustment: 'none' })
+    const forwardState = parseOk({ adjustment: 'forward' })
     const asOfA = parseOk({ as_of: '2026-12-29' })
     const asOfB = parseOk({ as_of: '2026-12-30' })
     const modeA = parseOk({ share_asof_mode: 'display_compat' })
@@ -82,17 +82,17 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
     const dateB = parseOk({ trade_date: '2026-12-31' })
 
     // 相同状态不同对象实例/字段插入顺序 -> key 完全相等
-    const rawReordered = parseOk({ adjustment: 'raw', symbol: SYMBOL })
-    expect(QK.kline(SYMBOL, START, END, '', raw)).toEqual(QK.kline(SYMBOL, START, END, '', rawReordered))
-    expect(QK.klineMinute(SYMBOL, DATE, raw)).toEqual(QK.klineMinute(SYMBOL, DATE, rawReordered))
+    const noneReordered = parseOk({ adjustment: 'none', symbol: SYMBOL })
+    expect(QK.kline(SYMBOL, START, END, '', noneState)).toEqual(QK.kline(SYMBOL, START, END, '', noneReordered))
+    expect(QK.klineMinute(SYMBOL, DATE, noneState)).toEqual(QK.klineMinute(SYMBOL, DATE, noneReordered))
 
-    // 任一维度不同 -> key 不同
+    // 任一有效状态维度不同 -> key 不同
     const pairs = [
-      [QK.kline(SYMBOL, START, END, '', raw), QK.kline(SYMBOL, START, END, '', qfq)],
+      [QK.kline(SYMBOL, START, END, '', noneState), QK.kline(SYMBOL, START, END, '', forwardState)],
       [QK.kline(SYMBOL, START, END, '', asOfA), QK.kline(SYMBOL, START, END, '', asOfB)],
       [QK.kline(SYMBOL, START, END, '', modeA), QK.kline(SYMBOL, START, END, '', modeB)],
       [QK.kline(SYMBOL, START, END, '', dateA), QK.kline(SYMBOL, START, END, '', dateB)],
-      [QK.klineMinute(SYMBOL, DATE, raw), QK.klineMinute(SYMBOL, DATE, qfq)],
+      [QK.klineMinute(SYMBOL, DATE, noneState), QK.klineMinute(SYMBOL, DATE, forwardState)],
       [QK.klineMinute(SYMBOL, DATE, asOfA), QK.klineMinute(SYMBOL, DATE, asOfB)],
     ]
     for (const [a, b] of pairs) {
@@ -100,18 +100,29 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
     }
 
     // 默认无状态 key 与任一激活状态 key 也不同，避免串用默认缓存
-    expect(QK.kline(SYMBOL, START, END, '')).not.toEqual(QK.kline(SYMBOL, START, END, '', raw))
-    expect(QK.klineMinute(SYMBOL, DATE)).not.toEqual(QK.klineMinute(SYMBOL, DATE, raw))
+    expect(QK.kline(SYMBOL, START, END, '')).not.toEqual(QK.kline(SYMBOL, START, END, '', noneState))
+    expect(QK.klineMinute(SYMBOL, DATE)).not.toEqual(QK.klineMinute(SYMBOL, DATE, noneState))
+  })
+
+  it('latest_bar_time 不参与 queryKey 维度：仅只读回执变化时复用同一 key', () => {
+    const stateA = parseOk({ adjustment: 'none', latest_bar_time: '2026-12-31 15:00:00' })
+    const stateB = parseOk({ adjustment: 'none', latest_bar_time: 1767171600 })
+    const stateC = parseOk({ adjustment: 'none', latest_bar_time: null })
+
+    expect(chartStateQueryDimension(stateA)).toBe(chartStateQueryDimension(stateB))
+    expect(chartStateQueryDimension(stateA)).toBe(chartStateQueryDimension(stateC))
+    expect(QK.kline(SYMBOL, START, END, '', stateA)).toEqual(QK.kline(SYMBOL, START, END, '', stateB))
+    expect(QK.klineMinute(SYMBOL, DATE, stateA)).toEqual(QK.klineMinute(SYMBOL, DATE, stateB))
   })
 })
 
 describe('React Query 缓存隔离与 placeholderData 状态守卫', () => {
-  it('raw vs qfq 日K/分时分别写入独立缓存，查询函数各调用一次且互不覆盖', async () => {
-    const raw = parseOk({ adjustment: 'raw' })
-    const qfq = parseOk({ adjustment: 'qfq' })
+  it('none vs forward 日K/分时分别写入独立缓存，查询函数各调用一次且互不覆盖', async () => {
+    const noneState = parseOk({ adjustment: 'none' })
+    const forwardState = parseOk({ adjustment: 'forward' })
     const range = { start: START, end: END }
-    const rawOptions = klineDailyQueryOptions(SYMBOL, range, '', raw)
-    const qfqOptions = klineDailyQueryOptions(SYMBOL, range, '', qfq)
+    const noneOptions = klineDailyQueryOptions(SYMBOL, range, '', noneState)
+    const forwardOptions = klineDailyQueryOptions(SYMBOL, range, '', forwardState)
 
     const dailyMock = vi.mocked(api.klineDaily)
     dailyMock.mockImplementationOnce(async symbol => ({
@@ -129,37 +140,37 @@ describe('React Query 缓存隔离与 placeholderData 状态守卫', () => {
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
-    const rawData = await client.fetchQuery(rawOptions)
-    const qfqData = await client.fetchQuery(qfqOptions)
+    const noneData = await client.fetchQuery(noneOptions)
+    const forwardData = await client.fetchQuery(forwardOptions)
     expect(dailyMock).toHaveBeenCalledTimes(2)
-    expect(rawData?.rows[0].close).toBe(1)
-    expect(qfqData?.rows[0].close).toBe(2)
-    expect(client.getQueryData(rawOptions.queryKey)).toEqual(rawData)
-    expect(client.getQueryData(qfqOptions.queryKey)).toEqual(qfqData)
+    expect(noneData?.rows[0].close).toBe(1)
+    expect(forwardData?.rows[0].close).toBe(2)
+    expect(client.getQueryData(noneOptions.queryKey)).toEqual(noneData)
+    expect(client.getQueryData(forwardOptions.queryKey)).toEqual(forwardData)
     expect(client.getQueryCache().getAll()).toHaveLength(2)
 
-    const rawMinute = klineMinuteQueryOptions(SYMBOL, DATE, false, raw)
-    const qfqMinute = klineMinuteQueryOptions(SYMBOL, DATE, false, qfq)
-    await client.fetchQuery(rawMinute)
-    await client.fetchQuery(qfqMinute)
+    const noneMinute = klineMinuteQueryOptions(SYMBOL, DATE, false, noneState)
+    const forwardMinute = klineMinuteQueryOptions(SYMBOL, DATE, false, forwardState)
+    await client.fetchQuery(noneMinute)
+    await client.fetchQuery(forwardMinute)
     expect(minuteMock).toHaveBeenCalledTimes(2)
     expect(client.getQueryCache().getAll()).toHaveLength(4)
 
-    // placeholderData 仅允许同 symbol 且同 chart_state 维度占位，raw/qfq 不串显
-    const placeholder = rawOptions.placeholderData as (prev: unknown, prevQuery: { queryKey: readonly unknown[] }) => unknown
-    expect(placeholder(rawData, { queryKey: rawOptions.queryKey })).toBe(rawData)
-    expect(placeholder(rawData, { queryKey: qfqOptions.queryKey })).toBeUndefined()
+    // placeholderData 仅允许同 symbol 且同 chart_state 维度占位，none/forward 不串显
+    const placeholder = noneOptions.placeholderData as (prev: unknown, prevQuery: { queryKey: readonly unknown[] }) => unknown
+    expect(placeholder(noneData, { queryKey: noneOptions.queryKey })).toBe(noneData)
+    expect(placeholder(noneData, { queryKey: forwardOptions.queryKey })).toBeUndefined()
   })
 
   it('既有短前缀失效仍命中带 chart_state 维度的 key；带默认空维度的 4 位 key 不应被当作宽前缀', () => {
-    const raw = parseOk({ adjustment: 'raw' })
-    const qfq = parseOk({ adjustment: 'qfq' })
+    const noneState = parseOk({ adjustment: 'none' })
+    const forwardState = parseOk({ adjustment: 'forward' })
     const client = new QueryClient()
 
-    client.setQueryData(QK.kline(SYMBOL, START, END, '', raw), { id: 'raw-daily' })
-    client.setQueryData(QK.kline(SYMBOL, START, END, '', qfq), { id: 'qfq-daily' })
+    client.setQueryData(QK.kline(SYMBOL, START, END, '', noneState), { id: 'none-daily' })
+    client.setQueryData(QK.kline(SYMBOL, START, END, '', forwardState), { id: 'forward-daily' })
     client.setQueryData(QK.klineMinute(SYMBOL, DATE), { id: 'default-minute' })
-    client.setQueryData(QK.klineMinute(SYMBOL, DATE, raw), { id: 'raw-minute' })
+    client.setQueryData(QK.klineMinute(SYMBOL, DATE, noneState), { id: 'none-minute' })
 
     expect(client.getQueryCache().findAll({ queryKey: ['kline', SYMBOL] })).toHaveLength(2)
     expect(client.getQueryCache().findAll({ queryKey: ['kline-minute', SYMBOL] })).toHaveLength(2)
@@ -171,7 +182,7 @@ describe('React Query 缓存隔离与 placeholderData 状态守卫', () => {
 
 describe('queryPersist 显式排除 kline 与 kline-minute 族', () => {
   it('任意 chart_state 维度下的 kline / kline-minute 成功查询均不得进入持久化白名单', () => {
-    const state = parseOk({ adjustment: 'qfq', as_of: '2026-12-30', trade_date: '2026-12-31' })
+    const state = parseOk({ adjustment: 'forward', as_of: '2026-12-30', trade_date: '2026-12-31' })
     const excludedKeys: readonly (readonly unknown[])[] = [
       ['kline', SYMBOL, START, END, ''],
       ['kline-minute', SYMBOL, DATE],
