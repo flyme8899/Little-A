@@ -9,6 +9,7 @@ import { toast } from '@/components/Toast'
 import { useDataStatus, usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
 import { useWatchlistBatchAdd } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { storage } from '@/lib/storage'
 import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
@@ -767,9 +768,10 @@ export function Screener() {
     const existingRuleId = strategyMonitorMap.get(`${assetType}:${strategyId}`)
     if (existingRuleId) {
       // 已监控 → 删除规则
-      api.monitorRuleDelete(existingRuleId).then(() =>
-        qc.invalidateQueries({ queryKey: QK.monitorRules }),
-      )
+      api.monitorRuleDelete(existingRuleId).then(() => {
+        qc.invalidateQueries({ queryKey: QK.monitorRules })
+        invalidateEvidenceCardCaches(qc)
+      })
     } else {
       // 未监控 → 直接创建 type=strategy 规则; 必须带当前页资产类型,
       // 否则 ETF 页点监控会默认 stock, 引擎在股票轮评估, ETF 命中永不告警。
@@ -790,7 +792,10 @@ export function Screener() {
         cooldown_seconds: 3600,
         severity: 'info',
         message: '',
-      }).then(() => qc.invalidateQueries({ queryKey: QK.monitorRules }))
+      }).then(() => {
+        qc.invalidateQueries({ queryKey: QK.monitorRules })
+        invalidateEvidenceCardCaches(qc)
+      })
     }
   }
 

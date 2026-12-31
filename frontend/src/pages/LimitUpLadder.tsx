@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useMemo, useRef } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import { RefreshCw, ChevronDown, Flame, Settings2, X, Bell, BellOff, AlertCircle } from 'lucide-react'
 import { DatePicker } from '@/components/DatePicker'
@@ -8,6 +8,7 @@ import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { QK } from '@/lib/queryKeys'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { storage } from '@/lib/storage'
 import { fmtPct, priceColorClass } from '@/lib/format'
 import { isChiNext, isStar } from '@/lib/board'
@@ -449,6 +450,7 @@ function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRect, hasD
   onClose: () => void
   onChanged: () => void
 }) {
+  const qc = useQueryClient()
   const ruleId = `mr_ladder_${stock.symbol.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`
   const existing = monitorRule
 
@@ -528,6 +530,7 @@ function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRect, hasD
         message: '',
         webhook_channels: pushChannels,
       } as MonitorRule)
+      invalidateEvidenceCardCaches(qc)
       onChanged()
       onClose()
     } catch { /* toast 已在 api 层处理 */ }
@@ -538,6 +541,7 @@ function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRect, hasD
     setSaving(true)
     try {
       await api.monitorRuleDelete(ruleId)
+      invalidateEvidenceCardCaches(qc)
       onChanged()
       onClose()
     } catch { /* ignore */ }

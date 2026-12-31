@@ -12,6 +12,7 @@ import {
   type PriceAlertDirection,
 } from '@/lib/price-alerts'
 import { QK } from '@/lib/queryKeys'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 
@@ -160,6 +161,7 @@ export function PriceAlertDialog({
     }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       toast('点位提醒已创建', 'success')
       onClose()
     },
@@ -171,7 +173,10 @@ export function PriceAlertDialog({
       const { runtime_warning: _runtimeWarning, ...persisted } = rule
       return api.monitorRuleSave({ ...persisted, enabled: !rule.enabled })
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
+    },
     onError: error => toast(String((error as Error)?.message || '更新失败'), 'error'),
   })
 
@@ -180,6 +185,7 @@ export function PriceAlertDialog({
     onSuccess: () => {
       setConfirmDelete(null)
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       toast('点位提醒已删除', 'success')
     },
     onError: error => toast(String((error as Error)?.message || '删除失败'), 'error'),

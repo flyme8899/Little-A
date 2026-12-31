@@ -138,7 +138,10 @@ export async function startReviewGeneration(
   }
 }
 
-/** 中断当前手动生成(供"查看历史"等场景主动中断流): 立即释放生成锁并允许 SSE 接管。 */
+/**
+ * 测试 / 显式中断入口（当前生产页面无直接调用方，保留给测试及未来「查看历史」等主动断流场景）：
+ * 立即中止本代 signal、释放生成锁与 manual 标记，允许 SSE 或新一代手动流立即接管。
+ */
 export function abortReviewGeneration(): void {
   const wasManual = generatingSource === 'manual'
   generation += 1

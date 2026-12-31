@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { ArrowUpRight, CalendarClock, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { api, type Lot } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { cn } from '@/lib/cn'
 import { fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import { PageHeader } from '@/components/PageHeader'
@@ -93,6 +94,7 @@ export function Lots() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.lots })
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       setConfirmId(null)
     },
   })
@@ -282,6 +284,7 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.lots })
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       onClose()
     },
     onError: err => setError(String((err as any)?.message ?? err)),

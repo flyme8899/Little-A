@@ -996,6 +996,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
 }
 
 // ── 监控规则列表 ──────────────────────────────────────
+/** 仅额外导出供单元测试直接驱动启停/删除写路径（与 Monitor 内私有渲染共用同一实现，无对外业务契约变更）。 */
 export function RulesList({ rulesQuery, onEdit }: {
   rulesQuery: ReturnType<typeof useQuery>
   onEdit: (rule: MonitorRule) => void
