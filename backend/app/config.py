@@ -229,6 +229,9 @@ class Settings(BaseSettings):
     news_dsa_feed_token: str = ""
     # Item 151 Phase 1 资讯工作台 v2（独立默认关闭；与金十 MCP 开关严格解耦）
     news_hub_v2_enabled: bool = False
+    event_attribution_v1_enabled: bool = False
+    event_attribution_db_path: str = ""
+    event_attribution_anchors_path: str = ""
     jin10_mcp_enabled: bool = False
     jin10_api_key: str = ""
     jin10_mcp_url: str = "https://mcp.jin10.com/mcp"

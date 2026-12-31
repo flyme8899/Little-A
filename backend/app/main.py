@@ -24,6 +24,7 @@ from app.api import (
     chip,
     data,
     etf_center,
+    event_attribution,
     ext_data,
     events,
     factors,
@@ -918,6 +919,7 @@ app.include_router(monitor_rules.router)
 app.include_router(lots.router)
 app.include_router(alerts.router)
 app.include_router(events.router)
+app.include_router(event_attribution.router)
 app.include_router(rps.router)
 app.include_router(sector_rotation.router)
 
