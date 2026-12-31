@@ -21,6 +21,9 @@ import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
 import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
 import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
 import { EvidenceFlagStoreContext } from '@/components/evidence/EvidenceCardDrawer'
+import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
+import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { MonitorV9FlowPanel } from '@/components/v9flow/MonitorV9FlowPanel'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
 import { buildEvidenceDrawerSearch, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
@@ -170,6 +173,8 @@ export function Monitor() {
   // OFF 时 AlertsList 不渲染入口、不发起任何请求 (0 渲染 / 0 请求 / 0 回归)。
   const evidenceFlagStore = useContext(EvidenceFlagStoreContext)
   const evidenceCardFlag = useEvidenceCardFlag(evidenceFlagStore)
+  const uiV9LocalStore = useContext(UiV9LocalStoreContext)
+  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
   const [editorPreset, setEditorPreset] = useState<Partial<MonitorRule> | null>(null)
@@ -262,6 +267,13 @@ export function Monitor() {
   return (
     <div className="flex flex-col h-full">
       <PageHeader title="监控中心" subtitle="实时信号与规则管理" />
+      {v9FlowEnabled && (
+        <MonitorV9FlowPanel
+          localStore={uiV9LocalStore}
+          alerts={(alertsQuery.data?.alerts as AlertEvent[] | undefined) ?? []}
+          alertsLoading={alertsQuery.isLoading}
+        />
+      )}
       {realtimeUnavailable && (
         <div className="px-5 pb-1">
           <div className="mx-auto flex max-w-7xl items-center gap-2.5 rounded-xl border border-warning/30 bg-warning/[0.06] px-4 py-2.5">

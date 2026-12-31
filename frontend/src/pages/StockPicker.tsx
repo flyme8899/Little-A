@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download, FlaskConical, Loader2, Play, Star, X } from 'lucide-react'
@@ -12,6 +12,9 @@ import { cn } from '@/lib/cn'
 import { fmtBigNum } from '@/lib/format'
 import { toNavItems } from '@/lib/listNav'
 import { buildPickerBacktestSearch } from '@/lib/pickerBacktestContext'
+import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
+import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { StockPickerV9FlowPanel } from '@/components/v9flow/StockPickerV9FlowPanel'
 import { QK } from '@/lib/queryKeys'
 import { validationBadgeClass, validationLabel, validationNote, validationTextClass, type ValidationStatus } from '@/lib/strategyValidation'
 
@@ -192,6 +195,8 @@ export function StockPicker() {
   const [snapshot, setSnapshot] = useState<(RunInput & { result: PickerRunResponse; completedAt: Date }) | null>(null)
   const [expired, setExpired] = useState(false)
   const [preview, setPreview] = useState<string | null>(null)
+  const uiV9LocalStore = useContext(UiV9LocalStoreContext)
+  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
 
   const groups = sources.data?.groups
   const names = useMemo(() => {
@@ -519,6 +524,16 @@ export function StockPicker() {
           </p>
         )}
         {stale && <p role="alert" className="text-sm font-medium text-danger">参数或策略已变更，或上次运行失败。历史结果已过期，请重新运行。</p>}
+        {v9FlowEnabled && (
+          <StockPickerV9FlowPanel
+            localStore={uiV9LocalStore}
+            symbols={snapshot ? actionSymbols() : []}
+            asOf={snapshot?.result.summary?.as_of ?? null}
+            snapshotVer={snapshot?.signature ?? null}
+            sourceStrategy={sourcesUsed.length === 1 ? sourcesUsed[0].id : (sourcesUsed.map(s => s.id).join(',') || null)}
+            stale={Boolean(stale)}
+          />
+        )}
         {scheduleNote && (
           <p className="text-[11px] text-muted">
             定时任务下一期再做。到时候会保存当前来源、交集/并集和过滤条件，按交易日自动跑。这一期请先手动运行。

@@ -52,7 +52,7 @@ describe('pickerBacktestContext 纯函数契约', () => {
     const parsed = parsePickerBacktestContext(p)
     expect(parsed.hasContext).toBe(true)
     expect(parsed.asOf).toBeNull()
-    expect(parsed.shareAsofMode).toBe('display_compat')
+    expect(parsed.shareAsofMode).toBeNull()
     expect(parsed.shareAsofModeInvalid).toBe(true)
     expect(parsed.symbolCount).toBe(0)
     expect(parsed.warnings).toHaveLength(3)

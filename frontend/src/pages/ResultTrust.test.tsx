@@ -722,4 +722,57 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     expect(host.textContent).toContain('AI 复盘接口超时')
     expect(host.querySelector('.prose')).toBeNull()
   })
+
+  it('33 e3224 角标稳态头部化：角标移入既有 PageHeader 固定槽位，start/delta/done/error/late/切另一历史全程同 DOM 槽位且零强制滚动', async () => {
+    vi.mocked(api.reviewReportsList).mockResolvedValue({
+      reports: [REVIEW_D0B_REPORT, REVIEW_D0_REPORT],
+    } as Awaited<ReturnType<typeof api.reviewReportsList>>)
+    await mount(<><QuoteStreamBridge /><Review /></>)
+    await flushSse()
+    const es = esRegistry.instances[0]
+    act(() => es.emitOpen())
+    await clickArchiveDate(D0)
+    await flushSse()
+    const scrollSpy = Element.prototype.scrollIntoView as unknown as ReturnType<typeof vi.fn>
+    scrollSpy.mockClear()
+
+    act(() => {
+      es.emitNamed('review_progress', { type: 'meta', as_of: D1 })
+      es.emitNamed('review_progress', { type: 'delta', content: '第一段后台增量' })
+    })
+    await flushSse()
+    const slot = host.querySelector('[data-testid="review-live-switch-badge-slot"]')!
+    expect(slot).toBeTruthy()
+    expect(slot.closest('header')).toBeTruthy()
+    expect(badgeButton()!.closest('header')).toBe(slot.closest('header'))
+    expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
+    const proseBefore = host.querySelector('.prose')!
+
+    const stages: Array<{ type: string; extra?: Record<string, unknown> }> = [
+      { type: 'delta', extra: { content: '第二段' } },
+      { type: 'done' },
+      { type: 'meta' },
+      { type: 'error', extra: { message: '模拟后台生成失败' } },
+      { type: 'delta', extra: { content: '迟到增量哨兵' } },
+      { type: 'done' },
+    ]
+    for (const st of stages) {
+      act(() => es.emitNamed('review_progress', { type: st.type, ...(st.extra ?? {}) }))
+      await flushSse()
+      expect(host.querySelector('[data-testid="review-live-switch-badge-slot"]')).toBe(slot) // 槽位 DOM 引用不变
+      expect(badgeButton()!.closest('header')).toBe(slot.closest('header'))
+      expect(host.querySelector('.prose')).toBe(proseBefore)
+      expect(host.querySelector('.prose')?.textContent).not.toContain('迟到增量哨兵')
+      expect(scrollSpy).not.toHaveBeenCalled()
+    }
+    expect(badgeButton()?.textContent).toContain('最新复盘生成失败 · 点击查看')
+
+    // 主动切换另一历史 D0B：仍在头部槽位，历史正文切换正常，角标仍在
+    await clickArchiveDate(REVIEW_D0B_REPORT.as_of)
+    await flushSse()
+    expect(host.querySelector('[data-testid="review-live-switch-badge-slot"]')).toBe(slot)
+    expect(badgeButton()?.textContent).toContain('最新复盘生成失败 · 点击查看')
+    expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).toBe(`历史复盘 · ${REVIEW_D0B_REPORT.as_of}`)
+    expect(scrollSpy).not.toHaveBeenCalled()
+  })
 })

@@ -48,7 +48,7 @@ export interface ParsedPickerBacktestContext {
   sourceLabel: string
   asOf: string | null
   snapshotVer: string | null
-  /** null 表示未传该参数（沿用页面默认/保存值）；非法枚举时降级为 display_compat */
+  /** null 表示未传该参数或参数非法（绝不把非法值代入默认口径）；合法白名单值原样返回 */
   shareAsofMode: ShareAsofMode | null
   /** share_asof_mode 参数存在但值非法 */
   shareAsofModeInvalid: boolean
@@ -85,9 +85,9 @@ export function parsePickerBacktestContext(searchParams: URLSearchParams): Parse
     if (isShareAsofMode(rawMode)) {
       shareAsofMode = rawMode
     } else {
-      shareAsofMode = 'display_compat'
+      shareAsofMode = null
       shareAsofModeInvalid = true
-      warnings.push(`share_asof_mode「${rawMode}」不在白名单内，已安全降级为默认 display_compat`)
+      warnings.push(`share_asof_mode「${rawMode}」不在白名单内，未代入默认口径；请显式选择合法口径或清除来源上下文`)
     }
   }
 

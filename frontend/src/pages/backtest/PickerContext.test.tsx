@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   tryReconnectValue: false,
   tryReconnectCalls: 0,
   reconnectShareAsofMode: 'display_compat' as string,
+  taskState: null as null | { id: number; isPending: boolean; result: any; progress: any; error: string | null; reconnecting: boolean },
 }))
 
 function preset(id: string, source: string, name = id) {
@@ -55,7 +56,7 @@ vi.mock('@/lib/backtestTask', () => ({
   stopBacktest: () => {},
   tryReconnect: () => { state.tryReconnectCalls += 1; return state.tryReconnectValue },
   getReconnectShareAsofMode: () => state.reconnectShareAsofMode,
-  useBacktestTask: () => null,
+  useBacktestTask: () => state.taskState,
 }))
 
 vi.mock('@/lib/api', async () => {
@@ -100,29 +101,35 @@ function LocationProbe() {
   return <output data-testid="location-search">{useLocation().search}</output>
 }
 
-function ReopenBtn({ target }: { target: string }) {
+function ReopenBtn({ target, testId = 'reopen-context-link' }: { target: string; testId?: string }) {
   const navigate = useNavigate()
-  return <button type="button" data-testid="reopen-context-link" onClick={() => navigate(target)}>重开上下文链接</button>
+  return <button type="button" data-testid={testId} onClick={() => navigate(target)}>重开上下文链接</button>
 }
 
-function mountAt(search: string, reopenTarget?: string) {
+let buildTree: (() => React.ReactElement) | null = null
+
+function rerender() {
+  act(() => { root.render(buildTree!()) })
+}
+
+function mountAt(search: string, reopenTarget?: string, extraReopenTargets: string[] = []) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, gcTime: Infinity } },
   })
-  act(() => {
-    root.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[`/backtest${search}`]}>
-          <StrategyBacktest />
-          <LocationProbe />
-          {reopenTarget ? <ReopenBtn target={reopenTarget} /> : null}
-        </MemoryRouter>
-      </QueryClientProvider>,
-    )
-  })
+  buildTree = () => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[`/backtest${search}`]}>
+        <StrategyBacktest />
+        <LocationProbe />
+        {reopenTarget ? <ReopenBtn target={reopenTarget} /> : null}
+        {extraReopenTargets.map((t, i) => <ReopenBtn key={t} target={t} testId={`extra-reopen-link-${i}`} />)}
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  act(() => { root.render(buildTree!()) })
 }
 
 async function flush(times = 6) {
@@ -152,6 +159,7 @@ beforeEach(() => {
   state.tryReconnectValue = false
   state.tryReconnectCalls = 0
   state.reconnectShareAsofMode = 'display_compat'
+  state.taskState = null
   storage.strategyBacktestLast.remove()
   storage.strategyBacktestQuickRanges.remove()
   fetchSpy = vi.fn(() => Promise.reject(new Error('NETWORK_DENIED')))
@@ -221,8 +229,8 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     expect(state.startBacktestCalls).toEqual([])
   })
 
-  it('故障注入：非法日期 as_of + 非法 share_asof_mode + 空标的残留上下文安全降级，不透传非法值给后端', async () => {
-    mountAt('?source=stock-picker&as_of=2026-02-30&share_asof_mode=evil_mode&symbols=')
+  it('I1B 补证 e3245：非法来源 share_asof_mode 严禁代入默认口径，处理前新增回测请求===0，显式选择口径后精确传入且不透传 as_of/snapshot_ver', async () => {
+    mountAt('?source=stock-picker&as_of=2026-02-30&share_asof_mode=evil_mode&symbols=A&strategy=ma_golden_cross')
     await flush()
 
     const el = banner()
@@ -230,20 +238,69 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     expect(el!.textContent).toContain('选股时点（as_of）：未提供')
     expect(el!.textContent).toContain('as_of「2026-02-30」格式非法')
     expect(el!.textContent).toContain('share_asof_mode「evil_mode」不在白名单内')
-    expect(el!.textContent).toContain('symbols 为空')
+    expect(el!.textContent).toContain('来源口径（share_asof_mode）：非法值（未指定有效口径）')
+    expect(container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')).toBeTruthy()
     expect(modeSelect().value).toBe('display_compat')
-    expect(state.startBacktestCalls).toEqual([])
 
-    // 显式点击运行：只允许携带白名单 share_asof_mode，绝不把 as_of / 非法枚举传给后端
-    const runBtn = buttonByText('运行回测')
-    if (!runBtn.disabled) {
-      await act(async () => { runBtn.click() })
-      await flush()
-      expect(state.startBacktestCalls).toHaveLength(1)
-      expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
-      expect(state.startBacktestCalls[0]).not.toHaveProperty('as_of')
-      expect(state.startBacktestCalls[0]).not.toHaveProperty('snapshot_ver')
-    }
+    // 硬断言：处理前点击运行回测，新增回测请求数 === 0
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    // 显式在下拉框选择 strict_pit → 解除拦截并精确传入所选口径
+    const sel = modeSelect()
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(sel, 'strict_pit')
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await flush()
+    expect(container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')).toBeNull()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1)
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('strict_pit')
+    expect(state.startBacktestCalls[0]).not.toHaveProperty('as_of')
+    expect(state.startBacktestCalls[0]).not.toHaveProperty('snapshot_ver')
+  })
+
+  it('I1B 补证 e3245：下拉框已是 display_compat 不变时也可点「确认采用当前口径」显式放行（不自动回测）', async () => {
+    mountAt('?source=stock-picker&share_asof_mode=not-a-mode&symbols=A&strategy=ma_golden_cross')
+    await flush()
+
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    const confirmBtn = container.querySelector('[data-testid="confirm-current-share-mode-btn"]') as HTMLButtonElement
+    await act(async () => { confirmBtn.click() })
+    await flush()
+    // 确认口径本身不发起回测
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1)
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
+  })
+
+  it('I1B 补证 e3245：非法 share_asof_mode 可通过清除来源上下文放行，且已在运行中的任务不受影响', async () => {
+    state.taskState = { id: 7, isPending: true, result: null, progress: null, error: null, reconnecting: false }
+    mountAt('?source=stock-picker&share_asof_mode=evil&symbols=A&strategy=ma_golden_cross')
+    await flush()
+
+    // 运行中任务仍在（显示停止回测而非运行回测），新运行入口未触发任何请求
+    expect(buttonByText('停止回测')).toBeTruthy()
+    expect(container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')).toBeTruthy()
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    await act(async () => { buttonByText('忽略来源上下文').click() })
+    await flush()
+    expect(banner()).toBeNull()
+    expect(container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')).toBeNull()
+    // 运行中任务依然保持 pending（未被来源处理动作中断）
+    expect(buttonByText('停止回测')).toBeTruthy()
+    expect(state.startBacktestCalls).toHaveLength(0)
   })
 
   it('合法 share_asof_mode=display_compat 显式覆盖已保存的 strict_pit；非法参数不崩溃且可忽略', async () => {
@@ -290,7 +347,7 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     expect(el!.querySelectorAll('[role="alert"]')).toHaveLength(0)
   })
 
-  it('P3-1 忽略后剥离 URL 并复位 dismissed 标记：同一实例再次导航到完全相同上下文链接时提示条重现', async () => {
+  it('P3-1 忽略后剥离 URL 来源参数：同一实例再次导航到完全相同上下文链接时提示条重现', async () => {
     const search = '?symbols=A&source=stock-picker&as_of=2026-12-30&snapshot_ver=sig-1'
     mountAt(search, search)
     await flush()
@@ -309,5 +366,137 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     expect(el!.textContent).toContain('来源参数签名（snapshot_ver）：')
     expect(el!.textContent).toContain('sig-1')
     expect(el!.textContent).toContain('固定历史池回测存在事后选择偏差')
+  })
+
+  it('P3-2 恢复任务结束/失败后复位 reconnectMode=null：解除冲突提示、应用合法链接口径、不重复重连且不自动回测', async () => {
+    state.tryReconnectValue = true
+    state.reconnectShareAsofMode = 'display_compat'
+    state.taskState = { id: 11, isPending: true, result: null, progress: null, error: null, reconnecting: false }
+    const nextLink = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&share_asof_mode=display_compat'
+    mountAt('?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-12-30&snapshot_ver=sig-d0&share_asof_mode=strict_pit', nextLink)
+    await flush()
+
+    // 运行中保护恢复口径 display_compat，冲突提示显示，链接 strict_pit 未覆盖
+    expect(modeSelect().value).toBe('display_compat')
+    expect(container.textContent).toContain('当前恢复的回测口径为 display_compat，来源链接口径 strict_pit 未应用')
+    expect(state.tryReconnectCalls).toBe(1)
+
+    // 任务结束（成功结果落盘）：reconnectMode 复位 → 冲突解除并应用 URL 合法口径 strict_pit
+    state.taskState = {
+      id: 11,
+      isPending: false,
+      result: null,
+      progress: null,
+      error: '任务结束',
+      reconnecting: false,
+    }
+    rerender()
+    await flush()
+
+    expect(container.textContent).not.toContain('当前恢复的回测口径为')
+    expect(modeSelect().value).toBe('strict_pit')
+    expect(state.tryReconnectCalls).toBe(1)
+    expect(state.startBacktestCalls).toEqual([])
+    // 复位与应用链接口径不写已完成结果存储（只有真实回测结果完成时才落盘）
+    expect(storage.strategyBacktestLast.get(null)).toBeNull()
+
+    // 同一组件实例再进入另一合法链接：正常应用新口径、仍不重连两次、不自动回测
+    await act(async () => { (container.querySelector('[data-testid="reopen-context-link"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(modeSelect().value).toBe('display_compat')
+    expect(state.tryReconnectCalls).toBe(1)
+    expect(state.startBacktestCalls).toEqual([])
+  })
+
+  it('P3-2 反向用例：恢复 strict_pit + URL display_compat，运行中保护 strict_pit，任务失败后复位并应用 URL display_compat', async () => {
+    state.tryReconnectValue = true
+    state.reconnectShareAsofMode = 'strict_pit'
+    state.taskState = { id: 12, isPending: true, result: null, progress: null, error: null, reconnecting: false }
+    mountAt('?symbols=A&strategy=ma_golden_cross&source=stock-picker&share_asof_mode=display_compat')
+    await flush()
+
+    expect(modeSelect().value).toBe('strict_pit')
+    expect(container.textContent).toContain('当前恢复的回测口径为 strict_pit，来源链接口径 display_compat 未应用')
+    expect(state.tryReconnectCalls).toBe(1)
+
+    state.taskState = { id: 12, isPending: false, result: null, progress: null, error: '后端回测失败', reconnecting: false }
+    rerender()
+    await flush()
+
+    expect(container.textContent).not.toContain('当前恢复的回测口径为')
+    expect(modeSelect().value).toBe('display_compat')
+    expect(state.tryReconnectCalls).toBe(1)
+    expect(state.startBacktestCalls).toEqual([])
+  })
+
+  it('P3-2 R2 contextKey 全量作用域：同实例链接 A 放行后跳入不同 as_of/snapshot_ver 但同非法 mode 的链接 B 仍重新拦截（运行新增请求===0）', async () => {
+    const linkA = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-10&share_asof_mode=bad'
+    const linkB = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-11&share_asof_mode=bad'
+    const linkC = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-11&snapshot_ver=sig-changed&share_asof_mode=bad'
+    mountAt(linkA, linkB, [linkC])
+    await flush()
+
+    const blocker = () => container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')
+    // 链接 A 初始拦截，处理前运行请求 === 0
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    // 对链接 A 显式确认放行（下拉值不变也可点确认按钮）→ 放行后运行 1 次
+    await act(async () => { (container.querySelector('[data-testid="confirm-current-share-mode-btn"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(blocker()).toBeNull()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1)
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
+
+    // 同实例跳入链接 B（仅 as_of 不同，非法 mode 字符串同为 bad）→ 必须重新出现拦截
+    await act(async () => { (container.querySelector('[data-testid="reopen-context-link"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(banner()!.textContent).toContain('2026-09-11')
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1) // 新增回测请求数 === 0
+
+    // 对链接 B 显式下拉选择 strict_pit → 再次放行且精确传入
+    const sel = modeSelect()
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(sel, 'strict_pit')
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await flush()
+    expect(blocker()).toBeNull()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(2)
+    expect(state.startBacktestCalls[1].share_asof_mode).toBe('strict_pit')
+
+    // 同非法 mode 但 snapshot_ver 不同的链接 C → 同样重新拦截
+    await act(async () => { (container.querySelector('[data-testid="extra-reopen-link-0"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(2) // 新增回测请求数 === 0
+  })
+
+  it('P3-2 用户手动发起新回测时复位 reconnectMode=null 解除冲突提示', async () => {
+    // taskState 为 null 时模拟恢复态锁存（不自动触发 task 完成复位）
+    state.tryReconnectValue = true
+    state.reconnectShareAsofMode = 'display_compat'
+    mountAt('?symbols=A&strategy=ma_golden_cross&source=stock-picker&share_asof_mode=strict_pit')
+    await flush()
+    expect(container.textContent).toContain('当前恢复的回测口径为 display_compat')
+
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1)
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
+    expect(container.textContent).not.toContain('当前恢复的回测口径为')
+    expect(state.tryReconnectCalls).toBe(1)
   })
 })
