@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <!-- Little A（小A看盘）favicon — 几何 A 字框 + 中央多头 K 线，明暗标签页均可读 -->
+  <!-- Little A Stock（小A看盘）favicon — 几何 A 字框 + 中央多头 K 线，明暗标签页均可读 -->
   <defs>
     <linearGradient id="little-a-fav" x1="5" y1="4" x2="27" y2="28" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#A78BFA"/>
