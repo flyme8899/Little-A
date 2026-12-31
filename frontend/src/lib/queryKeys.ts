@@ -1,3 +1,5 @@
+import { chartStateQueryDimension, type ChartStateV1 } from './chartStateV1'
+
 /**
  * 集中管理所有 React Query key。
  *
@@ -93,15 +95,17 @@ export const QK = {
   analysisMenu:         (id: string) => ['analysis-menu', id] as const,
 
   // Kline
-  kline:                (symbol: string, start: string, end: string, extColumns?: string) =>
-                           ['kline', symbol, start, end, extColumns ?? ''] as const,
+  // 规范化 chart_state 维度恒追加在 key 末尾（kline index 5 / kline-minute index 3），
+  // 保持全部既有位置下标 100% 向后兼容；无激活 state 时维度为空串 ''（默认 OFF 零漂移）。
+  kline:                (symbol: string, start: string, end: string, extColumns?: string, chartState?: ChartStateV1 | null) =>
+                           ['kline', symbol, start, end, extColumns ?? '', chartStateQueryDimension(chartState)] as const,
   klineLatest:          (symbol: string) => ['kline-latest', symbol] as const,
   // 筹码按悬停日现算，不进 SSE 行情失效。
   chip:                 (symbol: string, date: string) => ['chip', symbol, date] as const,
   stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 120] as const,
   researchReports:      (symbol: string) => ['research-reports', symbol] as const,
-  klineMinute:          (symbol: string, date: string) =>
-                             ['kline-minute', symbol, date] as const,
+  klineMinute:          (symbol: string, date: string, chartState?: ChartStateV1 | null) =>
+                             ['kline-minute', symbol, date, chartStateQueryDimension(chartState)] as const,
   klineMinuteRange:     (symbol: string, days: number) =>
                              ['kline-minute-range', symbol, days] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>

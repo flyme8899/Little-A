@@ -346,7 +346,7 @@ it('A1 正常对照：A 首包挂起 → 切 B → 先回 B 再放迟到 A，稳
   assertFourTupleMatch(afterLateA, EXPECT_B)
 
   // 缓存级证据：A 响应确实已返回并写入 A 的 queryKey（排除「A 根本没回来」导致的假通过）
-  const cachedA = client.getQueryData<KlineDailyResponse>(['kline', SYMBOL_A, RANGE.start, RANGE.end, ''])
+  const cachedA = client.getQueryData<KlineDailyResponse>(['kline', SYMBOL_A, RANGE.start, RANGE.end, '', ''])
   expect(cachedA?.rows.at(-1)?.close).toBe(PRICE_A)
   expect(metas).toHaveLength(2)
   expect(metas[0].symbol).toBe(SYMBOL_B)

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
-import { QK } from '@/lib/queryKeys'
 import { klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import { EChartsIntraday } from '@/components/EChartsIntraday'
 import type { DailySummary } from '@/lib/intraday-chart'
@@ -58,7 +57,8 @@ export function StockIntradayChart({
     mutationFn: () => api.syncMinuteSingle(symbol),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['kline-minute', symbol] })
-      qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, date ?? '') })
+      // 用 3 位前缀失效（不带末尾 chart_state 维度），确保任意状态的分钟缓存都被命中
+      qc.invalidateQueries({ queryKey: ['kline-minute', symbol, date ?? ''] })
       setMinuteDismissed(false)
     },
   })
