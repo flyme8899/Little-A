@@ -187,7 +187,9 @@ def assert_strict_json(value: Any, *, _depth: int = 0) -> None:
     if isinstance(value, dict):
         if len(value) > MAX_CONTAINER:
             raise ValueError("容器元素过多，拒收")
-        for item in value.values():
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > MAX_STR_LEN:
+                raise ValueError(f"键名长度超过 {MAX_STR_LEN} 或非字符串，拒收")
             assert_strict_json(item, _depth=_depth + 1)
     elif isinstance(value, (list, tuple)):
         if len(value) > MAX_CONTAINER:

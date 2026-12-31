@@ -604,6 +604,9 @@ def test_group4_six_resolution_states(tmp_path: Path, monkeypatch):
 def test_group4_p2_2_rule_storage_four_scenarios(tmp_path: Path, monkeypatch):
     """P2-2：无规则引擎 / 规则库空表 / 唯一规则停用 / 规则已删 四场景。"""
     _enable(monkeypatch)
+    from app.strategy import monitor_rules
+    from app.strategy.monitor import MonitorRuleEngine
+
     client = _client(tmp_path)
     rv = rule_version(RULE_V1)
     _clock(_at(D1, 8))
@@ -622,28 +625,56 @@ def test_group4_p2_2_rule_storage_four_scenarios(tmp_path: Path, monkeypatch):
     assert no_engine["current_rule_version"] == "unknown"
     assert "current_rules" in no_engine["missing_fields"]
 
-    # 1b) 只读持久化规则目录存在时，无引擎也可核验（含停用规则 enabled=False）
+    # 1b) 只读持久化规则目录存在时，无引擎也可核验（经 monitor_rules.normalize 归一化）
+    norm_v1 = monitor_rules.normalize(dict(RULE_V1))
+    disk_alert = _alert("uid_disk_norm", _at(D1, 9, 30), rule_version(norm_v1))
+    _write_alerts(tmp_path, [disk_alert])
     rule_dir = tmp_path / "user_data" / "monitor_rules"
-    rule_dir.mkdir(parents=True, exist_ok=True)
-    (rule_dir / "rule_v9_i1.json").write_text(json.dumps(RULE_V1, ensure_ascii=False), encoding="utf-8")
-    via_disk = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
+    monitor_rules.save_one(tmp_path, norm_v1)
+    via_disk = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(disk_alert, plan_id="plan_S", plan_version=1),
+    ).json()["resolution"]
     assert via_disk["resolution_status"] == "RESOLVED", via_disk
 
-    # 2) 规则库空表 → 查不到 → rule_deleted
+    # 2) 规则库空表（目录空且引擎空表）→ 查不到 → rule_deleted
+    for stale in rule_dir.glob("*.json"):
+        stale.unlink()
     client.app.state.monitor_engine = SimpleNamespace(_rules={})
-    empty_table = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
+    empty_table = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(disk_alert, plan_id="plan_S", plan_version=1),
+    ).json()["resolution"]
     assert empty_table["resolution_status"] == "RULE_VERSION_MISMATCH"
     assert empty_table["reason"] == "rule_deleted"
 
-    # 3) 唯一规则停用（enabled=False）→ 仍找到并核验，同指纹 → RESOLVED（不误当已删）
-    disabled_alert = _alert("uid_disabled_rule", _at(D1, 10), rule_version(RULE_DISABLED))
+    # 3) 真实 MonitorRuleEngine + save_one(disabled) + set_rules(load_all)：
+    #    引擎会过滤停用规则，但磁盘归一化规则经合并后仍可核验
+    norm_dis = monitor_rules.normalize(dict(RULE_DISABLED))
+    monitor_rules.save_one(tmp_path, norm_dis)
+    engine = MonitorRuleEngine()
+    engine.set_rules(monitor_rules.load_all(tmp_path))
+    assert "rule_v9_i1" not in getattr(engine, "_rules", {}), "引擎应过滤 enabled=False 规则"
+    client.app.state.monitor_engine = engine
+    disabled_alert = _alert("uid_disabled_real", _at(D1, 10), rule_version(norm_dis))
     _write_alerts(tmp_path, [disabled_alert])
-    client.app.state.monitor_engine = SimpleNamespace(_rules={"rule_v9_i1": RULE_DISABLED})
     disabled_ref = _ref(disabled_alert, plan_id="plan_S", plan_version=1)
     disabled_res = client.post("/api/v9-flow/evidence/resolve", json=disabled_ref).json()["resolution"]
     assert disabled_res["resolution_status"] == "RESOLVED", disabled_res
+    # 改版前告警（旧指纹）→ rule_version_changed（非 rule_deleted）
+    old_rv = rule_version({**norm_dis, "cooldown_seconds": 120})
+    old_alert = _alert("uid_disabled_oldver", _at(D1, 11), old_rv)
+    _write_alerts(tmp_path, [old_alert])
+    old_res = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(old_alert, plan_id="plan_S", plan_version=1),
+    ).json()["resolution"]
+    assert old_res["resolution_status"] == "RULE_VERSION_MISMATCH", old_res
+    assert old_res["reason"] == "rule_version_changed"
 
-    # 4) 规则已删（规则库存在但不含该 rule_id）→ rule_deleted
+    # 4) 规则已删（目录空且引擎规则库不含该 rule_id）→ rule_deleted
+    for stale in rule_dir.glob("*.json"):
+        stale.unlink()
     _write_alerts(tmp_path, [live])
     client.app.state.monitor_engine = SimpleNamespace(_rules={"other_rule": RULE_V1})
     removed_res = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
@@ -1006,3 +1037,77 @@ def test_group7_asof_and_snapshot_ver_passthrough(tmp_path: Path, monkeypatch):
     assert cand["source_as_of"] == "2026-09-10"
     assert cand["source_snapshot_hash"] == "sig_abc123"
     _assert_json_finite(back)
+
+
+# ── 组 8：R4 收尾（P2-2 错键不置 was_ever_verified / P3-1 键名长度） ────────
+
+def test_group8_r4_event_record_found_only_after_key_and_snapshot_checks(tmp_path: Path, monkeypatch):
+    """P2-2：错 rule_id / 错 rule_version / 缺快照 早退分支 event_record_found=False，绝不当已验证。"""
+    _enable(monkeypatch)
+    _persist_reports(monkeypatch, tmp_path, ["mkr_badkey"], D1)
+    client = _client(tmp_path)
+    rv = rule_version(RULE_V1)
+    _clock(_at(D1, 8))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_S")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_S/versions/1/confirm").status_code == 200
+
+    live = _alert("uid_badkey", _at(D1, 9), rv)
+    legacy = {"uid": "uid_legacy_badkey", "ts": _at(D1, 9, 30), "rule_id": "rule_v9_i1", "symbol": "000001.SZ"}
+    _write_alerts(tmp_path, [live, legacy])
+
+    # 错 rule_id → NOT_FOUND_UNKNOWN, event_record_found False
+    ref_wrong_rid = _ref(live, rule_id="other_rule", plan_id="plan_S", plan_version=1)
+    res1 = client.post("/api/v9-flow/evidence/resolve", json=ref_wrong_rid).json()["resolution"]
+    assert res1["resolution_status"] == "NOT_FOUND_UNKNOWN" and res1["reason"] == "rule_id_mismatch"
+    assert res1["event_record_found"] is False
+    # 错 rule_version → NOT_FOUND_UNKNOWN, event_record_found False
+    ref_wrong_rv = _ref(live, rule_version="rv1:deadbeefdeadbeef", plan_id="plan_S", plan_version=1)
+    res2 = client.post("/api/v9-flow/evidence/resolve", json=ref_wrong_rv).json()["resolution"]
+    assert res2["resolution_status"] == "NOT_FOUND_UNKNOWN" and res2["reason"] == "rule_version_key_mismatch"
+    assert res2["event_record_found"] is False
+    # 缺快照（老数据未知版本）→ UNAVAILABLE, event_record_found False
+    res3 = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(legacy, plan_id="plan_S", plan_version=1),
+    ).json()["resolution"]
+    assert res3["resolution_status"] == "UNAVAILABLE"
+    assert res3["event_record_found"] is False
+    # 正确键 → RESOLVED, event_record_found True
+    res_ok = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(live, plan_id="plan_S", plan_version=1),
+    ).json()["resolution"]
+    assert res_ok["resolution_status"] == "RESOLVED" and res_ok["event_record_found"] is True
+
+    # 错键引用保存 → was_ever_verified False / 冻结态 NOT_FOUND_UNKNOWN
+    saved = client.post(
+        "/api/v9-flow/reviews",
+        json={
+            "review_report_id": "mkr_badkey",
+            "review_report_date": D1,
+            "evidence_refs": [ref_wrong_rid, ref_wrong_rv],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    for item in saved.json()["review"]["evidence_refs"]:
+        assert item["was_ever_verified"] is False
+        assert item["frozen_resolution_status"] == "NOT_FOUND_UNKNOWN"
+
+    # 8 天后裁剪（原事件早已不在库）回读仍为 NOT_FOUND_UNKNOWN，绝不冒进 EXPIRED_PRUNED
+    _write_alerts(tmp_path, [])
+    _clock(_at(D1, 9) + 8 * 86400 * 1000)
+    back = client.get("/api/v9-flow/reviews/mkr_badkey").json()["review"]["evidence_refs"]
+    assert all(i["resolution_status"] == "NOT_FOUND_UNKNOWN" for i in back), back
+    _assert_json_finite(back)
+
+
+def test_group8_r4_p3_1_dict_key_length_bound(tmp_path: Path, monkeypatch):
+    """P3-1：assert_strict_json 同步校验 dict 键名长度上限 500 → 422。"""
+    _enable(monkeypatch)
+    client = _client(tmp_path)
+    _clock(_at(D1, 8))
+    body = _plan_body(D1, plan_id="plan_K", frozen_context={"a": {"k" * 501: "ok"}})
+    resp = client.post("/api/v9-flow/plans", json=body)
+    assert resp.status_code == 422, resp.text
+    ok = client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_K2", frozen_context={"a": {"k" * 500: "ok"}}))
+    assert ok.status_code == 200, ok.text

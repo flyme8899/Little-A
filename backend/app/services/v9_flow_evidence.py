@@ -279,7 +279,7 @@ def resolve_evidence_ref(
             candidates=candidates,
             now_ms=now,
             missing_fields=missing,
-            event_record_found=True,
+            event_record_found=False,
         )
     recorded_rv = str(norm.get("rule_version"))
     real_rule_id = str(same.get("rule_id") or "")
@@ -292,7 +292,7 @@ def resolve_evidence_ref(
             link_reason=link_reason,
             candidates=candidates,
             now_ms=now,
-            event_record_found=True,
+            event_record_found=False,
         )
     if ref_rv != recorded_rv:
         return _response(
@@ -303,7 +303,7 @@ def resolve_evidence_ref(
             link_reason=link_reason,
             candidates=candidates,
             now_ms=now,
-            event_record_found=True,
+            event_record_found=False,
         )
 
     if current_rules is None:

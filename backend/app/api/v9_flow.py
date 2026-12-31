@@ -221,24 +221,36 @@ def _rule_snapshot(request: Request) -> dict[str, dict[str, Any]] | None:
 
     返回 ``None`` 表示规则存储未加载/不可读（绝不据此放行 RESOLVED）；
     返回 ``dict``（可为空）表示已加载规则表（含 ``enabled=False`` 的停用规则）。
+    持久化规则目录存在时，先只读加载并经 ``monitor_rules.normalize()`` 归一化全部规则
+    （含引擎 ``set_rules()`` 会过滤掉的停用规则），再与 ``engine._rules`` 合并；
+    仅目录不存在时才退回 ``engine._rules``，两者皆无才返回 ``None``。
     """
     engine = getattr(request.app.state, "monitor_engine", None)
+    engine_rules: dict[str, dict[str, Any]] | None = None
     if engine is not None:
-        rules = getattr(engine, "_rules", None)
-        return dict(rules) if isinstance(rules, dict) else None
+        raw_rules = getattr(engine, "_rules", None)
+        if isinstance(raw_rules, dict):
+            engine_rules = dict(raw_rules)
     rule_dir = Path(_data_dir(request)) / "user_data" / "monitor_rules"
-    if not rule_dir.is_dir():
-        return None
-    out: dict[str, dict[str, Any]] = {}
-    try:
-        for path in sorted(rule_dir.glob("*.json")):
-            obj = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(obj, dict) or not obj.get("id"):
-                return None
-            out[str(obj["id"])] = obj
-    except Exception:  # noqa: BLE001 — 规则存储不可读按未知处理
-        return None
-    return out
+    if rule_dir.is_dir():
+        merged: dict[str, dict[str, Any]] = {}
+        try:
+            from app.strategy import monitor_rules as mr
+
+            for path in sorted(rule_dir.glob("*.json")):
+                obj = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict) or not obj.get("id"):
+                    return None
+                normalized = mr.normalize(obj)
+                merged[str(normalized["id"])] = normalized
+        except Exception:  # noqa: BLE001 — 规则存储不可读按未知处理
+            return None
+        if engine_rules:
+            merged.update(engine_rules)
+        return merged
+    if engine_rules is not None:
+        return engine_rules
+    return None
 
 
 class ReviewReportStorageError(Exception):
