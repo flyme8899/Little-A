@@ -225,6 +225,7 @@ def _build_cost_attribution(
     total_stamp_duty = ledger["stamp_duty"]
     total_slippage_cost = ledger["slippage"]
     total_trading_cost = total_commission + total_stamp_duty + total_slippage_cost
+    base = base_amount if base_amount > 0 else 0.0
     if gross_return_override is not None:
         gross_return = float(gross_return_override)
         cost_drag_pct = (
@@ -232,8 +233,11 @@ def _build_cost_attribution(
             if cost_drag_pct_override is not None
             else gross_return - net_return
         )
+    elif actual_net_pnl is not None and base > 0:
+        net_return = actual_net_pnl / base
+        gross_return = ledger["gross_pnl"] / base
+        cost_drag_pct = gross_return - net_return
     else:
-        base = base_amount if base_amount > 0 else 0.0
         cost_drag_pct = total_trading_cost / base if base > 0 else 0.0
         gross_return = net_return + cost_drag_pct
     if actual_net_pnl is None:

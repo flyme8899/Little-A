@@ -6,6 +6,7 @@
 3. 涨跌停既有闸门外的价格有限性/正值/参数非法值 (NaN/Inf/负数) 拒收;
 4. 毛收益 vs 佣金/印花税/滑点/净收益守恒, 以及 API/job_key 契约兼容。
 """
+
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -39,19 +40,21 @@ def _panel(
     for sym in symbols:
         for i in range(days):
             patch = overrides.get((sym, i), {})
-            rows.append({
-                "symbol": sym,
-                "name": sym,
-                "date": start + timedelta(days=i),
-                "open": patch.get("open", price),
-                "high": patch.get("high", price),
-                "low": patch.get("low", price),
-                "close": patch.get("close", price),
-                "volume": patch.get("volume", 100_000),
-                "score": patch.get("score", 1),
-                "signal_limit_up": patch.get("signal_limit_up", False),
-                "signal_limit_down": patch.get("signal_limit_down", False),
-            })
+            rows.append(
+                {
+                    "symbol": sym,
+                    "name": sym,
+                    "date": start + timedelta(days=i),
+                    "open": patch.get("open", price),
+                    "high": patch.get("high", price),
+                    "low": patch.get("low", price),
+                    "close": patch.get("close", price),
+                    "volume": patch.get("volume", 100_000),
+                    "score": patch.get("score", 1),
+                    "signal_limit_up": patch.get("signal_limit_up", False),
+                    "signal_limit_down": patch.get("signal_limit_down", False),
+                }
+            )
     return pl.DataFrame(rows).sort(["symbol", "date"])
 
 
@@ -88,6 +91,7 @@ def _round_trip_result(price: float = 10.0, **cfg_kwargs):
 # 1. 参数校验 / 默认向后兼容
 # ---------------------------------------------------------------
 
+
 def test_default_config_is_legacy_percent_zero_drift():
     cfg = MatcherConfig()
     assert cfg.slippage_model == "percent"
@@ -117,7 +121,11 @@ def test_default_percent_trade_and_attribution_stable():
         "cost_conservation_error",
     ):
         assert key in stats
-    assert stats["net_return"] == stats["total_return"]
+    # total_return 保持旧 4 位舍入口径；net_return 用未取整账户净收益，避免 gross 尾差。
+    assert stats["net_return"] == pytest.approx(stats["total_return"], abs=5e-5)
+    assert stats["net_return"] == pytest.approx(
+        stats["gross_return"] - stats["cost_drag_pct"], abs=1e-12
+    )
     assert stats["cost_conservation_ok"] is True
     assert abs(stats["cost_conservation_error"]) < 1e-9
     assert stats["total_trading_cost"] == pytest.approx(
@@ -127,9 +135,7 @@ def test_default_percent_trade_and_attribution_stable():
     assert stats["gross_return"] - stats["net_return"] == pytest.approx(
         stats["cost_drag_pct"], abs=1e-12
     )
-    assert stats["cost_drag_pct"] == pytest.approx(
-        stats["total_trading_cost"] / 100_000, abs=1e-12
-    )
+    assert stats["cost_drag_pct"] == pytest.approx(stats["total_trading_cost"] / 100_000, abs=1e-12)
     # 默认口径下佣金/印花/滑点都非零, 且印花只来自卖出腿。
     trade = default_res.trades[0]
     buy_notional = trade.entry_value / (1 + MatcherConfig().buy_cost_pct())
@@ -176,6 +182,7 @@ def test_apply_slippage_price_rejects_bad_prices():
 # ---------------------------------------------------------------
 # 2. bps / ticks / rounded 精确手算
 # ---------------------------------------------------------------
+
 
 def test_bps_model_adverse_price_and_exact_attribution():
     cfg_kwargs = dict(
@@ -338,9 +345,7 @@ def test_legacy_paths_fail_closed_for_price_level_models():
     with pytest.raises(ValueError, match="legacy"):
         BacktestEngine(repo=None).simulate_portfolio_legacy(panel, entries, exits, cfg)
     with pytest.raises(ValueError, match="legacy"):
-        BacktestEngine(repo=None).simulate_independent_candidates_legacy(
-            panel, entries, exits, cfg
-        )
+        BacktestEngine(repo=None).simulate_independent_candidates_legacy(panel, entries, exits, cfg)
 
 
 def test_price_level_slippage_keeps_existing_limit_up_guard():
@@ -349,7 +354,10 @@ def test_price_level_slippage_keeps_existing_limit_up_guard():
         days=3,
         overrides={
             ("A", 1): {
-                "open": 11, "high": 11, "low": 11, "close": 11,
+                "open": 11,
+                "high": 11,
+                "low": 11,
+                "close": 11,
                 "signal_limit_up": True,
             },
         },
@@ -377,6 +385,7 @@ def test_price_level_slippage_keeps_existing_limit_up_guard():
 # ---------------------------------------------------------------
 # 3. API / OpenAPI 契约兼容
 # ---------------------------------------------------------------
+
 
 def test_strategy_request_defaults_and_bounds():
     req = StrategyBacktestRequest(strategy_id="demo")
@@ -421,8 +430,23 @@ def test_openapi_schema_exposes_new_fields_with_legacy_defaults():
 
 def test_job_key_distinguishes_slippage_model_params():
     base_args = (
-        "s", None, None, None, "open_t+1", None, None, 0.0002, 5.0,
-        10, 1.0, 1e6, "equal", None, None, "position", 5,
+        "s",
+        None,
+        None,
+        None,
+        "open_t+1",
+        None,
+        None,
+        0.0002,
+        5.0,
+        10,
+        1.0,
+        1e6,
+        "equal",
+        None,
+        None,
+        "position",
+        5,
     )
     k_default = _make_job_key(*base_args)
     assert _make_job_key(*base_args, slippage_model="bps") != k_default
@@ -448,8 +472,20 @@ def test_stream_query_slippage_validators_reject_bad_values():
 
 def test_opt_backtest_kwargs_carries_slippage_model_fields():
     bt = _opt_backtest_kwargs(
-        "open_t+1", 0.0002, None, None, 5.0, 10, 1.0, 1e6, "equal", "position", 5,
-        slippage_model="ticks", slippage_ticks=2.0, tick_size=0.001,
+        "open_t+1",
+        0.0002,
+        None,
+        None,
+        5.0,
+        10,
+        1.0,
+        1e6,
+        "equal",
+        "position",
+        5,
+        slippage_model="ticks",
+        slippage_ticks=2.0,
+        tick_size=0.001,
     )
     assert bt["slippage_model"] == "ticks"
     assert bt["slippage_ticks"] == 2.0
@@ -463,13 +499,17 @@ def test_opt_backtest_kwargs_carries_slippage_model_fields():
 #    涨跌停 clamp / bool 拒收 / 空结果归因字段
 # ---------------------------------------------------------------
 
+
 def _unclosed_portfolio_result(legacy: bool = False):
     panel = _panel(
         ["A"],
         days=3,
         overrides={
             ("A", 2): {
-                "open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0,
+                "open": 9.0,
+                "high": 9.0,
+                "low": 9.0,
+                "close": 9.0,
                 "signal_limit_down": True,
             },
         },
@@ -488,9 +528,7 @@ def _unclosed_portfolio_result(legacy: bool = False):
             max_hold_days=1,
             initial_capital=100_000,
         )
-        return BacktestEngine(repo=None).simulate_portfolio_legacy(
-            panel, entries, exits, cfg
-        )
+        return BacktestEngine(repo=None).simulate_portfolio_legacy(panel, entries, exits, cfg)
     cfg = MatcherConfig(
         matching="open_t+1",
         entry_fill="open_t+1",
@@ -518,14 +556,11 @@ def test_unclosed_position_costs_are_included_and_reconciled_to_final_equity():
         assert stats["cost_conservation_ok"] is True
         assert abs(stats["cost_conservation_error"]) < 1e-6
         assert stats["total_trading_cost"] == pytest.approx(
-            stats["total_commission"] + stats["total_slippage_cost"]
-            + stats["total_stamp_duty"],
+            stats["total_commission"] + stats["total_slippage_cost"] + stats["total_stamp_duty"],
             abs=1e-9,
         )
         expected_final_equity = 89_122.0 if legacy else 89_121.02
-        assert stats["final_equity"] == pytest.approx(
-            expected_final_equity, abs=0.02
-        )
+        assert stats["final_equity"] == pytest.approx(expected_final_equity, abs=0.02)
         assert stats["gross_return"] - stats["net_return"] == pytest.approx(
             stats["cost_drag_pct"], abs=1e-12
         )
@@ -704,3 +739,82 @@ def test_empty_result_includes_zero_cost_attribution_fields():
     assert stats["cost_drag_pct"] == 0.0
     assert stats["cost_conservation_ok"] is True
     assert stats["cost_conservation_error"] == 0.0
+
+
+def test_portfolio_gross_return_uses_unrounded_account_base():
+    """P3-a: 组合 gross_return 必须等于 gross_pnl/initial_capital，无 4 位舍入尾差。"""
+    for legacy in (False, True):
+        stats = _unclosed_portfolio_result(legacy=legacy).stats
+        expected_gross_pnl = -9_800.0  # 9,800 股 × (期末 9.00 - 参考 10.00)
+        expected_net_pnl = stats["final_equity"] - 100_000.0
+        assert stats["gross_return"] == pytest.approx(expected_gross_pnl / 100_000.0, abs=1e-12)
+        assert stats["net_return"] == pytest.approx(expected_net_pnl / 100_000.0, abs=1e-12)
+        assert stats["net_return"] == pytest.approx(
+            stats["gross_return"] - stats["cost_drag_pct"], abs=1e-12
+        )
+        # 不得出现 net_return 先四舍五入再叠 cost_drag 的约 1e-5 尾差。
+        assert abs(stats["gross_return"] - (-0.0980)) < 1e-12
+        assert stats["cost_conservation_ok"] is True
+        assert abs(stats["cost_conservation_error"]) < 1e-6
+
+
+def _partial_exit_result(legacy: bool):
+    """第 1 日买入 9,900 股；第 2 日因成交量上限部分卖出 200 股；
+    第 3 日末日一字跌停无法继续卖出，剩余 9,700 股留到期末未平仓。
+    """
+    panel = _panel(
+        ["A"],
+        days=4,
+        overrides={
+            ("A", 2): {"volume": 4},
+            ("A", 3): {
+                "open": 9.0,
+                "high": 9.0,
+                "low": 9.0,
+                "close": 9.0,
+                "signal_limit_down": True,
+            },
+        },
+    )
+    entries = _mask(panel, {("A", 0)})
+    exits = _mask(panel, set())
+    cfg = MatcherConfig(
+        matching="open_t+1",
+        entry_fill="open_t+1",
+        exit_fill="close_t",
+        commission_pct=0.001,
+        stamp_tax_pct=0.001,
+        slippage_bps=50.0,
+        max_positions=1,
+        max_hold_days=1,
+        initial_capital=100_000,
+        volume_limit=0.5,
+    )
+    if legacy:
+        return BacktestEngine(repo=None).simulate_portfolio_legacy(panel, entries, exits, cfg)
+    return BacktestEngine(repo=None).simulate_portfolio(panel, entries, exits, cfg)
+
+
+def test_partial_exit_remaining_position_open_at_end_attribution():
+    """分批卖出 + 剩余持仓留到期末：逐项精确手算归因与 final_equity 守恒。"""
+    for legacy in (False, True):
+        result = _partial_exit_result(legacy=legacy)
+        stats = result.stats
+        assert stats["n_trades"] == 0  # 未全部卖出，不产生完整 TradeRecord
+        # 买入 9,900 股 @10（买成本 0.6%=佣金0.1%+滑点0.5%）；
+        # 第2日部分卖出 200 股 @10（卖成本 0.7%=佣金0.1%+印花0.1%+滑点0.5%）；
+        # 剩余 9,700 股按末日 last_close=9.0 计浮动。
+        assert stats["total_commission"] == pytest.approx(101.0, abs=1e-9)
+        assert stats["total_stamp_duty"] == pytest.approx(2.0, abs=1e-9)
+        assert stats["total_slippage_cost"] == pytest.approx(505.0, abs=1e-9)
+        assert stats["total_trading_cost"] == pytest.approx(608.0, abs=1e-9)
+        assert stats["gross_return"] == pytest.approx(-0.097, abs=1e-12)
+        assert stats["net_return"] == pytest.approx(-0.10308, abs=1e-12)
+        assert stats["cost_drag_pct"] == pytest.approx(0.00608, abs=1e-12)
+        assert stats["gross_return"] - stats["net_return"] == pytest.approx(
+            stats["cost_drag_pct"], abs=1e-12
+        )
+        assert stats["final_equity"] == pytest.approx(89_692.0, abs=0.01)
+        assert stats["final_equity"] == pytest.approx(100_000 * (1 + stats["net_return"]), abs=1e-6)
+        assert stats["cost_conservation_ok"] is True
+        assert abs(stats["cost_conservation_error"]) < 1e-6
