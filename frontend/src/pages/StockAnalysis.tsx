@@ -178,7 +178,8 @@ export function StockAnalysis() {
 // ===== 分析看板:日 K + 关键价位 =====
 function StockAnalysisBoard({ symbol }: { symbol: string }) {
   const kline = useQuery({
-    queryKey: ['kline', symbol, ''],
+    // 统一走 QK.kline 工厂：既有位置下标不变，末尾自动附带 chart_state 维度（默认 ''）
+    queryKey: QK.kline(symbol, '', ''),
     queryFn: () => api.klineDaily(symbol, 250),
     enabled: !!symbol,
     staleTime: 60_000,

@@ -8,6 +8,7 @@
  * 切股时不透传上一只股票的数据(不误显示)。
  */
 import { api, type KlineDailyLatestResponse, type KlineDailyResponse } from '@/lib/api'
+import type { ChartStateV1 } from '@/lib/chartStateV1'
 import { QK } from '@/lib/queryKeys'
 
 /** 分时 tab 多日分时默认周期 (StockPanel 预取与弹窗存储回退共用, 避免魔数两处漂移) */
@@ -17,14 +18,17 @@ export function klineDailyQueryOptions(
   symbol: string,
   dateRange: { start: string; end: string },
   extColumns?: string,
+  chartState?: ChartStateV1 | null,
 ) {
+  const queryKey = QK.kline(symbol, dateRange.start, dateRange.end, extColumns, chartState)
   return {
-    queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns),
+    queryKey,
     queryFn: () => api.klineDaily(symbol, undefined, dateRange, extColumns),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      return prevKey?.[1] === symbol ? prev : undefined
+      // 同 symbol 且同 chart_state 维度才允许占位，避免 none/forward 等状态间串显
+      return prevKey?.[1] === symbol && prevKey?.[5] === queryKey[5] ? prev : undefined
     },
   }
 }
@@ -78,9 +82,14 @@ export function mergeLatestKlineRow(
  * live 仅当日盘中生效: 传 true 时后端实时拉取最新K, 不被分钟增量落盘(≥60s 一轮)拖慢;
  * 历史日期后端自行忽略 live, 故多日图与预取恒传 true 亦不影响历史读取。
  */
-export function klineMinuteQueryOptions(symbol: string, date?: string, live?: boolean) {
+export function klineMinuteQueryOptions(
+  symbol: string,
+  date?: string,
+  live?: boolean,
+  chartState?: ChartStateV1 | null,
+) {
   return {
-    queryKey: QK.klineMinute(symbol, date ?? ''),
+    queryKey: QK.klineMinute(symbol, date ?? '', chartState),
     queryFn: () => api.klineMinute(symbol, date ?? undefined, live),
   }
 }
