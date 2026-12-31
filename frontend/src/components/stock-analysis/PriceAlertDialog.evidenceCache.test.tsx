@@ -2,7 +2,7 @@
 /**
  * PriceAlertDialog 启停/删除规则后证据卡缓存失效回归契约（Item 167 R2 Grok P2-1）。
  *
- * 验证：关闭抽屉、缓存仍驻留（gcTime: Infinity）且 30s/60s staleTime 内，经点位提醒弹窗启停或删除规则后，
+ * 验证：关闭抽屉、缓存仍驻留（gcTime: Infinity）且 30s/60s staleTime 内，经点位提醒弹窗新建、启停或删除规则后，
  * ['evidence-drawer'] 与 ['monitor','evidence-card'] 两个前缀缓存均被标脏且关闭态 0 后台重拉，
  * 重新打开抽屉时自动重拉并渲染新证据，绝不复活旧证据。
  */
@@ -170,6 +170,7 @@ describe('PriceAlertDialog 写规则后证据卡缓存失效', () => {
 
     drawerPool = '删除后抽屉新证据'
     drawerVer = 'rv:deleted'
+    const callsBeforeDelete = evidenceSpy.mock.calls.length
     const delBtn = Array.from(host.querySelectorAll('button')).find(b => b.title === '删除') as HTMLButtonElement
     await act(async () => { delBtn.click() })
     const confirmBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '确认') as HTMLButtonElement
@@ -180,11 +181,91 @@ describe('PriceAlertDialog 写规则后证据卡缓存失效', () => {
     expect(delSpy.mock.calls[0]![0]).toBe('mr_pa1')
     expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(true)
     expect(client.getQueryState(INLINE_KEY)?.isInvalidated).toBe(true)
+    expect(evidenceSpy.mock.calls.length).toBe(callsBeforeDelete) // 删除段：抽屉关闭态 0 后台重拉
 
     await reopenDrawer()
     expect(host.textContent).toContain('删除后抽屉新证据')
     expect(host.textContent).toContain('rv:deleted')
     expect(host.textContent).not.toContain('启停后抽屉新证据')
+    expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'error')
+  })
+
+  it('PriceAlertDialog 新建规则保存后，关闭的抽屉与内联证据卡缓存均标脏，重开抽屉重拉新证据', async () => {
+    vi.spyOn(api, 'stockAnalysisLevels').mockResolvedValue({ close: 1500, levels: {} } as never)
+    vi.spyOn(api, 'monitorRulesList').mockResolvedValue({ rules: [pointRule] } as never)
+    const saveSpy = vi.spyOn(api, 'monitorRuleSave').mockImplementation(async r => ({ ok: true, rule: r } as never))
+
+    let drawerPool = '抽屉新建前旧证据'
+    let drawerVer = 'rv:before-create'
+    const evidenceSpy = vi.spyOn(api, 'monitorEvidenceCard').mockImplementation(async () =>
+      makeCard(drawerPool, drawerVer))
+
+    function Bridge() {
+      const nav = useNavigate()
+      navTo = to => { void nav(to) }
+      return null
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={[DEEP_LINK]}>
+            <Bridge />
+            <EvidenceCardDrawerHost localStore={makeMemStore({ 'tf-ui-v9-evidence-card': '1' })} />
+            <PriceAlertDialog symbol={SYM} name="贵州茅台" onClose={() => {}} initialCurrentPrice={1500} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await flush(8)
+    expect(evidenceSpy).toHaveBeenCalledTimes(1)
+    expect(host.textContent).toContain('抽屉新建前旧证据')
+
+    // 抽屉缓存保持驻留并关闭，同时预置内联证据卡缓存，二者此刻均未失效
+    await act(async () => { navTo!('/stock?evidence_card=1') })
+    await flush(3)
+    expect(host.querySelector('[data-testid="evidence-card-drawer"]')).toBeNull()
+    const drawerFound = client.getQueryCache().getAll().find(q => Array.isArray(q.queryKey) && q.queryKey[0] === 'evidence-drawer')
+    expect(drawerFound).toBeTruthy()
+    const drawerKey = drawerFound!.queryKey
+    client.setQueryData(INLINE_KEY, makeCard('内联新建前旧证据', 'rv:inline-before-create'))
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(false)
+    expect(client.getQueryState(INLINE_KEY)?.isInvalidated).toBe(false)
+
+    // 默认即「新建提醒」tab：填目标价 1700（高于现价 1500 避免 alreadyReached，且不同于已有 1600 避免 duplicate）
+    const targetInput = host.querySelector('input[type="number"]') as HTMLInputElement
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+    act(() => {
+      setter.call(targetInput, '1700')
+      targetInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const createBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === '创建提醒') as HTMLButtonElement
+    expect(createBtn).toBeTruthy()
+    expect(createBtn.disabled).toBe(false)
+
+    drawerPool = '新建规则后抽屉新证据'
+    drawerVer = 'rv:created'
+    const callsBeforeCreate = evidenceSpy.mock.calls.length
+    await act(async () => { createBtn.click() })
+    await flush(8)
+
+    expect(saveSpy).toHaveBeenCalledTimes(1)
+    expect(saveSpy.mock.calls[0]![0]).toMatchObject({
+      type: 'price', scope: 'symbols', symbols: [SYM],
+      conditions: [{ field: 'close', op: '>=', value: 1700 }],
+    })
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(true)
+    expect(client.getQueryState(INLINE_KEY)?.isInvalidated).toBe(true)
+    expect(evidenceSpy.mock.calls.length).toBe(callsBeforeCreate) // 新建段：抽屉关闭态 0 后台重拉
+
+    // staleTime 内重开抽屉立即重拉新证据，不再显示旧证据
+    const callsBeforeReopen = evidenceSpy.mock.calls.length
+    await act(async () => { navTo!(DEEP_LINK) })
+    await flush(8)
+    expect(evidenceSpy.mock.calls.length).toBe(callsBeforeReopen + 1)
+    expect(host.textContent).toContain('新建规则后抽屉新证据')
+    expect(host.textContent).toContain('rv:created')
+    expect(host.textContent).not.toContain('抽屉新建前旧证据')
     expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'error')
   })
 })
