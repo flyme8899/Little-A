@@ -61,9 +61,10 @@ EXPECTED_15_TRIGGERS = {
     "trg_event_records_insert_guard",
 }
 
-# sys.addaudithook 进程级断网：阻断一切 DNS 与非回环 socket 连接/发送/urllib（仅放行 asyncio 事件循环 127.0.0.1 自管道 IPC）
+# sys.addaudithook 不可卸载，因此用作用域开关保证钩子仅在本测试模块用例执行期间 enforce=True，
+# 退出或异常时经 fixture finally 立即复位 False，绝不污染同进程后续其他测试文件。
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
-_NET_GUARD = {"enforce": True, "attempts": 0, "loopback_ipc": 0}
+_NET_GUARD = {"enforce": False, "attempts": 0, "loopback_ipc": 0}
 
 
 def _net_hook(event, args):
@@ -87,6 +88,15 @@ _HOOK_FLAG = "_item172_ea_net_hook"
 if not getattr(sys, _HOOK_FLAG, False):
     sys.addaudithook(_net_hook)
     setattr(sys, _HOOK_FLAG, True)
+
+
+@pytest.fixture(autouse=True)
+def _scoped_offline_network_guard():
+    _NET_GUARD["enforce"] = True
+    try:
+        yield
+    finally:
+        _NET_GUARD["enforce"] = False
 
 
 def ev(event_id: str, root: str, rev: int = 1, sup=None, *, as_of="2026-12-28", pub="2026-12-28T15:00:00+08:00",
