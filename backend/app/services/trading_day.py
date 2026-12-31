@@ -28,7 +28,8 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, time as dt_time
+from datetime import datetime
+from datetime import time as dt_time
 
 from app.market_time import CN_TZ, cn_now
 from app.services.cn_trading_calendar import is_cn_trading_day_offline
@@ -78,8 +79,9 @@ def _probe_fuyao(now: datetime) -> bool | None:
         if not days:
             return None
         target = now.date()
-        # fuyao 固定窗口 [今日-1年, 今日]：窗口上/下界之外的日期不在列表里不等于休市。
-        if target < min(days) or target > max(days):
+        # fuyao 固定窗口 [今日-1年, 今日]；今日休市时 max(days) < 今日，上界须含今日。
+        upper = max(max(days), cn_now().date())
+        if target < min(days) or target > upper:
             return None
         return target in days
     except Exception:  # noqa: BLE001 — 探针失败按未知处理, 不上抛
@@ -118,17 +120,19 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
     线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
-    query_date = now.astimezone(CN_TZ).date() if now.tzinfo is not None else now.date()
+    local_now = now.astimezone(CN_TZ) if now.tzinfo is not None else now
+    query_date = local_now.date()
     if query_date.weekday() >= 5:
         return False
 
-    today = cn_now().astimezone(CN_TZ).date()
+    today_now = cn_now()
+    today = today_now.astimezone(CN_TZ).date() if today_now.tzinfo is not None else today_now.date()
     if query_date != today:
         # 非今日查询走纯日期日历：不读写今日探针缓存，也不拿当前 tickflow 快照戳推断非今日。
         offline = is_cn_trading_day_offline(query_date)
         if offline is not None:
             return offline
-        return _probe_fuyao(now)
+        return _probe_fuyao(local_now)
 
     with _CACHE_LOCK:
         # 「未知」(None) 也是一个结论, 同样按 TTL 缓存 —— 它正是 _TTL_UNKNOWN_S 要
@@ -140,9 +144,9 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
         ):
             return _CACHE.verdict
 
-    verdict = _probe_fuyao(now)
+    verdict = _probe_fuyao(local_now)
     if verdict is None:
-        verdict = _probe_tickflow(now)
+        verdict = _probe_tickflow(local_now)
     if verdict is None:
         verdict = is_cn_trading_day_offline(query_date)
 

@@ -68,7 +68,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 import httpx
 
 from app.config import settings
-from app.market_time import CN_TZ
+from app.market_time import CN_TZ, cn_now
 from app.news.collectors import Item, parse_time
 from app.news.config import vision_api_key, vision_base_url, vision_generation, vision_model
 from app.news.extract import StructuredStock
@@ -443,14 +443,17 @@ def etf_wait_seconds(now: datetime, *, pending: bool) -> int:
 
 
 def day_was_trading(day: date) -> bool | None:
-    """周末与官方离线休市日直接否。其余工作日问富尧日历，不问行情探针，避免改写探针缓存。"""
+    """周末与官方离线休市日直接否；工作日先问富尧，未知(None)时回退官方离线表。"""
     from app.services.cn_trading_calendar import is_cn_trading_day_offline
 
     if day.weekday() >= 5:
         return False
     if is_cn_trading_day_offline(day) is False:
         return False
-    return _fuyao_contains(day)
+    flag = _fuyao_contains(day)
+    if flag is not None:
+        return flag
+    return is_cn_trading_day_offline(day)
 
 
 def expects_publication(now: datetime, today_trading: bool | None) -> bool:
@@ -516,7 +519,8 @@ def _fuyao_contains(day: date) -> bool | None:
         days = provider.trading_days()
         if not days:
             return None
-        if day < min(days) or day > max(days):
+        upper = max(max(days), cn_now().date())
+        if day < min(days) or day > upper:
             return None
         return day in days
     except Exception:  # noqa: BLE001 — 日历失败按未知，不挡住别的资讯源

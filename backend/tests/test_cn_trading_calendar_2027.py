@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from datetime import time as dt_time
 from types import SimpleNamespace
 
@@ -332,3 +332,82 @@ def test_etf_flow_fuyao_window_end_does_not_false_close_future_weekdays(monkeypa
     assert etf_flow._fuyao_contains(date(2026, 12, 28)) is False
     assert etf_flow.next_business_day(date(2026, 12, 31)) == date(2027, 1, 4)
     assert etf_flow.next_business_day(date(2027, 2, 4)) == date(2027, 2, 15)
+
+
+# ── R2（Grok R1 2P1+2P2+1P3）专项回归 ───────────────────────────────────
+
+
+def test_r2_p1_1_next_prev_fail_closed_on_first_unknown():
+    assert next_cn_trading_day_offline(date(2025, 12, 29)) is None
+    assert next_cn_trading_day_offline(date(2025, 12, 31)) == date(2026, 1, 5)
+    assert prev_cn_trading_day_offline(date(2028, 1, 5)) is None
+    assert prev_cn_trading_day_offline(date(2028, 1, 1)) == date(2027, 12, 31)
+
+
+def test_r2_p1_2_probe_fuyao_today_holiday_upper_extends_to_today(monkeypatch):
+    # 模拟今日 2027-01-01 元旦休市：fuyao 列表最后一天 max(days)=2026-12-31 < 今日
+    _set_fuyao(monkeypatch, {date(2026, 12, 30), date(2026, 12, 31)})
+    monkeypatch.setattr(
+        trading_day, "cn_now", lambda: datetime(2027, 1, 1, 10, 0, tzinfo=CN)
+    )
+    monkeypatch.setattr(
+        trading_day,
+        "_probe_tickflow",
+        lambda now: (_ for _ in ()).throw(AssertionError("fuyao 今日休市已明确，不应再打 tickflow")),
+    )
+    assert trading_day._probe_fuyao(datetime(2027, 1, 1, 10, 0, tzinfo=CN)) is False
+    assert trading_day.is_trading_day() is False
+
+
+def test_r2_p1_2_probe_fuyao_outside_offline_coverage_today_holiday(monkeypatch):
+    # 2028 窗外节假日：fuyao max(days)=2027-12-31，今日 2028-01-03 仍应按今日休市判 False；未来 01-04 为 None
+    _set_fuyao(monkeypatch, {date(2027, 12, 30), date(2027, 12, 31)})
+    monkeypatch.setattr(
+        trading_day, "cn_now", lambda: datetime(2028, 1, 3, 10, 0, tzinfo=CN)
+    )
+    assert trading_day._probe_fuyao(datetime(2028, 1, 3, 10, 0, tzinfo=CN)) is False
+    assert trading_day.is_trading_day() is False
+    assert trading_day._probe_fuyao(datetime(2028, 1, 4, 10, 0, tzinfo=CN)) is None
+
+
+def test_r2_p1_2_fuyao_contains_upper_extends_to_today_holiday(monkeypatch):
+    _set_fuyao(monkeypatch, {date(2026, 12, 30), date(2026, 12, 31)})
+    monkeypatch.setattr(etf_flow, "cn_now", lambda: datetime(2027, 1, 1, 8, 30, tzinfo=CN))
+    assert etf_flow._fuyao_contains(date(2027, 1, 1)) is False
+    assert etf_flow._fuyao_contains(date(2027, 1, 4)) is None
+
+
+def test_r2_p2_1_day_was_trading_offline_fallback_and_check_morning(monkeypatch):
+    # 离线 2027-01-01 08:30：昨日 2026-12-31 应判 True，昨日休市检查 is_check_morning 正常放行
+    _offline_only(monkeypatch, date(2027, 1, 1), dt_time(8, 30))
+    yesterday = etf_flow.day_was_trading(date(2026, 12, 31))
+    today_flag = etf_flow.day_was_trading(date(2027, 1, 1))
+    assert yesterday is True
+    assert today_flag is False
+    assert etf_flow.is_check_morning(
+        datetime(2027, 1, 1, 8, 30, tzinfo=CN), today_flag, yesterday
+    ) is True
+
+
+def test_r2_p3_1_is_trading_day_normalizes_utc_to_cn_before_probes(monkeypatch):
+    # UTC 2026-12-31 16:30 = 北京 2027-01-01 00:30（元旦休市，而非 2026-12-31 交易日）
+    monkeypatch.setattr(
+        trading_day, "cn_now", lambda: datetime(2027, 1, 1, 0, 30, tzinfo=CN)
+    )
+    _set_fuyao(monkeypatch, {date(2026, 12, 30), date(2026, 12, 31)})
+    utc_instant = datetime(2026, 12, 31, 16, 30, tzinfo=UTC)
+    assert trading_day.is_trading_day(utc_instant) is False
+
+    seen = []
+
+    def spy_tickflow(now):
+        seen.append(now)
+        return True
+
+    trading_day.reset_cache()
+    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: None)
+    monkeypatch.setattr(trading_day, "_probe_tickflow", spy_tickflow)
+    assert trading_day.is_trading_day(utc_instant) is True
+    assert len(seen) == 1
+    assert seen[0].utcoffset() == timedelta(hours=8)
+    assert seen[0].date() == date(2027, 1, 1)

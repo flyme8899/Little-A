@@ -66,20 +66,24 @@ def is_cn_trading_day_offline(d: date) -> bool | None:
 
 
 def next_cn_trading_day_offline(d: date) -> date | None:
-    """严格晚于 ``d`` 的首个离线已知交易日；跨出覆盖范围仍无则返回 None。"""
+    """严格晚于 ``d`` 的首个离线交易日；先遇窗外未知(None)立即 fail-closed 返回 None。"""
     cur = d + timedelta(days=1)
-    while cur <= COVERAGE_END:
-        if is_cn_trading_day_offline(cur) is True:
+    while True:
+        verdict = is_cn_trading_day_offline(cur)
+        if verdict is None:
+            return None
+        if verdict:
             return cur
         cur += timedelta(days=1)
-    return None
 
 
 def prev_cn_trading_day_offline(d: date) -> date | None:
-    """严格早于 ``d`` 的首个离线已知交易日；跨出覆盖范围仍无则返回 None。"""
+    """严格早于 ``d`` 的首个离线交易日；先遇窗外未知(None)立即 fail-closed 返回 None。"""
     cur = d - timedelta(days=1)
-    while cur >= COVERAGE_START:
-        if is_cn_trading_day_offline(cur) is True:
+    while True:
+        verdict = is_cn_trading_day_offline(cur)
+        if verdict is None:
+            return None
+        if verdict:
             return cur
         cur -= timedelta(days=1)
-    return None
