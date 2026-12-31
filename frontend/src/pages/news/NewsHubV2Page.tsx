@@ -8,6 +8,7 @@ import {
   evaluateFreshness,
   formatApiErrorZh,
   getDegradedStateCopy,
+  resolveGlobalQuotaUsed,
 } from '@/lib/newsHubV2Utils'
 import { FreshnessMetaFooter } from '@/components/newsHubV2/FreshnessMetaFooter'
 import { MacroAndCalendarStrip } from '@/components/newsHubV2/MacroAndCalendarStrip'
@@ -56,6 +57,8 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
   const healthInFlightRef = useRef<Promise<HealthResponse> | null>(null)
   const mountedRef = useRef(true)
   const quotesCtrlRef = useRef<AbortController | null>(null)
+  const quotesManualInFlightRef = useRef(false)
+  const lastQuotesManualAtRef = useRef(0)
   const tabRefs = useRef<Record<NewsHubV2Tab, HTMLButtonElement | null>>({
     flash: null,
     calendar: null,
@@ -68,6 +71,8 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
     return () => {
       mountedRef.current = false
       quotesCtrlRef.current?.abort()
+      quotesCtrlRef.current = null
+      quotesManualInFlightRef.current = false
     }
   }, [])
 
@@ -96,7 +101,16 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
   }, [])
 
   const fetchQuotes = useCallback((refresh: boolean) => {
-    quotesCtrlRef.current?.abort()
+    if (refresh) {
+      if (quotesManualInFlightRef.current) return
+      if (Date.now() - lastQuotesManualAtRef.current < 60_000) return
+      quotesManualInFlightRef.current = true
+      lastQuotesManualAtRef.current = Date.now()
+    }
+    if (quotesCtrlRef.current && !quotesCtrlRef.current.signal.aborted) {
+      if (refresh || !quotesManualInFlightRef.current) quotesCtrlRef.current.abort()
+      else return
+    }
     const ctrl = new AbortController()
     quotesCtrlRef.current = ctrl
     setQuotesLoading(true)
@@ -105,12 +119,16 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
         if (ctrl.signal.aborted || !mountedRef.current) return
         setQuotesData(res)
         setQuotesError(null)
-        setQuotesLoading(false)
       })
       .catch(err => {
         if (ctrl.signal.aborted || !mountedRef.current) return
         setQuotesError(formatApiErrorZh(err))
-        setQuotesLoading(false)
+      })
+      .finally(() => {
+        if (quotesCtrlRef.current === ctrl) {
+          quotesManualInFlightRef.current = false
+          if (mountedRef.current) setQuotesLoading(false)
+        }
       })
   }, [])
 
@@ -118,12 +136,13 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
     void loadHealth()
   }, [loadHealth])
 
+  const backendDisabled = Boolean(healthData && (healthData.enabled === false || healthData.status === 'disabled'))
+  const backendReady = healthData !== null && !backendDisabled
+
   useEffect(() => {
+    if (!backendReady) return
     fetchQuotes(false)
-    return () => {
-      quotesCtrlRef.current?.abort()
-    }
-  }, [fetchQuotes])
+  }, [backendReady, fetchQuotes])
 
   const activateTab = (key: NewsHubV2Tab) => {
     const next = new URLSearchParams(searchParams)
@@ -152,7 +171,6 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
     void loadHealth()
   }
 
-  const backendDisabled = Boolean(healthData && (healthData.enabled === false || healthData.status === 'disabled'))
   const disabledCopy = getDegradedStateCopy('STATE_BACKEND_DISABLED')
   const healthFresh = evaluateFreshness({
     freshness_status: healthData?.freshness_status,
@@ -161,9 +179,19 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
     pub_time: healthData?.pub_time,
     refresh_error: healthData?.refresh_error,
   })
-  const quotaUsed = healthData?.quota?.used_today
+  const quotaUsed = resolveGlobalQuotaUsed(healthData?.quota?.used_today)
   const quotaLimit = healthData?.quota?.daily_limit
-  const quotaText = quotaUsed !== undefined && quotaLimit !== undefined ? `${quotaUsed}/${quotaLimit}` : '未知'
+  const limitText = quotaLimit !== undefined && Number.isFinite(quotaLimit) ? String(quotaLimit) : '未知'
+  const quotaText = `${quotaUsed} / ${limitText}`
+  const nextRetryAt = healthData?.circuit?.next_retry_at ?? healthData?.next_retry_at ?? null
+  const healthAgeSeconds = healthData
+    ? evaluateFreshness({
+      freshness_status: healthData.freshness_status === 'circuit_open' ? null : healthData.freshness_status,
+      fetched_at_cst: healthData.fetched_at_cst,
+      last_success_at: healthData.last_success_at,
+      pub_time: healthData.pub_time,
+    }).ageSeconds
+    : null
   const healthBadgeText = healthFresh.level === 'unknown'
     ? `○ 未知 · 额度 ${quotaText}`
     : `${healthFresh.icon} ${healthFresh.label} · 额度 ${quotaText}`
@@ -190,7 +218,7 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
               >
                 {healthBadgeText}
               </button>
-              {activeTab === 'calendar' && !backendDisabled ? (
+              {activeTab === 'calendar' && backendReady ? (
                 <button
                   type="button"
                   disabled={calendarHistorical}
@@ -244,15 +272,42 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
             <h2 className="text-base font-semibold text-foreground">{disabledCopy.title}</h2>
             <p className="mt-2 text-secondary">{disabledCopy.description}</p>
             <p className="mt-2 text-xs text-muted">
-              当前健康状态：{cleanUnknownText(healthData?.freshness_status)}；后端开关恢复前本页不会挂载各栏目面板，也不会自动重试。
+              当前健康状态：{cleanUnknownText(healthData?.freshness_label || healthFresh.label)}；后端开关恢复前本页不会挂载各栏目面板，也不会自动重试。
             </p>
-            <Link
-              to="/hot-events"
-              className="mt-4 inline-block rounded-btn border border-accent/40 bg-accent/10 px-4 py-2 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
-            >
-              返回热门事件
-            </Link>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <Link
+                to="/hot-events"
+                className="inline-block rounded-btn border border-accent/40 bg-accent/10 px-4 py-2 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                返回热门事件
+              </Link>
+              <button
+                type="button"
+                onClick={openHealthDrawer}
+                className="rounded-btn border border-border bg-base px-3 py-2 text-xs text-foreground hover:bg-elevated focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                查看状态与配额
+              </button>
+            </div>
           </section>
+        ) : !backendReady ? (
+          healthError ? (
+            <div role="alert" className="rounded-btn border border-rose-300 bg-rose-50/40 p-4 text-sm text-rose-700">
+              <p>工作台状态检查未完成：{cleanUnknownText(healthError)}</p>
+              <button
+                type="button"
+                disabled={healthLoading}
+                onClick={() => { void loadHealth().catch(() => {}) }}
+                className="mt-3 rounded-btn border border-border bg-base px-3 py-1.5 text-xs text-foreground disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                重试检查状态
+              </button>
+            </div>
+          ) : (
+            <div role="status" className="rounded-btn border border-border bg-elevated/40 p-5 text-sm text-secondary">
+              正在检查工作台后端状态…
+            </div>
+          )
         ) : (
           <>
             <MacroAndCalendarStrip
@@ -302,12 +357,18 @@ function NewsHubV2Workspace({ flag }: { flag: FlagValue }) {
               className="min-w-0 focus-visible:ring-2 focus-visible:ring-accent"
             >
               {activeTab === 'flash' ? (
-                <FlashClusterPanel onOpenHealth={openHealthDrawer} />
+                <FlashClusterPanel
+                  onOpenHealth={openHealthDrawer}
+                  nextRetryAt={nextRetryAt}
+                  healthAgeSeconds={healthAgeSeconds}
+                />
               ) : activeTab === 'calendar' ? (
                 <CalendarReplayPanel
                   onOpenHealth={openHealthDrawer}
                   onHistoricalChange={setCalendarHistorical}
                   refreshNonce={calendarRefreshNonce}
+                  nextRetryAt={nextRetryAt}
+                  healthAgeSeconds={healthAgeSeconds}
                 />
               ) : activeTab === 'evidence' ? (
                 <EvidenceHubPanel />

@@ -15,6 +15,7 @@ import {
   formatApiErrorZh,
   formatTimestamp,
   getDegradedStateCopy,
+  resolveGlobalQuotaUsed,
 } from '@/lib/newsHubV2Utils'
 import { FreshnessMetaFooter } from './FreshnessMetaFooter'
 
@@ -65,6 +66,11 @@ export function MacroAndCalendarStrip({
   const cacheRef = useRef<Map<string, KlineResponse>>(new Map())
   const lastManualRefreshRef = useRef<Record<string, number>>({})
   const inFlightRefreshRef = useRef(false)
+  const manualQuoteLockRef = useRef({ inFlight: false, lastAt: 0 })
+
+  useEffect(() => {
+    if (!quotesLoading) manualQuoteLockRef.current.inFlight = false
+  }, [quotesLoading])
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -139,6 +145,16 @@ export function MacroAndCalendarStrip({
     requestKline(code, false)
   }
 
+  const handleManualQuoteRefresh = () => {
+    const now = Date.now()
+    if (quotesLoading || manualQuoteLockRef.current.inFlight || now - manualQuoteLockRef.current.lastAt < MANUAL_KLINE_COOLDOWN_MS) {
+      return
+    }
+    manualQuoteLockRef.current.inFlight = true
+    manualQuoteLockRef.current.lastAt = now
+    onRefreshQuotes()
+  }
+
   const handleManualRefreshKline = () => {
     if (!activeCode) return
     const now = Date.now()
@@ -164,7 +180,9 @@ export function MacroAndCalendarStrip({
   const itemByCode = new Map((quotes?.items ?? []).map(item => [item.code, item]))
   const missingCodes = quotes?.missing_codes ?? []
   const quota = health?.quota
-  const remainingQuota = quota ? Math.max(0, quota.daily_limit - quota.used_today) : null
+  const quotaDailyLimit = quota && Number.isFinite(quota.daily_limit) ? quota.daily_limit : null
+  const remainingQuota = quotaDailyLimit !== null ? Math.max(0, quotaDailyLimit - resolveGlobalQuotaUsed(quota?.used_today)) : null
+  const refreshErrorCodes = quotes?.refresh_errors ? Object.keys(quotes.refresh_errors) : []
 
   const shownKline = activeCode && klineData && klineData.code === activeCode ? klineData : null
   const klineEmpty = Boolean(
@@ -177,6 +195,9 @@ export function MacroAndCalendarStrip({
     ),
   )
   const klineCopy = getDegradedStateCopy('STATE_KLINE_EMPTY_24H')
+  const klineRefreshError = Boolean(
+    shownKline && typeof shownKline.refresh_error === 'string' && shownKline.refresh_error.trim() !== '',
+  )
   const sortedBars = shownKline && shownKline.bars
     ? shownKline.bars.slice().sort((a, b) => a.time - b.time)
     : []
@@ -245,6 +266,11 @@ export function MacroAndCalendarStrip({
               <p role="status" className="mb-2 text-xs text-muted">正在读取宏观行情缓存…</p>
             ) : null}
             {quotesError ? <p role="alert" className="mb-2 text-xs text-rose-600">{quotesError}</p> : null}
+            {refreshErrorCodes.length > 0 ? (
+              <p role="status" className="mb-2 rounded border border-amber-300/60 bg-amber-50/30 px-2 py-1.5 text-xs text-amber-700">
+                部分宏观品种刷新未完成（展示本地缓存快照）：{refreshErrorCodes.map(code => cleanUnknownText(code)).join('、')}
+              </p>
+            ) : null}
             <div className="space-y-3">
               {QUOTE_GROUPS.map(group => (
                 <div key={group.label}>
@@ -299,8 +325,9 @@ export function MacroAndCalendarStrip({
               </div>
               <button
                 type="button"
-                onClick={onRefreshQuotes}
-                className="shrink-0 rounded-btn border border-border bg-base px-3 py-1.5 text-xs text-foreground hover:bg-elevated focus-visible:ring-2 focus-visible:ring-accent"
+                onClick={handleManualQuoteRefresh}
+                disabled={quotesLoading}
+                className="shrink-0 rounded-btn border border-border bg-base px-3 py-1.5 text-xs text-foreground hover:bg-elevated disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent"
               >
                 刷新宏观行情（计入额度）
               </button>
@@ -364,6 +391,12 @@ export function MacroAndCalendarStrip({
             {cooldownNote ? ` · ${cooldownNote}` : ''}
           </p>
 
+          {klineRefreshError ? (
+            <p role="status" className="mt-2 rounded border border-amber-300/60 bg-amber-50/30 px-2 py-1.5 text-xs text-amber-700">
+              微图刷新异常（已降级展示本地缓存）：数据源返回错误标记，详情请查看状态与配额
+            </p>
+          ) : null}
+
           {klineLoading && !shownKline ? (
             <p role="status" className="mt-2 text-xs text-muted">正在读取微图缓存…</p>
           ) : null}
@@ -424,6 +457,7 @@ export function MacroAndCalendarStrip({
                 fetchedAtCst={shownKline.fetched_at_cst}
                 lastSuccessAt={shownKline.last_success_at}
                 freshnessStatus={shownKline.freshness_status}
+                refreshError={shownKline.refresh_error ?? null}
               />
             </div>
           ) : null}

@@ -31,11 +31,11 @@ export interface HealthResponse extends NewsHubV2BaseResponse {
     max_daily_calls?: number
     tool_bucket_limits?: Record<string, number>
     session_daily_limit?: number
-    min_interval_seconds?: number
-    cache_ttl_seconds?: number
+    min_interval_seconds?: Record<string, number>
+    cache_ttl_seconds?: Record<string, number>
     max_concurrency?: number
     timeout_seconds?: number
-    used_today: number
+    used_today: number | Record<string, Record<string, number>> | null
   }
   circuit?: {
     is_open: boolean
@@ -192,7 +192,7 @@ export interface KlineBar {
 
 export interface KlineResponse extends NewsHubV2BaseResponse {
   code: string
-  anchor?: string | null
+  anchor?: number | null
   count?: number
   bars: KlineBar[]
   status_marker?: 'UNFETCHED' | 'OUT_OF_24H_WINDOW_OR_EMPTY' | 'OK' | string
@@ -291,14 +291,14 @@ export const newsHubV2Api = {
   kline(opts: {
     code: string
     count?: number
-    anchorTime?: string
+    anchorTime?: number
     refresh?: boolean
     signal?: AbortSignal
   }): Promise<KlineResponse> {
     const params = new URLSearchParams()
     params.set('code', opts.code)
     params.set('count', String(opts.count ?? 100))
-    if (opts.anchorTime) params.set('anchor_time', opts.anchorTime)
+    if (opts.anchorTime != null) params.set('anchor_time', String(opts.anchorTime))
     params.set('refresh', String(opts.refresh ?? false))
     return request<KlineResponse>(`/api/news-hub-v2/kline?${params.toString()}`, {
       signal: opts.signal,

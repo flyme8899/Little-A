@@ -14,6 +14,8 @@ import {
   getDegradedStateCopy,
   guardHistoricalEntry,
   resolveBrowseUpdate,
+  resolveGlobalQuotaUsed,
+  resolveToolQuotaUsed,
   summarizeHolidays,
 } from './newsHubV2Utils'
 
@@ -76,6 +78,27 @@ describe('newsHubV2Utils formatting and freshness', () => {
       nowMs: Date.parse('2026-12-31T04:00:00Z'),
     })
     expect(f.level).toBe('stale_cache')
+  })
+})
+
+describe('quota usage helpers for nested backend contract', () => {
+  it('resolveGlobalQuotaUsed handles nested dict, legacy number and malformed values', () => {
+    const nested = { global: { global: 12 }, tool: { get_quote: 8, list_calendar: 2 }, session: { api: 12 } }
+    expect(resolveGlobalQuotaUsed(nested)).toBe(12)
+    expect(resolveGlobalQuotaUsed(7)).toBe(7)
+    for (const bad of [{}, null, undefined, NaN, -1, '', '12', [], { global: { global: 'bad' } }, { global: null }, { global: { global: -2 } }]) {
+      expect(resolveGlobalQuotaUsed(bad)).toBe(0)
+    }
+  })
+
+  it('resolveToolQuotaUsed resolves tool bucket or 0 fallback', () => {
+    const nested = { global: { global: 12 }, tool: { get_quote: 8, list_calendar: 2 } }
+    expect(resolveToolQuotaUsed(nested, 'get_quote')).toBe(8)
+    expect(resolveToolQuotaUsed(nested, 'list_calendar')).toBe(2)
+    for (const bad of [{}, null, undefined, NaN, 12, 'x', { tool: [] }, { tool: { get_quote: 'bad' } }, { tool: { get_quote: -1 } }]) {
+      expect(resolveToolQuotaUsed(bad, 'missing_or_bad')).toBe(0)
+    }
+    expect(resolveToolQuotaUsed(nested, 'missing_bucket')).toBe(0)
   })
 })
 

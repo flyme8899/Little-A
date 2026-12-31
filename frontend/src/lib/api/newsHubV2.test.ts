@@ -95,6 +95,13 @@ describe('newsHubV2Api', () => {
     expect(init?.quiet).toBe(true)
   })
 
+  it('kline accepts numeric anchorTime and passes anchor_time', async () => {
+    await newsHubV2Api.kline({ code: 'XAUUSD', anchorTime: 1798584600, refresh: false })
+    const p = new URL(requestMock.mock.calls[0][0], 'http://localhost').searchParams
+    expect(p.get('anchor_time')).toBe('1798584600')
+    expect(p.get('refresh')).toBe('false')
+  })
+
   it('search passes encoded keyword, scope, refresh', async () => {
     await newsHubV2Api.search({ keyword: '黄金', scope: 'all', refresh: false })
     const [url, init] = requestMock.mock.calls[0]

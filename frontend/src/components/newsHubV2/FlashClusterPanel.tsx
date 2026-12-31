@@ -25,6 +25,8 @@ export interface FlashClusterPanelProps {
   active?: boolean
   onOpenHealth?: () => void
   onBackendDisabled?: () => void
+  nextRetryAt?: string | null
+  healthAgeSeconds?: number | null
 }
 
 type ViewPayload =
@@ -59,9 +61,11 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [httpStatus, setHttpStatus] = useState<number | null>(null)
+  const [clusterUpstreamLoading, setClusterUpstreamLoading] = useState(false)
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
 
   const ctrlRef = useRef<AbortController | null>(null)
+  const clusterUpstreamInFlightRef = useRef(false)
   const loadSeqRef = useRef(0)
   const viewRef = useRef<ViewPayload | null>(null)
   const expandedKeysRef = useRef<Set<string>>(expandedKeys)
@@ -150,6 +154,60 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
     loadSeqRef.current += 1
   }, [])
 
+  const handleClusterNoCacheRefresh = async () => {
+    if (clusterUpstreamInFlightRef.current) return
+    clusterUpstreamInFlightRef.current = true
+    setClusterUpstreamLoading(true)
+    ctrlRef.current?.abort()
+    const ctrl = new AbortController()
+    ctrlRef.current = ctrl
+    const seq = ++loadSeqRef.current
+    setLoading(true)
+    setError(null)
+    setHttpStatus(null)
+
+    try {
+      const flashRes = await newsHubV2Api.flash({ limit: pageSize, refresh: true, signal: ctrl.signal })
+      if (ctrl.signal.aborted || seq !== loadSeqRef.current) return
+      if (flashRes.enabled === false || flashRes.status === 'disabled') {
+        setMeta(flashRes)
+        setLoading(false)
+        return
+      }
+
+      const res = await newsHubV2Api.clusters({ limit: pageSize, signal: ctrl.signal })
+      if (ctrl.signal.aborted || seq !== loadSeqRef.current) return
+      const nextItems = res.clusters ?? []
+      const current: ClusterItem[] = viewRef.current?.mode === 'cluster' ? viewRef.current.items : []
+      setMeta(res)
+      setHttpStatus(null)
+      setLoading(false)
+      if (typeof flashRes.refresh_error === 'string' && flashRes.refresh_error.trim() !== '') {
+        setError('上游快讯刷新返回异常标记，已降级展示最新本地缓存快照。')
+      }
+      const frozen = expandedKeysRef.current.size > 0
+      const payload: ViewPayload = { mode: 'cluster', items: nextItems }
+      const update = resolveBrowseUpdate(current, nextItems, frozen, getClusterStableKey)
+      if (update.pending && update.newCount > 0) {
+        setPending(payload)
+        setBufferCount(update.newCount)
+      } else {
+        if (!frozen || viewRef.current === null) commitView(payload)
+        setPending(null)
+        setBufferCount(0)
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted || seq !== loadSeqRef.current) return
+      setError(formatApiErrorZh(err))
+      const st = (err as { status?: unknown } | null)?.status
+      setHttpStatus(typeof st === 'number' && st > 0 ? st : null)
+      setLoading(false)
+    } finally {
+      clusterUpstreamInFlightRef.current = false
+      setClusterUpstreamLoading(false)
+    }
+  }
+
   const commitPending = () => {
     if (pending && pending.mode === viewMode) {
       commitView(pending)
@@ -162,7 +220,8 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
   const isBackendDisabled = Boolean(meta && (meta.enabled === false || meta.status === 'disabled'))
   const degradedCode = classifyPanelDegradedState(meta)
   const degradedCopy = degradedCode ? getDegradedStateCopy(degradedCode, {
-    nextRetryAt: (meta as ClustersResponse | null)?.pub_time ?? null,
+    nextRetryAt: props.nextRetryAt ?? null,
+    ageSeconds: props.healthAgeSeconds ?? null,
   }) : null
   const items = view && view.mode === viewMode ? view.items : []
   const sourceToCluster = (meta as ClustersResponse | null)?.source_to_cluster ?? {}
@@ -200,7 +259,7 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
               id="flash-page-size"
               value={pageSize}
               onChange={e => setPageSize(Number(e.target.value) as 50 | 100 | 200)}
-              className="rounded-btn border border-border bg-base px-2 py-1 text-sm tabular-nums focus-visible:ring-2 focus-visible:ring-accent"
+              className="rounded-btn border border-border bg-base px-2 py-1 text-base sm:text-sm tabular-nums focus-visible:ring-2 focus-visible:ring-accent"
             >
               <option value={50}>50</option>
               <option value={100}>100</option>
@@ -274,8 +333,12 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => load(true)}
-                className="rounded-btn border border-accent/40 bg-accent/10 px-3 py-1 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
+                disabled={loading || clusterUpstreamLoading}
+                onClick={() => {
+                  if (viewMode === 'cluster') void handleClusterNoCacheRefresh()
+                  else load(true)
+                }}
+                className="rounded-btn border border-accent/40 bg-accent/10 px-3 py-1 text-xs text-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent"
               >
                 {degradedCopy.actionLabel}
               </button>

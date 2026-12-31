@@ -10,12 +10,11 @@ import {
   safeHttpUrl,
 } from '@/lib/newsHubV2Utils'
 import { FreshnessMetaFooter } from './FreshnessMetaFooter'
+import { useAccessibleDialog } from './useAccessibleDialog'
 
 export interface OpinionSearchPanelProps {
   active?: boolean
 }
-
-const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 function ArticleDetailDialog({
   articleId,
@@ -26,95 +25,62 @@ function ArticleDetailDialog({
   onClose: () => void
   triggerRef: MutableRefObject<HTMLButtonElement | null>
 }) {
-  const [portalHost] = useState(() => document.createElement('div'))
-  const [hostReady, setHostReady] = useState(false)
-  const dialogRef = useRef<HTMLDivElement | null>(null)
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
+  const { dialogRef, portalHost } = useAccessibleDialog<HTMLDivElement>(true, onClose, { restoreFocusRef: triggerRef })
 
   const [data, setData] = useState<ArticleResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [manualArticleLoading, setManualArticleLoading] = useState(false)
 
-  useEffect(() => {
-    document.body.appendChild(portalHost)
-    const prevFocus = triggerRef.current ?? (document.activeElement as HTMLElement | null)
-    const inerted: HTMLElement[] = []
-    for (const el of Array.from(document.body.children)) {
-      if (el !== portalHost && el instanceof HTMLElement && !el.hasAttribute('inert')) {
-        el.setAttribute('inert', '')
-        inerted.push(el)
-      }
+  const articleCtrlRef = useRef<AbortController | null>(null)
+  const articleSeqRef = useRef(0)
+  const articleManualInFlightRef = useRef(false)
+
+  const loadArticle = useCallback((manualRefresh: boolean) => {
+    if (manualRefresh) {
+      if (articleManualInFlightRef.current) return
+      articleManualInFlightRef.current = true
+      setManualArticleLoading(true)
     }
-    setHostReady(true)
-    return () => {
-      for (const el of inerted) el.removeAttribute('inert')
-      if (portalHost.parentNode) portalHost.parentNode.removeChild(portalHost)
-      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) prevFocus.focus()
-    }
-  }, [portalHost, triggerRef])
-
-  useEffect(() => {
-    if (!hostReady) return
-    dialogRef.current?.focus()
-  }, [hostReady])
-
-  useEffect(() => {
-    if (!hostReady) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onCloseRef.current()
-        return
-      }
-      if (e.key === 'Tab' && dialogRef.current) {
-        const nodes = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
-          .filter(el => !el.hasAttribute('disabled'))
-        if (nodes.length === 0) {
-          e.preventDefault()
-          dialogRef.current.focus()
-          return
-        }
-        const first = nodes[0]
-        const last = nodes[nodes.length - 1]
-        const active = document.activeElement as HTMLElement | null
-        if (e.shiftKey && (active === first || active === dialogRef.current)) {
-          e.preventDefault()
-          last.focus()
-        } else if (!e.shiftKey && active === last) {
-          e.preventDefault()
-          first.focus()
-        }
-      }
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [hostReady])
-
-  useEffect(() => {
+    articleCtrlRef.current?.abort()
     const ctrl = new AbortController()
-    let cancelled = false
+    articleCtrlRef.current = ctrl
+    const seq = ++articleSeqRef.current
     setLoading(true)
     setError(null)
-    newsHubV2Api.article(articleId, { refresh: false, signal: ctrl.signal })
+    newsHubV2Api.article(articleId, { refresh: manualRefresh, signal: ctrl.signal })
       .then(res => {
-        if (cancelled || ctrl.signal.aborted) return
+        if (ctrl.signal.aborted || seq !== articleSeqRef.current) return
         setData(res)
         setError(null)
         setLoading(false)
       })
       .catch(err => {
-        if (cancelled || ctrl.signal.aborted) return
+        if (ctrl.signal.aborted || seq !== articleSeqRef.current) return
         setError(formatApiErrorZh(err))
         setLoading(false)
       })
-    return () => {
-      cancelled = true
-      ctrl.abort()
-    }
+      .finally(() => {
+        if (manualRefresh) {
+          articleManualInFlightRef.current = false
+          setManualArticleLoading(false)
+        }
+      })
   }, [articleId])
+
+  useEffect(() => {
+    loadArticle(false)
+    return () => {
+      articleCtrlRef.current?.abort()
+      articleCtrlRef.current = null
+      articleSeqRef.current += 1
+      articleManualInFlightRef.current = false
+    }
+  }, [loadArticle])
 
   const article = data?.article ?? null
   const isPlaceholder = Boolean(article && (article.quality_status === 'PLACEHOLDER_OR_EMPTY' || article.body_available === false))
+  const hasRefreshError = typeof data?.refresh_error === 'string' && data.refresh_error.trim() !== ''
   const placeholderCopy = getDegradedStateCopy('STATE_ARTICLE_PLACEHOLDER')
   const noCacheCopy = getDegradedStateCopy('STATE_NO_CACHE')
 
@@ -150,10 +116,24 @@ function ArticleDetailDialog({
           </div>
         ) : null}
 
+        {!loading && !error && hasRefreshError ? (
+          <p role="status" className="mt-3 rounded border border-amber-300/60 bg-amber-50/30 px-2 py-1.5 text-xs text-amber-700">
+            原文刷新返回异常标记，当前展示本地已有缓存内容。
+          </p>
+        ) : null}
+
         {!loading && !error && (data?.status === 'no_cache' || !article) ? (
           <div className="mt-3 rounded-btn border border-border bg-elevated/30 p-3 text-sm">
             <h3 className="font-medium text-foreground">{noCacheCopy.title}</h3>
             <p className="mt-1 text-xs text-secondary">{noCacheCopy.description}</p>
+            <button
+              type="button"
+              disabled={manualArticleLoading}
+              onClick={() => loadArticle(true)}
+              className="mt-3 rounded-btn border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs text-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              受控拉取原文（计入额度）
+            </button>
           </div>
         ) : null}
 
@@ -212,7 +192,7 @@ function ArticleDetailDialog({
     </div>
   )
 
-  return hostReady ? createPortal(content, portalHost) : null
+  return portalHost ? createPortal(content, portalHost) : null
 }
 
 export function OpinionSearchPanel(_props: OpinionSearchPanelProps = {}) {
@@ -304,7 +284,7 @@ export function OpinionSearchPanel(_props: OpinionSearchPanelProps = {}) {
               id="opinion-scope"
               value={scope}
               onChange={e => setScope(e.target.value as SearchScope)}
-              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-base sm:text-sm text-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
               <option value="all">全部</option>
               <option value="flash">快讯</option>
@@ -351,6 +331,9 @@ export function OpinionSearchPanel(_props: OpinionSearchPanelProps = {}) {
         <div className="rounded-btn border border-amber-300/60 bg-amber-50/30 p-3 text-sm">
           <h3 className="font-medium text-foreground">{circuitCopy.title}</h3>
           <p className="mt-1 text-xs text-secondary">{circuitCopy.description}</p>
+          {items.length === 0 ? (
+            <p className="mt-1 text-xs text-muted">熔断保护期间本地暂无检索缓存快照，不会自动发起联网重试。</p>
+          ) : null}
         </div>
       ) : null}
 
@@ -374,7 +357,7 @@ export function OpinionSearchPanel(_props: OpinionSearchPanelProps = {}) {
         <p className="text-xs text-amber-700">上游刷新未完全成功，以下保留已返回的本地检索快照供核对。</p>
       ) : null}
 
-      {!isDisabled && !isCircuit && items.length > 0 ? (
+      {!isDisabled && items.length > 0 ? (
         <div className="space-y-3">
           {items.map((item, idx) => {
             const isFlash = item.kind === 'flash'
@@ -391,16 +374,18 @@ export function OpinionSearchPanel(_props: OpinionSearchPanelProps = {}) {
                 ) : (
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="min-w-0 break-words text-sm font-medium text-foreground">{cleanUnknownText(item.title)}</h3>
-                    <button
-                      type="button"
-                      onClick={e => {
-                        triggerRef.current = e.currentTarget
-                        setSelectedArticleId(String(item.id ?? ''))
-                      }}
-                      className="shrink-0 rounded-btn border border-accent/30 bg-accent/10 px-2.5 py-1 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
-                    >
-                      查看详情
-                    </button>
+                    {item.id != null && String(item.id).trim() !== '' ? (
+                      <button
+                        type="button"
+                        onClick={e => {
+                          triggerRef.current = e.currentTarget
+                          setSelectedArticleId(String(item.id))
+                        }}
+                        className="shrink-0 rounded-btn border border-accent/30 bg-accent/10 px-2.5 py-1 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        查看详情
+                      </button>
+                    ) : null}
                   </div>
                 )}
                 <FreshnessMetaFooter

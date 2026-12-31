@@ -57,6 +57,27 @@ export function formatTimestamp(value: string | number | null | undefined): stri
   return formatLocalDate(new Date(ts))
 }
 
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+export function resolveGlobalQuotaUsed(usedToday: unknown): number {
+  if (isNonNegativeFiniteNumber(usedToday)) return usedToday
+  if (!usedToday || typeof usedToday !== 'object' || Array.isArray(usedToday)) return 0
+  const globalBucket = (usedToday as Record<string, unknown>).global
+  if (!globalBucket || typeof globalBucket !== 'object' || Array.isArray(globalBucket)) return 0
+  const value = (globalBucket as Record<string, unknown>).global
+  return isNonNegativeFiniteNumber(value) ? value : 0
+}
+
+export function resolveToolQuotaUsed(usedToday: unknown, bucket: string): number {
+  if (!usedToday || typeof usedToday !== 'object' || Array.isArray(usedToday)) return 0
+  const toolBucket = (usedToday as Record<string, unknown>).tool
+  if (!toolBucket || typeof toolBucket !== 'object' || Array.isArray(toolBucket)) return 0
+  const value = (toolBucket as Record<string, unknown>)[bucket]
+  return isNonNegativeFiniteNumber(value) ? value : 0
+}
+
 export function cleanUnknownText(text: unknown): string {
   if (text === null || text === undefined) return '未知'
   const cleaned = String(text).replace(/\bunknown\b/gi, '未知').trim()

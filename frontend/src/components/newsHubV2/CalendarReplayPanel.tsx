@@ -18,6 +18,8 @@ export interface CalendarReplayPanelProps {
   onOpenHealth?: () => void
   onHistoricalChange?: (isHistorical: boolean) => void
   refreshNonce?: number
+  nextRetryAt?: string | null
+  healthAgeSeconds?: number | null
 }
 
 interface ReplayParams {
@@ -25,7 +27,7 @@ interface ReplayParams {
   revisionId?: number
 }
 
-export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshNonce }: CalendarReplayPanelProps) {
+export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshNonce, nextRetryAt = null, healthAgeSeconds = null }: CalendarReplayPanelProps) {
   const [data, setData] = useState<CalendarResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -133,45 +135,46 @@ export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshN
     })
     : null
   const degradedCode = classifyPanelDegradedState(data)
-  const degradedCopy = degradedCode ? getDegradedStateCopy(degradedCode) : null
+  const degradedCopy = degradedCode ? getDegradedStateCopy(degradedCode, {
+    nextRetryAt: nextRetryAt ?? null,
+    ageSeconds: healthAgeSeconds ?? null,
+  }) : null
   const holidays = summarizeHolidays(data?.exchange_holidays)
-  const filteredEntries = filterCalendarEntries(data?.entries ?? [], { minStar, status: statusFilter, keyword })
   const cutoffIso = isHistorical ? (data?.as_of_cst ?? replayParams.asOfCst ?? null) : null
   const revFilterRaw = isHistorical ? data?.revision_id_filter : null
   const revFilterNum = revFilterRaw !== null && revFilterRaw !== undefined && revFilterRaw !== '' && Number.isFinite(Number(revFilterRaw))
     ? Number(revFilterRaw)
     : null
+  const maskedEntries = (data?.entries ?? []).map(e => guardHistoricalEntry(e, cutoffIso, revFilterNum))
+  const filteredEntries = filterCalendarEntries(maskedEntries, { minStar, status: statusFilter, keyword })
 
   const renderValue = (val: string | null | undefined, pendingText: string) =>
     val && val.trim() !== '' ? cleanUnknownText(val) : pendingText
 
-  const renderRow = (raw: CalendarEntry) => {
-    const guarded = guardHistoricalEntry(raw, cutoffIso, revFilterNum)
-    const actualHidden = raw.actual != null && String(raw.actual).trim() !== '' && (guarded.actual == null || String(guarded.actual).trim() === '')
-    const revisedHidden = raw.revised != null && String(raw.revised).trim() !== '' && (guarded.revised == null || String(guarded.revised).trim() === '')
-    const star = Number(raw.star) || 0
+  const renderRow = (entry: CalendarEntry) => {
+    const star = Number(entry.star) || 0
     return (
-      <tr key={raw.entry_key || `${raw.title}-${raw.pub_time}-${raw.revision_id}`} className="border-t border-border/60">
+      <tr key={entry.entry_key || `${entry.title}-${entry.pub_time}-${entry.revision_id}`} className="border-t border-border/60">
         <td className="px-2 py-2 whitespace-nowrap text-xs text-secondary">
-          <div>{formatTimestamp(raw.pub_time)}</div>
+          <div>{formatTimestamp(entry.pub_time)}</div>
           <div className="text-muted">（{data?.pub_time_tz_note || '推定 CST'}）</div>
-          {raw.exchange_closed ? <span className="text-amber-700">休市</span> : null}
+          {entry.exchange_closed ? <span className="text-amber-700">休市</span> : null}
         </td>
-        <td className="px-2 py-2 whitespace-nowrap text-xs text-secondary">{cleanUnknownText(raw.country || raw.region || '未标注')}</td>
+        <td className="px-2 py-2 whitespace-nowrap text-xs text-secondary">{cleanUnknownText(entry.country || entry.region || '未标注')}</td>
         <td className="px-2 py-2 whitespace-nowrap text-xs text-amber-600 tabular-nums">
           <span aria-label={`${star} 星`}>{star} 星 {'★'.repeat(Math.max(0, star))}</span>
         </td>
-        <td className="min-w-[12rem] px-2 py-2 text-sm text-foreground">{cleanUnknownText(raw.title)}</td>
+        <td className="min-w-[12rem] px-2 py-2 text-sm text-foreground">{cleanUnknownText(entry.title)}</td>
         <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-foreground">
-          {actualHidden ? '截点后已隐藏' : renderValue(guarded.actual, '待公布')}
+          {renderValue(entry.actual, '待公布')}
         </td>
-        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-secondary">{renderValue(raw.consensus, '—')}</td>
-        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-secondary">{renderValue(raw.previous, '—')}</td>
+        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-secondary">{renderValue(entry.consensus, '—')}</td>
+        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-secondary">{renderValue(entry.previous, '—')}</td>
         <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-secondary">
-          {revisedHidden ? '截点后已隐藏' : renderValue(guarded.revised, '—')}
+          {renderValue(entry.revised, '—')}
         </td>
-        <td className="min-w-[10rem] px-2 py-2 text-xs text-secondary">{cleanUnknownText(raw.affect_txt)}</td>
-        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-muted">#{raw.revision_id ?? '—'}</td>
+        <td className="min-w-[10rem] px-2 py-2 text-xs text-secondary">{cleanUnknownText(entry.affect_txt)}</td>
+        <td className="px-2 py-2 whitespace-nowrap text-xs tabular-nums text-muted">#{entry.revision_id ?? '—'}</td>
       </tr>
     )
   }
@@ -252,7 +255,7 @@ export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshN
               id="calendar-min-star"
               value={minStar}
               onChange={e => setMinStar(Number(e.target.value))}
-              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-sm tabular-nums text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-base sm:text-sm tabular-nums text-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
               {[1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n}</option>)}
             </select>
@@ -263,7 +266,7 @@ export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshN
               id="calendar-status"
               value={statusFilter}
               onChange={e => setStatusFilter(e.target.value as 'all' | 'pending' | 'published' | 'revised')}
-              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-1.5 text-base sm:text-sm text-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
               <option value="all">全部</option>
               <option value="pending">待公布</option>
@@ -292,7 +295,7 @@ export function CalendarReplayPanel({ onOpenHealth, onHistoricalChange, refreshN
           <p>{error}{httpStatus !== null ? `（HTTP ${httpStatus}）` : ''}</p>
           <button
             type="button"
-            onClick={handleUpstreamRefresh}
+            onClick={() => fetchCalendar(false, replayParamsRef.current)}
             className="mt-2 rounded-btn border border-border bg-base px-3 py-1 text-xs text-foreground focus-visible:ring-2 focus-visible:ring-accent"
           >
             重试请求

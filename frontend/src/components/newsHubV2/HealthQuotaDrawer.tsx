@@ -1,7 +1,14 @@
-import { useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import type { HealthResponse } from '@/lib/api/newsHubV2'
-import { cleanUnknownText, formatTimestamp, getDegradedStateCopy } from '@/lib/newsHubV2Utils'
+import {
+  cleanUnknownText,
+  formatTimestamp,
+  getDegradedStateCopy,
+  resolveGlobalQuotaUsed,
+  resolveToolQuotaUsed,
+} from '@/lib/newsHubV2Utils'
 import { FreshnessMetaFooter } from './FreshnessMetaFooter'
+import { useAccessibleDialog } from './useAccessibleDialog'
 
 export interface HealthQuotaDrawerProps {
   open: boolean
@@ -13,29 +20,13 @@ export interface HealthQuotaDrawerProps {
 }
 
 export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRefresh }: HealthQuotaDrawerProps) {
-  const dialogRef = useRef<HTMLDivElement | null>(null)
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
+  const { dialogRef, portalHost } = useAccessibleDialog<HTMLDivElement>(open, onClose)
 
-  useEffect(() => {
-    if (!open) return
-    const prevFocus = document.activeElement as HTMLElement | null
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current()
-    }
-    document.addEventListener('keydown', onKey)
-    dialogRef.current?.focus()
-    return () => {
-      document.removeEventListener('keydown', onKey)
-      if (prevFocus && document.contains(prevFocus)) prevFocus.focus()
-    }
-  }, [open])
-
-  if (!open) return null
+  if (!open || !portalHost) return null
 
   const quota = health?.quota
-  const used = quota ? quota.used_today : null
-  const limit = quota ? quota.daily_limit : null
+  const used = resolveGlobalQuotaUsed(quota?.used_today)
+  const limit = quota && Number.isFinite(quota.daily_limit) ? quota.daily_limit : null
   const buckets = quota?.tool_bucket_limits ? Object.entries(quota.tool_bucket_limits) : []
   const tables = health?.tables ? Object.entries(health.tables) : []
   const evictedByTable = health?.evicted_by_table ? Object.entries(health.evicted_by_table) : []
@@ -45,7 +36,7 @@ export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRef
   })
   const isDisabled = Boolean(health && (health.enabled === false || health.status === 'disabled'))
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
       <div
         ref={dialogRef}
@@ -53,7 +44,8 @@ export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRef
         aria-modal="true"
         aria-labelledby="health-drawer-title"
         tabIndex={-1}
-        className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-btn border border-border bg-base p-4 text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+        style={{ overscrollBehavior: 'contain' }}
+        className="max-h-[85vh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-btn border border-border bg-base p-4 text-foreground focus-visible:ring-2 focus-visible:ring-accent"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="health-drawer-title" className="text-base font-semibold text-foreground">状态与配额</h2>
@@ -104,20 +96,20 @@ export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRef
 
             <section aria-label="全局日额度" className="space-y-2">
               <h3 className="font-semibold text-foreground">全局日额度</h3>
-              {used !== null && limit !== null ? (
+              {quota ? (
                 <>
-                  <p className="text-sm font-medium text-foreground tabular-nums">{used} / {limit}</p>
+                  <p className="text-sm font-medium text-foreground tabular-nums">{used} / {limit !== null ? limit : '未知'}</p>
                   <div
                     role="progressbar"
                     aria-label="全局日额度使用进度"
                     aria-valuemin={0}
-                    aria-valuemax={limit}
+                    aria-valuemax={limit !== null ? Math.max(1, limit) : 1}
                     aria-valuenow={used}
                     className="h-2 w-full overflow-hidden rounded bg-elevated"
                   >
                     <div
                       className="h-full bg-accent"
-                      style={{ width: `${limit > 0 ? Math.min(100, (used / limit) * 100) : 0}%` }}
+                      style={{ width: `${limit !== null && limit > 0 ? Math.min(100, (used / limit) * 100) : 0}%` }}
                     />
                   </div>
                 </>
@@ -130,12 +122,31 @@ export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRef
               <h3 className="font-semibold text-foreground">工具分桶配额上限</h3>
               {buckets.length > 0 ? (
                 <ul className="space-y-1 tabular-nums">
-                  {buckets.map(([bucket, max]) => (
-                    <li key={bucket} className="flex justify-between gap-2 rounded bg-elevated/30 px-2 py-1">
-                      <span>{cleanUnknownText(bucket)} 桶配额上限</span>
-                      <span className="shrink-0">{max}</span>
-                    </li>
-                  ))}
+                  {buckets.map(([bucket, max]) => {
+                    const safeLimit = Number.isFinite(max) ? max : 0
+                    const toolUsed = resolveToolQuotaUsed(quota?.used_today, bucket)
+                    return (
+                      <li key={bucket} className="space-y-1 rounded bg-elevated/30 px-2 py-1">
+                        <div className="flex justify-between gap-2">
+                          <span>{cleanUnknownText(bucket)}</span>
+                          <span className="shrink-0">已用 {toolUsed} / 上限 {max}</span>
+                        </div>
+                        <div
+                          role="progressbar"
+                          aria-label={`${cleanUnknownText(bucket)} 分桶额度使用进度`}
+                          aria-valuemin={0}
+                          aria-valuemax={Math.max(1, safeLimit)}
+                          aria-valuenow={toolUsed}
+                          className="h-1.5 w-full overflow-hidden rounded bg-elevated"
+                        >
+                          <div
+                            className="h-full bg-accent"
+                            style={{ width: `${safeLimit > 0 ? Math.min(100, (toolUsed / safeLimit) * 100) : 0}%` }}
+                          />
+                        </div>
+                      </li>
+                    )
+                  })}
                 </ul>
               ) : (
                 <p className="text-muted">未配置分桶上限明细</p>
@@ -181,6 +192,7 @@ export function HealthQuotaDrawer({ open, onClose, health, loading, error, onRef
           </div>
         ) : null}
       </div>
-    </div>
+    </div>,
+    portalHost,
   )
 }

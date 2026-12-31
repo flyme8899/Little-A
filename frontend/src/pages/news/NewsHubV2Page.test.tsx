@@ -46,7 +46,7 @@ function makeHealth(over: Partial<HealthResponse> = {}): HealthResponse {
     quota: {
       day_cst: '2026-12-31',
       daily_limit: 1200,
-      used_today: 12,
+      used_today: { global: { global: 12 }, tool: { get_quote: 8, list_calendar: 2 }, session: { api: 12 } },
       tool_bucket_limits: { list_flash: 320, get_quote: 650 },
       session_daily_limit: 100,
     },
@@ -352,13 +352,19 @@ describe('NewsHubV2Page contract F1-F10', () => {
   })
 
   it('backend disabled health renders calm disabled card with return link and no retry or panel mount', async () => {
-    healthMock.mockResolvedValue(makeHealth({ enabled: false, status: 'disabled', freshness_status: 'error', pub_time: null }))
+    healthMock.mockResolvedValue(makeHealth({ enabled: false, status: 'disabled', freshness_status: 'error', freshness_label: '异常降级', pub_time: null }))
     renderApp()
     await flush(6)
     expect(host.textContent).toContain('后端资讯工作台未启用')
+    expect(host.textContent).toContain('异常降级')
+    expect(host.textContent?.toLowerCase()).not.toMatch(/\berror\b/)
     const link = Array.from(host.querySelectorAll('a')).find(a => a.textContent === '返回热门事件')
     expect(link?.getAttribute('href')).toBe('/hot-events')
     expect(document.querySelector('[role="tablist"]')).toBeNull()
+    for (const m of [quotesMock, calendarMock, clustersMock, flashMock, klineMock, searchMock, articleMock]) {
+      expect(m).toHaveBeenCalledTimes(0)
+    }
+    expect(healthMock).toHaveBeenCalledTimes(1)
     const before = healthMock.mock.calls.length
     await flush(6)
     expect(healthMock.mock.calls.length).toBe(before)
@@ -738,7 +744,7 @@ describe('NewsHubV2Page contract F1-F10', () => {
     expect(host.textContent).toContain('截点后修订事件可见但值隐藏')
     expect(host.textContent).not.toContain('FUTURE_ACTUAL_99')
     expect(host.textContent).not.toContain('FUTURE_REV_88')
-    expect(host.textContent).toContain('截点后已隐藏')
+    expect(host.textContent).not.toContain('截点后已隐藏')
     expect(calendarMock.mock.calls.every(c => c[0]?.refresh !== true)).toBe(true)
     expect(findButton('联网刷新日历（计入额度）').disabled).toBe(true)
     expect(findButton('刷新当前页').disabled).toBe(true)
@@ -929,6 +935,8 @@ describe('NewsHubV2Page contract F1-F10', () => {
       })
       host.querySelectorAll<HTMLSelectElement>('select').forEach(sel => {
         expect(host.querySelector(`label[for="${sel.id}"]`)).not.toBeNull()
+        expect(sel.className).toContain('text-base')
+        expect(sel.className).toContain('sm:text-sm')
       })
     }
   })
@@ -966,5 +974,348 @@ describe('NewsHubV2Page contract F1-F10', () => {
     await flush()
     expect(quotesMock.mock.calls.length).toBe(qBefore + 1)
     expect(quotesMock.mock.calls[qBefore][0]?.refresh).toBe(true)
+  })
+})
+
+describe('NewsHubV2Page R2 regression contracts', () => {
+  it('P0-1 quota nested dict renders global 12 / 1200, tool used 8 / 650 and {} renders 0 / 1200 without [object Object] or NaN', async () => {
+    renderApp()
+    await flush()
+    const openBtn = document.querySelector<HTMLButtonElement>('button[aria-label="打开状态与配额抽屉"]')!
+    expect(openBtn.textContent).toContain('12 / 1200')
+    act(() => openBtn.click())
+    await flush()
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.textContent).toContain('12 / 1200')
+    expect(dialog.textContent).toContain('get_quote')
+    expect(dialog.textContent).toContain('已用 8')
+    expect(dialog.textContent).toContain('650')
+    expect(dialog.textContent).not.toContain('[object Object]')
+    expect(dialog.textContent).not.toContain('NaN')
+    expect(dialog.querySelector('[aria-label="get_quote 分桶额度使用进度"]')).not.toBeNull()
+    act(() => findButton('关闭抽屉', dialog).click())
+    await flush()
+
+    act(() => root.unmount())
+    act(() => { root = createRoot(host) })
+    healthMock.mockResolvedValue(makeHealth({
+      quota: {
+        ...makeHealth().quota!,
+        used_today: {},
+        min_interval_seconds: { get_quote: 3 },
+        cache_ttl_seconds: { quote: 120 },
+      },
+    }))
+    renderApp()
+    await flush()
+    const openBtn2 = document.querySelector<HTMLButtonElement>('button[aria-label="打开状态与配额抽屉"]')!
+    expect(openBtn2.textContent).toContain('0 / 1200')
+    act(() => openBtn2.click())
+    await flush()
+    const dialog2 = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog2.textContent).toContain('0 / 1200')
+    expect(dialog2.textContent).toContain('已用 0')
+    expect(dialog2.textContent).not.toContain('[object Object]')
+    expect(dialog2.textContent).not.toContain('NaN')
+  })
+
+  it('P1-1 initial health check blocks all child requests and panels; healthError offers retry and recovers', async () => {
+    let resolveHealth!: (h: HealthResponse) => void
+    healthMock.mockImplementationOnce(() => new Promise<HealthResponse>(resolve => { resolveHealth = resolve }))
+    renderApp({ initialEntry: '/news-hub-v2?tab=calendar' })
+    await flush(2)
+    expect(host.textContent).toContain('正在检查工作台后端状态…')
+    expect(document.querySelector('[role="tablist"]')).toBeNull()
+    for (const m of [quotesMock, calendarMock, clustersMock, flashMock, klineMock, searchMock, articleMock]) {
+      expect(m).toHaveBeenCalledTimes(0)
+    }
+
+    await act(async () => { resolveHealth(makeHealth()) })
+    await flush()
+    expect(document.querySelector('[role="tablist"]')).not.toBeNull()
+    expect(quotesMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(calendarMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+
+    // healthError branch blocks panels and allows single-flight manual recheck
+    act(() => root.unmount())
+    act(() => { root = createRoot(host) })
+    for (const m of [healthMock, quotesMock, calendarMock, clustersMock]) m.mockClear()
+    healthMock.mockRejectedValueOnce(Object.assign(new Error('500 secret error boom'), { status: 500 }))
+    renderApp()
+    await flush(4)
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('资讯服务暂时异常')
+    expect(host.textContent?.toLowerCase()).not.toMatch(/\berror\b/)
+    expect(document.querySelector('[role="tablist"]')).toBeNull()
+    for (const m of [quotesMock, calendarMock, clustersMock, flashMock]) expect(m).toHaveBeenCalledTimes(0)
+    const healthCallsBeforeRetry = healthMock.mock.calls.length
+    act(() => findButton('重试检查状态').click())
+    await flush()
+    expect(healthMock.mock.calls.length).toBe(healthCallsBeforeRetry + 1)
+    expect(document.querySelector('[role="tablist"]')).not.toBeNull()
+    expect(quotesMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('P1-2 HealthQuotaDrawer modal contract: portal, overscroll, inert, Tab loop, Escape and focus restore', async () => {
+    renderApp()
+    await flush()
+    const openBtn = document.querySelector<HTMLButtonElement>('button[aria-label="打开状态与配额抽屉"]')!
+    openBtn.focus()
+    act(() => openBtn.click())
+    await flush(4)
+
+    const dialog = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement
+    expect(dialog).not.toBeNull()
+    expect(dialog.getAttribute('aria-labelledby')).toBe('health-drawer-title')
+    expect(dialog.style.overscrollBehavior === 'contain' || dialog.className.includes('overscroll-contain')).toBe(true)
+    expect(host.hasAttribute('inert')).toBe(true)
+
+    const focusables = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+    expect(focusables.length).toBeGreaterThanOrEqual(2)
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    act(() => {
+      last.focus()
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(first)
+
+    act(() => {
+      first.focus()
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, shiftKey: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(last)
+
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    await flush(3)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(host.hasAttribute('inert')).toBe(false)
+    expect(document.activeElement).toBe(openBtn)
+  })
+
+  it('P1-3 manual macro quote refresh ignores 5 rapid clicks (1 refresh=true and button disabled while pending)', async () => {
+    let resolveManual!: (r: QuotesResponse) => void
+    quotesMock.mockImplementation(opts => opts?.refresh
+      ? new Promise<QuotesResponse>(resolve => { resolveManual = resolve })
+      : Promise.resolve(makeQuotes()))
+    renderApp()
+    await flush()
+    const btn = findButton('刷新宏观行情（计入额度）')
+    expect(btn.disabled).toBe(false)
+
+    act(() => { for (let i = 0; i < 5; i++) btn.click() })
+    const manualCalls = quotesMock.mock.calls.filter(c => c[0]?.refresh === true)
+    expect(manualCalls.length).toBe(1)
+    expect(btn.disabled).toBe(true)
+
+    await act(async () => { resolveManual(makeQuotes()) })
+    await flush()
+    expect(btn.disabled).toBe(false)
+  })
+
+  it('P1-3 calendar error card 重试请求 always calls calendar with refresh=false', async () => {
+    calendarMock.mockRejectedValue(Object.assign(new Error('boom'), { status: 500 }))
+    renderApp({ initialEntry: '/news-hub-v2?tab=calendar' })
+    await flush()
+    const panel = document.querySelector('#nh2-panel-calendar') as HTMLElement
+    const retryBtn = findButton('重试请求', panel)
+    calendarMock.mockClear()
+    calendarMock.mockResolvedValue(makeCalendar())
+    act(() => retryBtn.click())
+    await flush()
+    expect(calendarMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(calendarMock.mock.calls.every(c => c[0]?.refresh === false)).toBe(true)
+    expect(calendarMock.mock.calls[calendarMock.mock.calls.length - 1][0]?.refresh).toBe(false)
+  })
+
+  it('P2-1 circuit_open banners use health next_retry_at and real ageSeconds in both flash and calendar panels', async () => {
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+    healthMock.mockResolvedValue(makeHealth({
+      freshness_status: 'circuit_open',
+      circuit: { is_open: true, next_retry_at: '2026-12-31T23:59:00+08:00', retry_after_seconds: 120 },
+      next_retry_at: '2026-12-31T23:59:00+08:00',
+      fetched_at_cst: fiveMinAgo,
+      pub_time: fiveMinAgo,
+      last_success_at: fiveMinAgo,
+    }))
+    clustersMock.mockResolvedValue(makeClusters({ freshness_status: 'circuit_open' }))
+    calendarMock.mockResolvedValue(makeCalendar({ freshness_status: 'circuit_open' }))
+    renderApp()
+    await flush()
+
+    const flashSection = document.querySelector('section[aria-label="盘面快讯与事件簇"]') as HTMLElement
+    expect(flashSection.textContent).toContain('金十数据源已触发保护熔断')
+    expect(flashSection.textContent).toContain('2026-12-31 23:59')
+    expect(flashSection.textContent).toContain('当前数据年龄约')
+    expect(flashSection.textContent).not.toContain('下次允许重试时间：未知')
+    expect(flashSection.textContent).not.toContain('Unknown')
+
+    act(() => findTab('结构化财经日历').click())
+    await flush()
+    const calPanel = document.querySelector('#nh2-panel-calendar') as HTMLElement
+    expect(calPanel.textContent).toContain('金十数据源已触发保护熔断')
+    expect(calPanel.textContent).toContain('2026-12-31 23:59')
+    expect(calPanel.textContent).not.toContain('下次允许重试时间：未知')
+  })
+
+  it('P2-2 non-empty quotes.refresh_errors and kline.refresh_error show Chinese notices without raw strings', async () => {
+    quotesMock.mockResolvedValue(makeQuotes({ refresh_errors: { XAUUSD: 'UPSTREAM_TIMEOUT' } }))
+    klineMock.mockImplementation(async opts => makeKline(opts.code, { refresh_error: 'KLINE_FETCH_FAILED_SECRET' }))
+    renderApp()
+    await flush()
+
+    const strip = document.querySelector('section[aria-label="宏观风向与高星日历"]') as HTMLElement
+    expect(strip.textContent).toContain('部分宏观品种刷新未完成（展示本地缓存快照）')
+    expect(strip.textContent).toContain('XAUUSD')
+    expect(strip.textContent).not.toContain('UPSTREAM_TIMEOUT')
+    expect(strip.textContent).not.toContain('[object Object]')
+
+    act(() => document.querySelector<HTMLButtonElement>('button[aria-label*="XAUUSD"]')!.click())
+    await flush()
+    const micro = document.querySelector('[data-testid="micro-chart-panel"]') as HTMLElement
+    expect(micro.textContent).toContain('微图刷新异常（已降级展示本地缓存）')
+    expect(micro.querySelector('dl')).not.toBeNull()
+    expect(micro.textContent).not.toContain('KLINE_FETCH_FAILED_SECRET')
+    expect(host.textContent?.toLowerCase()).not.toMatch(/\bunknown\b/)
+  })
+
+  it('P2-3 article no_cache controlled pull dedups refresh=true clicks and news items without id hide detail button', async () => {
+    articleMock.mockResolvedValueOnce(makeArticle({ status: 'no_cache', article: null }))
+    let resolveManualArticle!: (r: ArticleResponse) => void
+    articleMock.mockImplementationOnce(() => new Promise<ArticleResponse>(resolve => { resolveManualArticle = resolve }))
+
+    renderApp()
+    await flush()
+    act(() => findTab('深度检索与观点参考').click())
+    await flush()
+    setFieldValue(document.getElementById('opinion-keyword') as HTMLInputElement, '黄金')
+    act(() => (document.getElementById('opinion-keyword') as HTMLInputElement).closest('form')!.requestSubmit())
+    await flush()
+    act(() => findButton('查看详情').click())
+    await flush(4)
+
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.textContent).toContain('本地尚未建立快照')
+    const pullBtn = findButton('受控拉取原文（计入额度）', dialog)
+    act(() => { pullBtn.click(); pullBtn.click(); pullBtn.click() })
+    expect(articleMock.mock.calls.filter(c => c[1]?.refresh === true).length).toBe(1)
+    expect(articleMock.mock.calls.filter(c => c[1]?.refresh === false).length).toBe(1)
+
+    await act(async () => {
+      const base = makeArticle()
+      resolveManualArticle({
+        ...base,
+        article: { ...base.article!, content: '手动拉取后的正文内容成功展示' },
+      })
+    })
+    await flush()
+    expect((document.querySelector('[role="dialog"]') as HTMLElement).textContent).toContain('手动拉取后的正文内容成功展示')
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    await flush(2)
+
+    searchMock.mockResolvedValue(makeSearch({
+      items: [
+        { kind: 'news', title: '缺ID观点文章A', id: undefined, pub_time: nowIso(), source: 'jin10_mcp', fetched_at_cst: nowIso() },
+        { kind: 'news', title: '空ID观点文章B', id: '', pub_time: nowIso(), source: 'jin10_mcp', fetched_at_cst: nowIso() },
+        { kind: 'news', title: '有ID观点文章C', id: 'art-ok-9', pub_time: nowIso(), source: 'jin10_mcp', fetched_at_cst: nowIso() },
+      ],
+    }))
+    act(() => (document.getElementById('opinion-keyword') as HTMLInputElement).closest('form')!.requestSubmit())
+    await flush()
+    const detailButtons = Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.trim() === '查看详情')
+    expect(detailButtons.length).toBe(1)
+    expect(detailButtons[0].closest('article')?.textContent).toContain('有ID观点文章C')
+  })
+
+  it('P2-5 historical replay masks before status filtering with zero post-cutoff side channel', async () => {
+    calendarMock.mockImplementation(async opts => {
+      if (opts?.asOfCst) {
+        return makeCalendar({
+          is_historical: true,
+          as_of_cst: '2026-12-30T14:00:00+08:00',
+          revision_id_filter: 5,
+          entries: [
+            {
+              entry_key: 'late-masked', title: '截点后异常修订事件标题', pub_time: '2026-12-31 10:00', star: 4,
+              actual: 'LATE_ACTUAL_77', consensus: '1', previous: '1', revised: 'LATE_REV_88',
+              affect_txt: '测试', revision_id: 9, fetched_at_cst: '2026-12-31T15:00:00+08:00', source: 'jin10_mcp',
+            },
+            {
+              entry_key: 'normal-ok', title: '正常已公布无修订事件标题', pub_time: '2026-12-30 12:00', star: 3,
+              actual: '3.2', consensus: '3.1', previous: '3.0', revised: null,
+              affect_txt: '测试', revision_id: 2, fetched_at_cst: '2026-12-30T13:00:00+08:00', source: 'jin10_mcp',
+            },
+          ],
+        })
+      }
+      return makeCalendar()
+    })
+    renderApp({ initialEntry: '/news-hub-v2?tab=calendar' })
+    await flush()
+    setFieldValue(document.getElementById('calendar-as-of') as HTMLInputElement, '2026-12-30T14:00:00+08:00')
+    act(() => (document.getElementById('calendar-as-of') as HTMLInputElement).closest('form')!.requestSubmit())
+    await flush()
+
+    expect(host.textContent).toContain('截点后异常修订事件标题')
+    expect(host.textContent).not.toContain('LATE_ACTUAL_77')
+    expect(host.textContent).not.toContain('LATE_REV_88')
+    expect(host.textContent).not.toContain('截点后已隐藏')
+
+    setFieldValue(document.getElementById('calendar-status') as HTMLSelectElement, 'revised')
+    await flush(1)
+    expect(document.querySelectorAll('#nh2-panel-calendar tbody tr').length).toBe(0)
+    expect(host.textContent).not.toContain('LATE_REV_88')
+
+    setFieldValue(document.getElementById('calendar-status') as HTMLSelectElement, 'published')
+    await flush(1)
+    const publishedRows = document.querySelectorAll('#nh2-panel-calendar tbody tr')
+    expect(publishedRows.length).toBe(1)
+    expect(publishedRows[0].textContent).toContain('正常已公布无修订事件标题')
+    expect(publishedRows[0].textContent).not.toContain('截点后异常修订事件标题')
+  })
+
+  it('P3-2 cluster no_cache 立即受控刷新 pulls flash refresh=true once then reloads clusters', async () => {
+    clustersMock.mockResolvedValueOnce(makeClusters({ status: 'no_cache', clusters: [] }))
+    let resolveFlash!: (r: ReturnType<typeof makeFlash>) => void
+    flashMock.mockImplementation(opts => opts?.refresh
+      ? new Promise(resolve => { resolveFlash = resolve })
+      : Promise.resolve(makeFlash()))
+    clustersMock.mockResolvedValue(makeClusters({
+      clusters: [{
+        ...makeClusters().clusters[0],
+        cluster_id: 'c-upstream-new',
+        primary_record_key: 'r-upstream-new',
+        member_records: [{ source: 'jin10', record_key: 'r-upstream-new', cluster_id: 'c-upstream-new', normalized_title: '上游刷新后新事件簇标题' }],
+      }],
+    }))
+
+    renderApp()
+    await flush()
+    const btn = findButton('立即受控刷新')
+    act(() => { btn.click(); btn.click(); btn.click() })
+    expect(flashMock.mock.calls.filter(c => c[0]?.refresh === true).length).toBe(1)
+
+    await act(async () => { resolveFlash(makeFlash()) })
+    await flush()
+    expect(clustersMock.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(host.textContent).toContain('上游刷新后新事件簇标题')
+  })
+
+  it('P3-3 opinion circuit_open banner keeps local cached items visible below it', async () => {
+    searchMock.mockResolvedValue(makeSearch({
+      status: 'ok',
+      freshness_status: 'circuit_open',
+      items: [{ kind: 'flash', source_id: 'cir-1', content: '熔断期间保留的缓存快讯正文', pub_time: nowIso(), fetched_at_cst: nowIso(), source: 'jin10_mcp' }],
+    }))
+    renderApp()
+    await flush()
+    act(() => findTab('深度检索与观点参考').click())
+    await flush()
+    setFieldValue(document.getElementById('opinion-keyword') as HTMLInputElement, '黄金')
+    act(() => (document.getElementById('opinion-keyword') as HTMLInputElement).closest('form')!.requestSubmit())
+    await flush()
+
+    const panel = document.querySelector('[data-layer="opinion"]') as HTMLElement
+    expect(panel.textContent).toContain('金十数据源已触发保护熔断')
+    expect(panel.textContent).toContain('熔断期间保留的缓存快讯正文')
   })
 })
