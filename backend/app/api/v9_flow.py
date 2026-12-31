@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/api/v9-flow", tags=["v9-flow"])
 
 _RUNTIME: dict[str, WatchPlanStore] = {}
 _RUNTIME_LOCK = threading.Lock()
+_CALENDAR: dict[str, Any] = {"holidays": frozenset(), "trading_days": None}
 
 
 def _enabled() -> bool:
@@ -75,6 +77,45 @@ def close_runtime(data_dir: str | None = None) -> None:
             _RUNTIME.clear()
         else:
             _RUNTIME.pop(str(data_dir), None)
+
+
+def set_trading_calendar(
+    *, holidays: set[str] | frozenset[str] | None = None, trading_days: set[str] | frozenset[str] | None = None
+) -> None:
+    """注入确定性交易日历（离线单测零外网依赖）；传入 None 恢复默认 weekday/holidays 口径。"""
+    _CALENDAR["holidays"] = frozenset(holidays or ())
+    _CALENDAR["trading_days"] = frozenset(trading_days) if trading_days is not None else None
+
+
+def _is_trading_day(d: date) -> bool:
+    text = d.isoformat()
+    trading_days = _CALENDAR["trading_days"]
+    if trading_days is not None:
+        return text in trading_days
+    holidays = _CALENDAR["holidays"]
+    return d.weekday() < 5 and text not in holidays
+
+
+def _next_trading_day(d: date) -> date:
+    cur = d + timedelta(days=1)
+    for _ in range(366):
+        if _is_trading_day(cur):
+            return cur
+        cur += timedelta(days=1)
+    raise ValueError("无法在 366 天内解析下一交易日")
+
+
+def _parse_date(text: Any, field: str) -> date:
+    if not isinstance(text, str):
+        raise ValueError(f"{field} 必须为 YYYY-MM-DD")
+    value = text.strip()
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{field} 必须为 YYYY-MM-DD") from exc
+    if parsed.isoformat() != value:
+        raise ValueError(f"{field} 必须为规范 YYYY-MM-DD")
+    return parsed
 
 
 def _parse_body(request: Request, body: dict[str, Any] | None) -> dict[str, Any]:
@@ -192,15 +233,8 @@ def active(request: Request, trade_date: str | None = Query(None)) -> dict[str, 
     try:
         if trade_date is None:
             raise ValueError("trade_date 不能为空")
-        from datetime import date
-
-        try:
-            parsed = date.fromisoformat(trade_date.strip())
-        except ValueError as exc:
-            raise ValueError("trade_date 必须为 YYYY-MM-DD") from exc
-        if parsed.isoformat() != trade_date.strip():
-            raise ValueError("trade_date 必须为规范 YYYY-MM-DD")
-        plans = _store(request).active(trade_date)
+        parsed = _parse_date(trade_date, "trade_date")
+        plans = _store(request).active(parsed.isoformat())
     except (ValueError, ConflictError, KeyError) as exc:
         raise _map_error(exc) from exc
     return {"enabled": True, "status": "ok", "trade_date": trade_date, "active_plans": plans}
@@ -211,55 +245,41 @@ def carry_over(request: Request, body: dict[str, Any] | None = None) -> dict[str
     if not _enabled():
         return _disabled_response("/api/v9-flow/carry-over")
     payload = _parse_body(request, body)
-    source_id = payload.get("source_plan_id")
-    source_version = payload.get("source_plan_version")
-    next_date = payload.get("next_trade_date")
     try:
+        source_id = payload.get("source_plan_id")
+        source_version = payload.get("source_plan_version")
         if isinstance(source_version, bool) or not isinstance(source_version, int) or source_version < 1:
             raise ValueError("source_plan_version 必须为正整数")
-        versions = _store(request).get_plan(str(source_id or ""))
+        st = _store(request)
+        versions = st.get_plan(str(source_id or ""))
         source = next((p for p in versions if p["plan_version"] == source_version), None)
         if source is None:
             raise KeyError("来源计划版本不存在")
         if source["status"] != "confirmed":
             raise ValueError("仅 confirmed 来源计划可显式沿用")
-        nd = str(next_date or "").strip()
-        try:
-            from datetime import date
-
-            parsed_nd = date.fromisoformat(nd)
-        except ValueError as exc:
-            raise ValueError("next_trade_date 必须为 YYYY-MM-DD") from exc
-        if parsed_nd.isoformat() != nd:
-            raise ValueError("next_trade_date 必须为规范 YYYY-MM-DD")
-        if nd <= source["effective_trade_date"]:
-            raise ValueError("next_trade_date 必须晚于来源 effective_trade_date")
-        existing = [
-            p for p in versions
-            if p.get("carried_from_plan_id") == source["plan_id"]
-            and p.get("carried_from_version") == source_version
-            and p["effective_trade_date"] == nd
-            and p["status"] == "draft"
-        ]
-        if existing:
-            return {"enabled": True, "status": "ok", "plan": existing[-1], "idempotent": True}
-        draft_payload = {
-            "plan_id": source["plan_id"],
-            "effective_trade_date": nd,
-            "source_as_of": source.get("source_as_of"),
-            "source_page": source.get("source_page"),
-            "source_strategy": source.get("source_strategy"),
-            "source_snapshot_hash": source.get("source_snapshot_hash"),
-            "share_asof_mode": source.get("share_asof_mode"),
-            "carried_from_plan_id": source["plan_id"],
-            "carried_from_version": source_version,
-            "symbols": source["symbols"],
-            "frozen_context": source.get("frozen_context") or {},
-        }
-        plan = _store(request).create_draft(draft_payload)
+        source_date = _parse_date(source["effective_trade_date"], "effective_trade_date")
+        raw_target = payload.get("target_trade_date") or payload.get("next_trade_date")
+        if raw_target is None:
+            target_date = _next_trading_day(source_date)
+        else:
+            target_date = _parse_date(raw_target, "target_trade_date")
+            if not _is_trading_day(target_date):
+                raise ValueError("目标日期不是交易日历中的有效交易日")
+        if target_date <= source_date:
+            raise ValueError("目标交易日必须晚于来源 effective_trade_date")
+        idem_key = payload.get("idempotency_key")
+        if idem_key is not None and (
+            not isinstance(idem_key, str) or not idem_key.strip() or len(idem_key) > 128
+        ):
+            raise ValueError("idempotency_key 必须为 1..128 字符字符串")
+        plan, idempotent = st.create_carry_over_draft(
+            source,
+            target_date.isoformat(),
+            idempotency_key=idem_key.strip() if isinstance(idem_key, str) else None,
+        )
     except (ValueError, ConflictError, KeyError) as exc:
         raise _map_error(exc) from exc
-    return {"enabled": True, "status": "ok", "plan": plan, "idempotent": False}
+    return {"enabled": True, "status": "ok", "plan": plan, "idempotent": idempotent}
 
 
 @router.post("/evidence/resolve")
@@ -272,6 +292,7 @@ def resolve_ref(request: Request, body: dict[str, Any] | None = None) -> dict[st
             _data_dir(request),
             payload,
             current_rules=_current_rules(request),
+            store=_store(request),
             now_ms=_now_ms(),
         )
     except (ValueError, ConflictError, KeyError) as exc:
@@ -290,6 +311,7 @@ def save_review(request: Request, body: dict[str, Any] | None = None) -> dict[st
             _data_dir(request),
             review,
             current_rules=_current_rules(request),
+            store=_store(request),
             now_ms=_now_ms(),
         )
     except (ValueError, ConflictError, KeyError) as exc:
@@ -302,7 +324,8 @@ def get_review(request: Request, review_date: str) -> dict[str, Any]:
     if not _enabled():
         return _disabled_response("/api/v9-flow/reviews/{review_date}")
     try:
-        review = _store(request).get_review(review_date)
+        parsed = _parse_date(review_date, "review_date").isoformat()
+        review = _store(request).get_review(parsed)
     except (ValueError, ConflictError, KeyError) as exc:
         raise _map_error(exc) from exc
     if review is None:
@@ -311,6 +334,7 @@ def get_review(request: Request, review_date: str) -> dict[str, Any]:
         _data_dir(request),
         review,
         current_rules=_current_rules(request),
+        store=_store(request),
         now_ms=_now_ms(),
     )
     return {"enabled": True, "status": "ok", "review": resolved}
