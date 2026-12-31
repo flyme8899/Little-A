@@ -732,6 +732,8 @@ def test_week_and_month_rollup_across_year_boundary_and_full_month() -> None:
         adjustment="forward",
         as_of=date(2027, 1, 31),
         now=_at(date(2027, 2, 1), 10, 0),
+        # 全市场已同步到 1 月最后交易日: 1 月仅部分 bar 是该股停牌/缺失而非数据未入库。
+        data_synced_as_of=date(2027, 1, 29),
     )
     assert month_result["period"] == "month"
     dec_bucket, jan_bucket = month_result["bars"]
@@ -832,6 +834,8 @@ def test_full_halted_bucket_skipped_and_partial_halt_coverage() -> None:
         adjustment="forward",
         as_of=as_of,
         now=_at(as_of, 10, 0),
+        # 全市场已同步到 1/23 收盘: 1/19..21 的 3 根 bar 属该股部分停牌/缺失。
+        data_synced_as_of=date(2026, 1, 23),
     )
     buckets = result["bars"]
     assert [bucket["first_bar_time"][:10] for bucket in buckets] == [
@@ -852,6 +856,7 @@ def test_full_halted_bucket_skipped_and_partial_halt_coverage() -> None:
     assert partial_bucket["volume"] == pytest.approx(60.0)  # 停牌 0 量不混入
     assert partial_bucket["amount"] == pytest.approx(600.0)
     assert partial_bucket["last_bar_time"] == "2026-01-21T15:00:00+08:00"
+    assert partial_bucket["invalid_bar_count"] == 0  # 停牌行不计 invalid, 与坏行区分
     assert partial_bucket["is_closed"] is True
 
 
@@ -934,6 +939,8 @@ def test_provisional_last_bucket_is_closed_false_and_exclude_provisional() -> No
         as_of=date(2026, 9, 29),
         now=_at(date(2026, 9, 29), 10, 0),
         exclude_provisional=True,
+        # 前一周 (最后交易日 9/25) 全市场已同步, 其 2 根 bar 属该股部分缺失。
+        data_synced_as_of=date(2026, 9, 25),
     )
     assert len(result_excluded["bars"]) == 1
     assert result_excluded["bars"][0]["is_closed"] is True
@@ -1038,7 +1045,8 @@ def test_as_of_filters_before_grouping_and_ohlcv_week_and_month() -> None:
 
 def test_calendar_out_of_coverage_fail_closed_unknown_never_full() -> None:
     # 2027-12-31 所在交易周跨入 2028-01-02 (周日, 离线日历窗外) → 整个周期
-    # 无法按离线日历核验 → coverage=unknown / expected=None / is_closed=False。
+    # 无法按离线日历核验 → coverage=unknown / expected=None; 但 is_closed 与
+    # coverage 解耦: 自然周期结束日 2028-01-02 早于 as_of/now → 历史已收盘桶。
     week_bars = [
         _bar(date(2027, 12, 27), 10.0, 10.5, 9.5, 10.2),
         _bar(date(2027, 12, 28), 10.2, 10.6, 10.0, 10.4),
@@ -1059,11 +1067,12 @@ def test_calendar_out_of_coverage_fail_closed_unknown_never_full() -> None:
     assert bucket["coverage"] == "unknown"
     assert bucket["expected_trading_days"] is None
     assert bucket["last_trading_day"] is None
-    assert bucket["is_closed"] is False
-    assert week_result["has_provisional_bar"] is True
-    assert week_result["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+    assert bucket["is_closed"] is True
+    assert week_result["has_provisional_bar"] is False
+    assert week_result["provisional_notice"] is None
 
-    # 2028-01 自然月完全在离线日历窗外 → 同样 fail-closed unknown。
+    # 2028-01 自然月完全在离线日历窗外: coverage=unknown; 且 as_of=月末当日,
+    # 自然周期尚未严格结束 (period_end == as_of) → 仍为未收盘临时桶。
     month_result = rollup.rollup_daily_bars(
         [_bar(date(2028, 1, 4), 10.0, 10.5, 9.5, 10.2)],
         symbol=SYMBOL,
@@ -1076,6 +1085,22 @@ def test_calendar_out_of_coverage_fail_closed_unknown_never_full() -> None:
     assert month_bucket["coverage"] == "unknown"
     assert month_bucket["expected_trading_days"] is None
     assert month_bucket["is_closed"] is False
+    assert month_result["has_provisional_bar"] is True
+    assert month_result["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+
+    # as_of 越过自然月末后 → 窗外历史月桶 is_closed=True (coverage 仍 unknown)。
+    month_closed_result = rollup.rollup_daily_bars(
+        [_bar(date(2028, 1, 4), 10.0, 10.5, 9.5, 10.2)],
+        symbol=SYMBOL,
+        period="month",
+        adjustment="forward",
+        as_of=date(2028, 2, 1),
+        now=_at(date(2028, 2, 1), 10, 0),
+    )
+    month_closed = month_closed_result["bars"][0]
+    assert month_closed["coverage"] == "unknown"
+    assert month_closed["is_closed"] is True
+    assert month_closed_result["has_provisional_bar"] is False
 
 
 def test_adjustment_none_vs_forward_rollup_exact_math_and_hash_stable() -> None:
@@ -1186,10 +1211,14 @@ def test_missing_amount_and_nonfinite_guards_no_silent_zero() -> None:
     assert first_bucket["bar_count"] == 3
     assert first_bucket["open"] == pytest.approx(10.0)
     assert first_bucket["close"] == pytest.approx(10.6)
+    assert first_bucket["invalid_bar_count"] == 0
 
     assert second_bucket["first_bar_time"].startswith("2026-01-12")
     # 4 行输入中 1/15 OHLC=NaN 被剔除为无效交易日线 → 3 根有效。
     assert second_bucket["bar_count"] == 3
+    assert second_bucket["invalid_bar_count"] == 1
+    assert result["dropped_invalid_rows"] == 1
+    assert result["data_synced_as_of"] is None
     assert second_bucket["amount"] is None
     assert second_bucket["amount_complete"] is False
     # 3 根有效 bar 中 1/12 amount=NaN、1/14 amount=Inf 视为缺失 (1/13 有效 200.0)
@@ -1348,15 +1377,27 @@ def test_rollup_helper_raw_ohlc_projection_and_math() -> None:
 
 
 class _RollupRepo:
-    """只读 fake repo: 只实现读日线与资产类型解析, 其它访问一律报错。"""
+    """只读 fake repo: 只实现读日线/资产类型/最新同步日, 其它访问一律报错。"""
 
-    def __init__(self, rows: list[dict], asset_type: str = "stock") -> None:
+    def __init__(
+        self,
+        rows: list[dict],
+        asset_type: str = "stock",
+        *,
+        synced_as_of: date | None = date(2026, 12, 31),
+    ) -> None:
         self.frame = pl.DataFrame(rows) if rows else pl.DataFrame()
         self.asset_type = asset_type
+        self.synced_as_of = synced_as_of
         self.calls: list[dict] = []
+        self.sync_calls: list[tuple[str, tuple]] = []
 
     def resolve_asset_type(self, symbol: str) -> str:
         return self.asset_type
+
+    def latest_enriched_date(self, asset_type: str = "stock"):
+        self.sync_calls.append(("latest_enriched_date", (asset_type,)))
+        return self.synced_as_of
 
     def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
         self.calls.append(
@@ -1448,6 +1489,8 @@ def test_rollup_endpoint_contract_readonly_and_offline(monkeypatch) -> None:
     assert body["as_of"] == "2026-03-09"
     assert body["has_provisional_bar"] is False
     assert body["provisional_notice"] is None
+    assert body["data_synced_as_of"] == "2026-12-31"
+    assert body["dropped_invalid_rows"] == 0
     assert len(body["bars"]) == 1
     bucket = body["bars"][0]
     assert bucket["open"] == pytest.approx(10.0)
@@ -1458,12 +1501,14 @@ def test_rollup_endpoint_contract_readonly_and_offline(monkeypatch) -> None:
     assert bucket["amount"] == pytest.approx(3000.0)
     assert bucket["bar_count"] == 2
     assert bucket["is_closed"] is True
+    assert bucket["invalid_bar_count"] == 0
     assert bucket["coverage"] == "partial"  # 该周应有 5 天, 仅 2 根有效
     assert bucket["expected_trading_days"] == 5
     _assert_strict_json(body)
 
-    # 只读: 只调用一次 get_daily_asset 读取, 且 window end 严格为 as_of。
+    # 只读: 只调用一次 get_daily_asset 与一次 latest_enriched_date, window end 严格为 as_of。
     assert len(repo.calls) == 1
+    assert repo.sync_calls == [("latest_enriched_date", ("stock",))]
     call = repo.calls[0]
     assert call["asset_type"] == "stock"
     assert call["symbol"] == SYMBOL
@@ -1653,3 +1698,416 @@ def test_rollup_endpoint_index_uses_no_raw_columns_and_nan_safe(monkeypatch) -> 
     assert body["bars"][0]["amount"] is None
     assert "raw_close" not in (repo.calls[0]["columns"] or [])
     _assert_strict_json(body)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# R2 六项全量清零回归 (1 P1 + 1 P2 + 4 P3)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def test_r2_p1_2025_historical_buckets_closed_with_calendar_unknown() -> None:
+    """[P1-1] 离线日历窗外: coverage 保持 unknown, 但历史旧周期 is_closed 必须 True。"""
+    june_week = [
+        _bar(date(2025, 6, 2) + timedelta(days=offset), 10.0 + offset, 10.5 + offset, 9.5 + offset, 10.2 + offset)
+        for offset in range(5)
+    ]
+    as_of = date(2026, 12, 31)
+    now = _at(date(2027, 1, 1), 10, 0)
+
+    week_result = rollup.rollup_daily_bars(
+        june_week,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+    )
+    week_bucket = week_result["bars"][0]
+    assert week_bucket["first_bar_time"].startswith("2025-06-02")
+    assert week_bucket["last_bar_time"].startswith("2025-06-06")
+    assert week_bucket["coverage"] == "unknown"
+    assert week_bucket["expected_trading_days"] is None
+    assert week_bucket["last_trading_day"] is None
+    assert week_bucket["is_closed"] is True  # 自然周期结束日 2025-06-08 已过
+    assert week_result["has_provisional_bar"] is False
+    assert week_result["provisional_notice"] is None
+    week_excluded = rollup.rollup_daily_bars(
+        june_week,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        exclude_provisional=True,
+    )
+    assert week_excluded["bars"] == week_result["bars"]
+    assert week_excluded["excluded_provisional_bars"] == 0
+
+    # 2025-06 历史自然月: 同样 coverage=unknown 且 is_closed=True。
+    june_month_result = rollup.rollup_daily_bars(
+        june_week,
+        symbol=SYMBOL,
+        period="month",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+    )
+    june_month = june_month_result["bars"][0]
+    assert june_month["coverage"] == "unknown"
+    assert june_month["expected_trading_days"] is None
+    assert june_month["is_closed"] is True
+    assert june_month_result["has_provisional_bar"] is False
+
+    # 2025-12 历史月桶 (月份结束日 2025-12-31 早于 as_of=2026-12-31) → 已收盘。
+    dec_result = rollup.rollup_daily_bars(
+        [
+            _bar(date(2025, 12, 1), 10.0, 10.5, 9.5, 10.2),
+            _bar(date(2025, 12, 2), 10.2, 10.6, 10.0, 10.4),
+        ],
+        symbol=SYMBOL,
+        period="month",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        exclude_provisional=True,
+    )
+    assert len(dec_result["bars"]) == 1
+    dec_bucket = dec_result["bars"][0]
+    assert dec_bucket["first_bar_time"].startswith("2025-12-01")
+    assert dec_bucket["coverage"] == "unknown"
+    assert dec_bucket["expected_trading_days"] is None
+    assert dec_bucket["is_closed"] is True
+    assert dec_result["has_provisional_bar"] is False
+    assert dec_result["excluded_provisional_bars"] == 0
+
+
+def test_r2_p1_cross_calendar_start_week_2025_12_29_to_2026_01_04() -> None:
+    """[P1-1] 跨 2025-12-29..2026-01-04 日历起点周: 周五(2026-01-02)休市行剔除,
+    自然周期结束日 2026-01-04 已过 → is_closed=True 且 coverage=unknown。"""
+    rows = [
+        _bar(date(2025, 12, 29), 10.0, 10.5, 9.5, 10.2),
+        _bar(date(2025, 12, 30), 10.2, 10.6, 10.0, 10.4),
+        _bar(date(2025, 12, 31), 10.4, 10.8, 10.2, 10.6),
+        # 2026-01-01/02 官方休市 (窗内已知 False) → 即使有脏行也必须剔除。
+        _bar(date(2026, 1, 1), 99.0, 99.0, 99.0, 99.0),
+        _bar(date(2026, 1, 2), 88.0, 88.0, 88.0, 88.0),
+    ]
+    as_of = date(2026, 12, 31)
+    result = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(date(2027, 1, 1), 10, 0),
+    )
+    assert len(result["bars"]) == 1
+    bucket = result["bars"][0]
+    assert bucket["first_bar_time"] == "2025-12-29T15:00:00+08:00"
+    assert bucket["last_bar_time"] == "2025-12-31T15:00:00+08:00"
+    assert bucket["bar_count"] == 3
+    assert bucket["high"] == pytest.approx(10.8)  # 休市脏行 99/88 不得混入
+    assert bucket["coverage"] == "unknown"
+    assert bucket["expected_trading_days"] is None
+    assert bucket["last_trading_day"] is None
+    assert bucket["is_closed"] is True
+    assert result["has_provisional_bar"] is False
+    assert result["provisional_notice"] is None
+
+
+def test_r2_p2_data_freshness_prevents_premature_closed() -> None:
+    """[P2-1] 收盘后日线尚未入库: 缺周五 bar 且同步日未到 → 必须保持临时桶。"""
+    rows = [
+        _bar(date(2026, 12, 21), 10.0, 10.5, 9.5, 10.2, volume=10.0, amount=100.0),
+        _bar(date(2026, 12, 22), 10.2, 10.6, 10.0, 10.4, volume=20.0, amount=200.0),
+        _bar(date(2026, 12, 23), 10.4, 10.8, 10.2, 10.6, volume=30.0, amount=300.0),
+        _bar(date(2026, 12, 24), 10.6, 11.0, 10.4, 10.8, volume=40.0, amount=400.0),
+    ]
+    as_of = date(2026, 12, 25)
+    now = _at(date(2026, 12, 25), 15, 1, 0)
+
+    stale_none = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=None,
+    )
+    stale_none_bucket = stale_none["bars"][0]
+    assert stale_none_bucket["last_trading_day"] == "2026-12-25"
+    assert stale_none_bucket["is_closed"] is False
+    assert stale_none_bucket["coverage"] == "partial"
+    assert stale_none_bucket["bar_count"] == 4
+    assert stale_none_bucket["expected_trading_days"] == 5
+    assert stale_none_bucket["invalid_bar_count"] == 0
+    assert stale_none["data_synced_as_of"] is None
+    assert stale_none["has_provisional_bar"] is True
+    assert stale_none["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+
+    stale_old = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=date(2026, 12, 24),
+    )
+    assert stale_old["bars"][0]["is_closed"] is False
+    assert stale_old["has_provisional_bar"] is True
+    assert stale_old["data_synced_as_of"] == "2026-12-24"
+
+    # 全市场已同步到 12/25 收盘: 该股缺周五 bar 属停牌/缺失, 周期已收盘。
+    synced_fresh = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=date(2026, 12, 25),
+    )
+    fresh_bucket = synced_fresh["bars"][0]
+    assert fresh_bucket["is_closed"] is True
+    assert fresh_bucket["coverage"] == "partial"
+    assert fresh_bucket["bar_count"] == 4
+    assert synced_fresh["data_synced_as_of"] == "2026-12-25"
+    assert synced_fresh["has_provisional_bar"] is False
+    assert synced_fresh["provisional_notice"] is None
+
+    # 时间未过 15:00 收盘: 即便同步日已有 12/25 也必须是临时桶。
+    before_close = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(date(2026, 12, 25), 14, 59, 59),
+        data_synced_as_of=date(2026, 12, 25),
+    )
+    assert before_close["bars"][0]["is_closed"] is False
+    assert before_close["has_provisional_bar"] is True
+
+    # 补齐周五 12-25 bar: 本桶末根 bar >= last_trading_day → 无需同步日也可收盘。
+    full_rows = [
+        *rows,
+        _bar(date(2026, 12, 25), 10.8, 11.2, 10.6, 11.0, volume=50.0, amount=500.0),
+    ]
+    complete = rollup.rollup_daily_bars(
+        full_rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=None,
+    )
+    complete_bucket = complete["bars"][0]
+    assert complete_bucket["bar_count"] == 5
+    assert complete_bucket["coverage"] == "full"
+    assert complete_bucket["is_closed"] is True
+    assert complete["has_provisional_bar"] is False
+
+    with pytest.raises(rollup.KlineRollupError):
+        rollup.rollup_daily_bars(
+            rows,
+            symbol=SYMBOL,
+            period="week",
+            adjustment="forward",
+            as_of=as_of,
+            now=now,
+            data_synced_as_of="2026-13-99",
+        )
+
+
+def test_r2_p3_ohlc_geometry_and_invalid_row_counts() -> None:
+    """[P3-1][P3-2] 几何矛盾/NaN/Inf/<=0 坏行剔除并计数, 绝不混入桶 OHLC。"""
+    rows = [
+        _bar(date(2026, 5, 11), 10.0, 10.5, 9.5, 10.2, volume=10.0, amount=100.0),
+        _bar(date(2026, 5, 12), 10.2, 10.6, 10.0, 10.4, volume=20.0, amount=200.0),
+        _bar(date(2026, 5, 13), 10.4, 10.8, 10.2, 10.6, volume=30.0, amount=300.0),
+        # high < low 几何矛盾
+        _bar(date(2026, 5, 14), 10.0, 5.0, 20.0, 10.0),
+        # <= 0 非法价
+        _bar(date(2026, 5, 15), -1.0, 10.0, 9.0, 9.5),
+        # 下一周: Inf / NaN / 0 均为坏行 → 整周无有效 bar, 不生成桶。
+        _bar(date(2026, 5, 18), 10.0, float("inf"), 9.0, 10.0),
+        _bar(date(2026, 5, 19), 10.0, 10.5, 9.5, float("nan")),
+        _bar(date(2026, 5, 20), 0.0, 10.5, 9.5, 10.0),
+    ]
+    as_of = date(2026, 5, 25)
+    result = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(as_of, 10, 0),
+        data_synced_as_of=date(2026, 5, 22),
+    )
+    _assert_strict_json(result)
+    _assert_all_finite(result)
+    assert len(result["bars"]) == 1
+    bucket = result["bars"][0]
+    assert bucket["first_bar_time"].startswith("2026-05-11")
+    assert bucket["last_bar_time"].startswith("2026-05-13")
+    assert bucket["bar_count"] == 3
+    assert bucket["invalid_bar_count"] == 2  # 5/14 high<low + 5/15 <=0
+    assert result["dropped_invalid_rows"] == 5  # 再加入 5/18 Inf / 5/19 NaN / 5/20 0
+    assert bucket["open"] == pytest.approx(10.0)
+    assert bucket["high"] == pytest.approx(10.8)  # 坏行的 20/5/Inf/NaN 绝不混入
+    assert bucket["low"] == pytest.approx(9.5)
+    assert bucket["close"] == pytest.approx(10.6)
+    assert bucket["volume"] == pytest.approx(60.0)
+    assert bucket["amount"] == pytest.approx(600.0)
+    assert bucket["coverage"] == "partial"
+    assert bucket["expected_trading_days"] == 5
+    assert bucket["is_closed"] is True
+
+
+def test_r2_p3_volume_zero_halt_with_amount_none_or_zero() -> None:
+    """[P3-3] volume==0 且 (amount is None 或 amount==0) 视为停牌无成交行跳过。"""
+    rows = [
+        _bar(date(2026, 6, 1), 10.0, 10.4, 9.8, 10.2, volume=10.0, amount=100.0),
+        _bar(date(2026, 6, 2), 10.2, 10.6, 10.0, 10.4, volume=20.0, amount=200.0),
+        _bar(date(2026, 6, 3), 10.4, 10.8, 10.2, 10.6, volume=30.0, amount=300.0),
+        # 零量无成交占位 (amount 缺失): OHLC 价格看似有效且极端, 必须按停牌跳过。
+        _bar(date(2026, 6, 4), 10.6, 999.0, 1.0, 10.6, volume=0.0, amount=None),
+        # 零量零额占位: 同样按停牌跳过。
+        _bar(date(2026, 6, 5), 10.6, 888.0, 2.0, 10.6, volume=0.0, amount=0.0),
+    ]
+    as_of = date(2026, 6, 8)
+    result = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(as_of, 10, 0),
+        data_synced_as_of=date(2026, 6, 5),
+    )
+    assert len(result["bars"]) == 1
+    bucket = result["bars"][0]
+    assert bucket["bar_count"] == 3  # 两根零量占位行不计入有效 bar_count
+    assert bucket["invalid_bar_count"] == 0  # 停牌不是 invalid 坏行
+    assert result["dropped_invalid_rows"] == 0
+    assert bucket["high"] == pytest.approx(10.8)  # 停牌占位行 999/888 不混入
+    assert bucket["low"] == pytest.approx(9.8)
+    assert bucket["close"] == pytest.approx(10.6)
+    assert bucket["volume"] == pytest.approx(60.0)
+    assert bucket["amount"] == pytest.approx(600.0)
+    assert bucket["coverage"] == "partial"
+    assert bucket["expected_trading_days"] == 5
+    assert bucket["is_closed"] is True
+
+
+def test_r2_p3_outside_coverage_weekend_dirty_row_filtered() -> None:
+    """[P3-4] 离线日历窗外仍按 weekday()>=5 剔除周末脏行, 不生成周六假桶。"""
+    rows = [
+        _bar(date(2025, 6, 6), 10.0, 10.4, 9.8, 10.2),  # 周五 (窗外, 保留)
+        _bar(date(2025, 6, 7), 99.0, 99.0, 99.0, 99.0),  # 周六脏行 (必须剔除)
+        _bar(date(2025, 6, 14), 88.0, 88.0, 88.0, 88.0),  # 另一个周六 (整周无有效 bar)
+    ]
+    as_of = date(2026, 12, 31)
+    result = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(date(2027, 1, 1), 10, 0),
+    )
+    assert len(result["bars"]) == 1
+    bucket = result["bars"][0]
+    assert bucket["first_bar_time"] == "2025-06-06T15:00:00+08:00"
+    assert bucket["last_bar_time"] == "2025-06-06T15:00:00+08:00"
+    assert bucket["bar_count"] == 1
+    assert bucket["high"] == pytest.approx(10.4)  # 周六脏行 99 不得混入
+    assert bucket["invalid_bar_count"] == 0  # 周末脏行按非交易日剔除, 不是坏行
+    assert result["dropped_invalid_rows"] == 0
+    assert bucket["coverage"] == "unknown"
+    assert bucket["is_closed"] is True
+    assert result["has_provisional_bar"] is False
+
+
+def _repo_row(
+    trade_date: date,
+    open_: float,
+    high: float,
+    low: float,
+    close: float,
+    *,
+    volume: float = 100.0,
+    amount=1000.0,
+) -> dict:
+    return {
+        "symbol": SYMBOL,
+        "date": trade_date,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "amount": amount,
+        "raw_close": close,
+        "raw_high": high,
+        "raw_low": low,
+    }
+
+
+def test_r2_p2_rollup_endpoint_wires_data_synced_as_of_freshness(monkeypatch) -> None:
+    """[P2-1] 端点安全查询仓库同步日并下传; 未同步/不可查时 fail-closed 判临时桶。"""
+    rows = [
+        _repo_row(date(2026, 12, 21), 10.0, 10.5, 9.5, 10.2, volume=10.0, amount=100.0),
+        _repo_row(date(2026, 12, 22), 10.2, 10.6, 10.0, 10.4, volume=20.0, amount=200.0),
+        _repo_row(date(2026, 12, 23), 10.4, 10.8, 10.2, 10.6, volume=30.0, amount=300.0),
+        _repo_row(date(2026, 12, 24), 10.6, 11.0, 10.4, 10.8, volume=40.0, amount=400.0),
+    ]
+    as_of = date(2026, 12, 25)
+    monkeypatch.setattr(kline_api, "cn_today", lambda: as_of)
+    monkeypatch.setattr(kline_api, "cn_now", lambda: _at(as_of, 15, 1, 0))
+
+    stale_repo = _RollupRepo(rows, synced_as_of=date(2026, 12, 24))
+    stale_body = _endpoint_client(stale_repo).get(
+        f"/api/kline/{SYMBOL}/rollup", params={"as_of": as_of.isoformat()}
+    ).json()
+    assert stale_body["data_synced_as_of"] == "2026-12-24"
+    assert stale_body["bars"][0]["is_closed"] is False
+    assert stale_body["has_provisional_bar"] is True
+    assert stale_body["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+    assert stale_repo.sync_calls == [("latest_enriched_date", ("stock",))]
+
+    fresh_repo = _RollupRepo(rows, synced_as_of=date(2026, 12, 25))
+    fresh_body = _endpoint_client(fresh_repo).get(
+        f"/api/kline/{SYMBOL}/rollup", params={"as_of": as_of.isoformat()}
+    ).json()
+    assert fresh_body["data_synced_as_of"] == "2026-12-25"
+    assert fresh_body["bars"][0]["is_closed"] is True
+    assert fresh_body["bars"][0]["coverage"] == "partial"
+    assert fresh_body["has_provisional_bar"] is False
+    assert fresh_body["provisional_notice"] is None
+
+    # 仓库不可查同步日 (返回 None) → data_synced_as_of=None, 严格 fail-closed 临时桶。
+    unknown_repo = _RollupRepo(rows, synced_as_of=None)
+    unknown_body = _endpoint_client(unknown_repo).get(
+        f"/api/kline/{SYMBOL}/rollup", params={"as_of": as_of.isoformat()}
+    ).json()
+    assert unknown_body["data_synced_as_of"] is None
+    assert unknown_body["bars"][0]["is_closed"] is False
+    assert unknown_body["has_provisional_bar"] is True
+
+    # 仓库同步查询异常同样按不可查处理, 不 500、严格 fail-closed。
+    failing_repo = _RollupRepo(rows, synced_as_of=date(2026, 12, 25))
+
+    def _boom(asset_type: str = "stock"):
+        raise RuntimeError("sync date unavailable")
+
+    failing_repo.latest_enriched_date = _boom  # type: ignore[method-assign]
+    failing_body = _endpoint_client(failing_repo).get(
+        f"/api/kline/{SYMBOL}/rollup", params={"as_of": as_of.isoformat()}
+    ).json()
+    assert failing_body["data_synced_as_of"] is None
+    assert failing_body["bars"][0]["is_closed"] is False
+    assert failing_body["has_provisional_bar"] is True

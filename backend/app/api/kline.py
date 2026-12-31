@@ -7,7 +7,7 @@ import gzip
 import json
 import logging
 import math
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -747,6 +747,44 @@ def get_daily_latest(
     return resp
 
 
+def _rollup_data_synced_as_of(repo, asset_type: str) -> date | None:
+    """只读查询仓库本地日线最新已同步落盘交易日 (不可查时 fail-closed 返回 None)。
+
+    - 优先 ``repo.latest_enriched_date(asset_type)`` (与 rollup 读取的 enriched
+      分区同源); stock 缺省时再回退 ``repo.latest_daily_date()``;
+    - 仅用于周期桶收盘数据新鲜度判定 (``is_closed``), 不参与任何价格聚合;
+    - 属性缺失 / 抛错 / 返回非日期 → ``None``, 由 service 严格判临时桶。
+    """
+    if asset_type == "stock":
+        candidates: list[tuple[str, tuple]] = [
+            ("latest_enriched_date", (asset_type,)),
+            ("latest_daily_date", ()),
+        ]
+    else:
+        candidates = [("latest_enriched_date", (asset_type,))]
+    for method_name, args in candidates:
+        try:
+            getter = getattr(repo, method_name, None)
+        except Exception:  # noqa: BLE001 — 只读探测, 不可查按 None
+            continue
+        if not callable(getter):
+            continue
+        try:
+            value = getter(*args)
+        except Exception:  # noqa: BLE001 — 只读探测, 不可查按 None
+            continue
+        if isinstance(value, datetime):
+            value = value.date()
+        if isinstance(value, str):
+            try:
+                value = date.fromisoformat(value[:10])
+            except ValueError:
+                continue
+        if isinstance(value, date):
+            return value
+    return None
+
+
 @router.get("/{symbol}/rollup")
 def get_kline_rollup(
     request: Request,
@@ -776,7 +814,11 @@ def get_kline_rollup(
       + expected_trading_days + amount/volume 覆盖状态;
     - 复权: 整段同一口径, 仅 none | forward, 非法值 422 拒收;
     - 未收盘临时桶: is_closed=False + has_provisional_bar/provisional_notice;
+      收盘判定结合北京当前时间与仓库日线最新同步日 (data_synced_as_of) 的数据
+      新鲜度, 防止收盘后日线尚未入库时残缺末桶被误标已收盘;
     - 停牌不造零柱, 部分停牌 coverage=partial, 日历窗外 coverage=unknown;
+      坏行 (NaN/Inf/<=0/OHLC 几何矛盾) 剔除并计入 invalid_bar_count /
+      dropped_invalid_rows;
     - PIT: 先按 trade_date <= as_of 物理过滤, 再分组与计算 OHLCV;
     - 只读: 仅读取本地日线, 不写库、不触发任何外部同步/网络请求。
     """
@@ -784,6 +826,7 @@ def get_kline_rollup(
     repo = request.app.state.repo
     asset_type = repo.resolve_asset_type(symbol)
     cutoff = as_of or cn_today()
+    data_synced_as_of = _rollup_data_synced_as_of(repo, asset_type)
     columns = ["date", "open", "high", "low", "close", "volume", "amount"]
     if asset_type != "index":
         # 指数无复权需求 (不读 raw_*); 股票/ETF enriched 落盘含原始价列。
@@ -801,6 +844,7 @@ def get_kline_rollup(
             as_of=cutoff,
             now=cn_now(),
             exclude_provisional=exclude_provisional,
+            data_synced_as_of=data_synced_as_of,
         )
     except kline_rollup.KlineRollupError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

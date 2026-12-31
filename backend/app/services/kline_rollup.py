@@ -14,19 +14,30 @@
    (交易日 15:00:00 Asia/Shanghai 的 ISO-8601 时刻, 如
    ``2026-09-28T15:00:00+08:00``) / ``bar_count`` / ``is_closed`` (严格 ``bool``) /
    ``coverage`` (``full`` | ``partial`` | 离线日历窗外 fail-closed 的 ``unknown``)。
+   每桶另输出 ``invalid_bar_count`` (本周期被剔除的坏行数) 与顶层
+   ``dropped_invalid_rows`` (全量坏行数), 与停牌/缺失区分。
 3. **复权一致性**: 整段日线严格使用同一复权口径, 合法枚举永久限定
    ``none | forward``; 显式传入 ``raw`` / ``qfq`` / 其他非法值一律抛
    :class:`KlineRollupError` (API 层返回 422), 绝不静默降级。
 4. **未收盘临时桶保护**: 当周/当月最后一个交易日尚未收盘 (北京 15:00 后才是
    已收盘) 或 ``as_of`` 早于该周期最后交易日时, 末根桶 ``is_closed = False``,
    响应元数据 ``has_provisional_bar = True`` 且 ``provisional_notice`` 为固定提示;
-   ``exclude_provisional=True`` 时显式剔除该临时桶。
+   ``exclude_provisional=True`` 时显式剔除该临时桶。``is_closed`` 与
+   ``coverage`` 彻底解耦: 离线日历窗外 ``coverage="unknown"``, 但历史旧周期
+   退化为自然周期结束日 ``period_end`` 判定为已收盘; 日历窗内还须满足数据
+   新鲜度到位 (本桶末根 bar >= ``last_trading_day``, 或显式传入的全市场同步日
+   ``data_synced_as_of >= last_trading_day``), 防止收盘后日线尚未入库时把残缺
+   末桶误标 ``is_closed=True``。
 5. **停牌与 as_of 截点**:
    - 整桶停牌 (无任何有效交易日线) 直接跳过, 不生成假零柱;
+   - 停牌判定含零量无成交占位 (``volume == 0`` 且 ``amount is None`` 或 ``0``);
    - 部分停牌仅按实际有效交易日聚合, ``bar_count`` 少于交易日历应有交易日数时
      ``coverage = "partial"``, 否则 ``"full"``; 周期触及离线日历覆盖范围外时
      fail-closed 标 ``coverage = "unknown"`` (``expected_trading_days = None``),
-     绝不猜测伪造 ``"full"``;
+     绝不猜测伪造 ``"full"``; 日历窗外仍按 ``weekday() >= 5`` 剔除周末脏行;
+   - 有效日线须满足几何一致性 ``low <= min(open, close) <= max(open, close) <= high``
+     且全为有限正数; 坏行 (NaN / Inf / <=0 / 几何矛盾) 剔除并计入
+     ``invalid_bar_count`` / ``dropped_invalid_rows``, 绝不混入桶 OHLC;
    - ``as_of`` 先于聚合 (PIT 铁律): 在任何分组、OHLCV 计算与快照哈希之前,
      先按 ``trade_date <= as_of`` 物理过滤掉截点之后的全部日线。
 
@@ -294,14 +305,18 @@ class _DailyBar:
 
 
 def _is_halted_row(row: Mapping[str, Any]) -> bool:
-    """与仓库 ``filter_halt_days`` 同口径判定停牌行 (不给停牌日造假零柱)。"""
+    """与仓库 ``filter_halt_days`` 同口径判定停牌行 (不给停牌日造假零柱)。
+
+    补充零量无成交占位: ``volume == 0`` 且 (``amount is None`` 或 ``amount == 0``)
+    同样视为停牌无成交行跳过, 不计入有效 ``bar_count``。
+    """
     open_value = _finite_number(row.get("open"))
     high_value = _finite_number(row.get("high"))
     if open_value is not None and high_value is not None and open_value == 0 and high_value == 0:
         return True
     volume = _finite_number(row.get("volume"))
     amount = _finite_number(row.get("amount"))
-    return volume == 0 and amount == 0
+    return volume == 0 and (amount is None or amount == 0)
 
 
 def _calendar_window(start: date, end: date) -> tuple[int | None, date | None]:
@@ -340,20 +355,49 @@ def _bar_time(trade_date: date) -> str:
 def _is_bucket_closed(
     last_trading_day: date | None,
     *,
+    period_end: date,
+    last_bar_date: date,
     as_of: date,
     now_cn: datetime,
+    data_synced_as_of: date | None,
 ) -> bool:
-    """周期是否已收盘: 日历最后交易日已知, 且 as_of 与当前北京时间都越过收盘。"""
-    if last_trading_day is None:
-        return False
-    if as_of < last_trading_day:
-        return False
+    """周期桶是否已收盘最终桶 (P1 解耦日历未知 + P2 数据新鲜度判据)。
+
+    - 日历可确定 ``last_trading_day`` (2026-2027 窗内): 需同时满足时间已过该日
+      收盘 (``last_trading_day <= as_of`` 且北京当前时间已过该日 15:00) 与数据
+      新鲜度到位 (本桶实际 ``last_bar_date >= last_trading_day``, 或全市场最新
+      同步日 ``data_synced_as_of >= last_trading_day``);
+    - 日历窗外未知 (``last_trading_day is None``): 退化为自然周期结束日判定:
+      ``period_end < as_of`` 且北京当前时间已过 ``period_end`` 当日 15:00, 且
+      (``data_synced_as_of is None`` 或 ``period_end <= data_synced_as_of``);
+      ``coverage`` 仍保持 ``unknown``, 绝不猜测 ``full``。
+    """
     now_date = now_cn.date()
-    if last_trading_day < now_date:
+    now_time = now_cn.time()
+    if last_trading_day is None:
+        if period_end >= as_of:
+            return False
+        if not (
+            period_end < now_date
+            or (period_end == now_date and now_time >= _DAILY_BAR_CLOSE_TIME)
+        ):
+            return False
+        return data_synced_as_of is None or period_end <= data_synced_as_of
+    if last_trading_day > as_of:
+        return False
+    if not (
+        last_trading_day < now_date
+        or (last_trading_day == now_date and now_time >= _DAILY_BAR_CLOSE_TIME)
+    ):
+        return False
+    if last_bar_date >= last_trading_day:
         return True
-    if last_trading_day == now_date:
-        return now_cn.time() >= _DAILY_BAR_CLOSE_TIME
-    return False
+    return data_synced_as_of is not None and data_synced_as_of >= last_trading_day
+
+
+def _ohlc_geometry_ok(open_: float, high: float, low: float, close: float) -> bool:
+    """单根 OHLC 几何一致性: low <= min(open, close) <= max(open, close) <= high。"""
+    return low <= min(open_, close) and max(open_, close) <= high
 
 
 def _normalize_now(now: datetime | None) -> datetime:
@@ -395,6 +439,7 @@ def rollup_daily_bars(
     as_of: date,
     now: datetime | None = None,
     exclude_provisional: bool = False,
+    data_synced_as_of: date | None = None,
 ) -> dict[str, Any]:
     """按 5 条硬口径把交易日日线聚合为周 K / 月 K OHLCV 响应。
 
@@ -406,6 +451,9 @@ def rollup_daily_bars(
         as_of: PIT 截点 (含当日); 严格先过滤 ``trade_date <= as_of``;
         now: 当前北京时间 (用于判定当期最后交易日是否已收盘), 缺省取 ``cn_now()``;
         exclude_provisional: True 时剔除 ``is_closed=False`` 的临时桶。
+        data_synced_as_of: 可选的全市场/仓库本地日线最新已同步落盘交易日; 日历窗内
+            周期判 ``is_closed=True`` 时须以本桶末根 bar 或该同步日证明数据新鲜度
+            到位, 缺省/偏旧则 fail-closed 判临时桶。
 
     返回响应 dict (可直接 JSON 序列化, 全部数值有限或 None)。
     """
@@ -414,6 +462,15 @@ def rollup_daily_bars(
     cutoff = _as_date(as_of)
     if cutoff is None:
         raise KlineRollupError(f"as_of 必须为合法日期，收到 {as_of!r}")
+    synced_cutoff: date | None
+    if data_synced_as_of is None:
+        synced_cutoff = None
+    else:
+        synced_cutoff = _as_date(data_synced_as_of)
+        if synced_cutoff is None:
+            raise KlineRollupError(
+                f"data_synced_as_of 必须为合法日期或 None，收到 {data_synced_as_of!r}"
+            )
     now_cn = _normalize_now(now)
 
     # ── PIT 铁律: 在任何分组 / OHLCV / 哈希之前, 先物理过滤 trade_date <= as_of ──
@@ -427,9 +484,14 @@ def rollup_daily_bars(
 
     # ── 逐行校验 → 投影到请求复权口径 → 仅保留有效交易日线 ──
     valid_bars: list[_DailyBar] = []
+    invalid_by_period: dict[date, int] = {}
+    dropped_invalid_rows = 0
     for trade_date, row in pit_rows:
-        if is_cn_trading_day_offline(trade_date) is False:
-            # 已知休市日 (周末/官方节假日) 的行不是有效交易日线 → 跳过。
+        calendar_verdict = is_cn_trading_day_offline(trade_date)
+        if calendar_verdict is False or (
+            calendar_verdict is None and trade_date.weekday() >= 5
+        ):
+            # 已知休市日 (周末/官方节假日), 以及离线日历窗外的周末脏行 → 跳过。
             continue
         if _is_halted_row(row):
             # 停牌行不参与聚合, 不产生假零柱。
@@ -444,8 +506,15 @@ def rollup_daily_bars(
             or high_value is None
             or low_value is None
             or close_value is None
+            or not _ohlc_geometry_ok(open_value, high_value, low_value, close_value)
         ):
-            # 无效/非有限 OHLC 行不作为有效交易日线 (fail-closed)。
+            # 无效/非有限/几何矛盾 OHLC 行不作为有效交易日线 (fail-closed),
+            # 计入 invalid_bar_count / dropped_invalid_rows 便于与停牌缺失区分。
+            invalid_period_start, _ = _period_bounds(trade_date, period)
+            invalid_by_period[invalid_period_start] = (
+                invalid_by_period.get(invalid_period_start, 0) + 1
+            )
+            dropped_invalid_rows += 1
             continue
         valid_bars.append(
             _DailyBar(
@@ -494,7 +563,12 @@ def rollup_daily_bars(
             else float(sum(bar.amount for bar in group if bar.amount is not None))
         )
         is_closed = _is_bucket_closed(
-            last_trading_day, as_of=cutoff, now_cn=now_cn
+            last_trading_day,
+            period_end=period_end,
+            last_bar_date=last_bar.trade_date,
+            as_of=cutoff,
+            now_cn=now_cn,
+            data_synced_as_of=synced_cutoff,
         )
         buckets.append(
             {
@@ -513,6 +587,7 @@ def rollup_daily_bars(
                 "last_trading_day": (
                     last_trading_day.isoformat() if last_trading_day else None
                 ),
+                "invalid_bar_count": invalid_by_period.get(period_start, 0),
                 "amount_complete": missing_amount == 0,
                 "amount_missing_bars": missing_amount,
                 "volume_complete": missing_volume == 0,
@@ -533,10 +608,14 @@ def rollup_daily_bars(
         "adjustment": adjustment,
         "timezone": TIMEZONE,
         "as_of": cutoff.isoformat(),
+        "data_synced_as_of": (
+            synced_cutoff.isoformat() if synced_cutoff is not None else None
+        ),
         "source_snapshot_hash": snapshot_hash,
         "has_provisional_bar": has_provisional_bar,
         "provisional_notice": PROVISIONAL_NOTICE if has_provisional_bar else None,
         "exclude_provisional": bool(exclude_provisional),
         "excluded_provisional_bars": excluded_provisional_bars,
+        "dropped_invalid_rows": dropped_invalid_rows,
         "bars": buckets,
     }
