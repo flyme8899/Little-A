@@ -42,6 +42,11 @@ vi.mock('@/lib/api', async importOriginal => {
     pickerSources: async () => ({ groups: [{ id: 'technical', items: ['A', 'B'].map(id => ({ id, name: id })) }] }),
     pickerRun: vi.fn(async ({ sources }: { sources: { id: string }[] }) => ({
       rows: sources.map(({ id }) => ({ symbol: id + '股', strategies: [] })),
+      summary: {
+        total: sources.length, combine: 'or', combine_label: '并集',
+        as_of: '2026-12-28', previous_as_of: null, added: sources.length, removed: 0,
+        first_snapshot: true, profit_yoy_label: '扣非增速', hot_updated_at: null, warnings: [],
+      },
     })),
     watchlistBatchAdd: vi.fn(async () => ({ added: 1 })),
     preferences: async () => ({}),
@@ -56,7 +61,17 @@ vi.mock('@/lib/api', async importOriginal => {
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
+const defaultPickerRun = async ({ sources }: { sources: { id: string }[] }) => ({
+  rows: sources.map(({ id }) => ({ symbol: id + '股', strategies: [] })),
+  summary: {
+    total: sources.length, combine: 'or' as const, combine_label: '并集',
+    as_of: '2026-12-28' as string | null, previous_as_of: null, added: sources.length, removed: 0,
+    first_snapshot: true, profit_yoy_label: '扣非增速', hot_updated_at: null, warnings: [],
+  },
+})
+
 beforeEach(() => {
+  vi.mocked(api.pickerRun).mockReset().mockImplementation(defaultPickerRun as any)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   host = document.createElement('div')
   document.body.append(host)
@@ -138,7 +153,14 @@ it.each(['切换策略', '运行失败', '修改参数'])('%s后锁定快照，�
   await waitForText('B股')
   expect(host.textContent).not.toContain('已过期')
   await click('一键回测')
-  expect(decodeURIComponent(host.querySelector('output')!.textContent!)).toBe('?symbols=B股&strategy=B')
+  const p = new URLSearchParams(host.querySelector('output')!.textContent!)
+  expect(p.get('symbols')).toBe('B股')
+  expect(p.get('strategy')).toBe('B')
+  expect(p.get('source')).toBe('stock-picker')
+  expect(p.get('as_of')).toBe('2026-12-28')
+  expect(p.get('snapshot_ver')).toContain(JSON.stringify('["technical","B"]'))
+  expect(p.get('snapshot_ver')).not.toContain(JSON.stringify('["technical","A"]'))
+  expect(p.get('share_asof_mode')).toBeNull()
 })
 
 it('多来源显示完整名单并阻止首条回测', async () => {
@@ -157,6 +179,104 @@ it('多来源显示完整名单并阻止首条回测', async () => {
 it('固定名单提示事后偏差', async () => {
   await runA()
   expect(host.textContent).toContain('事后/幸存者偏差')
+})
+
+function mockPickerRunWithAsOf(rows: string[], asOf: string | null): any {
+  return {
+    rows: rows.map(symbol => ({ symbol, strategies: [] })),
+    summary: {
+      total: rows.length, combine: 'or' as const, combine_label: '并集',
+      as_of: asOf, previous_as_of: null, added: rows.length, removed: 0,
+      first_snapshot: true, profit_yoy_label: '扣非增速', hot_updated_at: null, warnings: [],
+    },
+  }
+}
+
+it('PR-I1B 正常对照：D0 选股完成跳转回测携带 symbols/strategy/source/as_of/snapshot_ver（不捏造 share_asof_mode）', async () => {
+  vi.mocked(api.pickerRun).mockResolvedValueOnce(mockPickerRunWithAsOf(['000001.SZ'], '2026-12-30') as Awaited<ReturnType<typeof api.pickerRun>>)
+  await mount(<StockPicker />)
+  await waitForText('选A')
+  await click('选A')
+  await click('运行')
+  await waitForText('000001.SZ')
+  await click('一键回测')
+  const p = new URLSearchParams(host.querySelector('output')!.textContent!)
+  expect(p.get('symbols')).toBe('000001.SZ')
+  expect(p.get('strategy')).toBe('A')
+  expect(p.get('source')).toBe('stock-picker')
+  expect(p.get('as_of')).toBe('2026-12-30')
+  expect(p.get('snapshot_ver')).toBeTruthy()
+  expect(p.get('snapshot_ver')).toContain(JSON.stringify('["technical","A"]'))
+  expect(p.get('share_asof_mode')).toBeNull()
+})
+
+it('PR-I1B 快照 as_of 为 null 时不捏造日期参数；连续重跑与晚到旧响应不混入旧 symbols/as_of', async () => {
+  vi.mocked(api.pickerRun).mockReset()
+    .mockResolvedValueOnce(mockPickerRunWithAsOf(['A股'], '2026-12-29') as Awaited<ReturnType<typeof api.pickerRun>>)
+    .mockResolvedValueOnce(mockPickerRunWithAsOf(['B股'], null) as Awaited<ReturnType<typeof api.pickerRun>>)
+    .mockResolvedValueOnce(mockPickerRunWithAsOf(['B股'], '2026-12-30') as Awaited<ReturnType<typeof api.pickerRun>>)
+  await mount(<StockPicker />)
+  await waitForText('选A')
+  await click('选A')
+  await click('运行')
+  await waitForText('A股')
+  // 切到单一来源 B（先取消 A 再选 B）并连续重跑：第二次响应 summary.as_of=null 时 URL 不带旧 as_of=2026-12-29
+  await click('选A')
+  await click('选B')
+  await click('运行')
+  await waitForText('B股')
+  await click('一键回测')
+  let p = new URLSearchParams(host.querySelector('output')!.textContent!)
+  expect(p.get('symbols')).toBe('B股')
+  expect(p.get('strategy')).toBe('B')
+  expect(p.get('as_of')).toBeNull()
+  expect(p.get('snapshot_ver')).toContain(JSON.stringify('["technical","B"]'))
+
+  // 第三次选股 B 得到新快照 as_of=2026-12-30，严格绑定最新快照
+  await click('运行')
+  await flushPickerRuns()
+  await click('一键回测')
+  p = new URLSearchParams(host.querySelector('output')!.textContent!)
+  expect(p.get('as_of')).toBe('2026-12-30')
+})
+
+async function flushPickerRuns() {
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+it('PR-I1B 乱序故障注入：并发两次运行，晚到的第一次响应不覆盖第二次快照', async () => {
+  const deferred: Array<(v: any) => void> = []
+  vi.mocked(api.pickerRun).mockReset().mockImplementation(() => new Promise(resolve => deferred.push(resolve)) as unknown as Promise<Awaited<ReturnType<typeof api.pickerRun>>>)
+  await mount(<StockPicker />)
+  await waitForText('选A')
+  await click('选A')
+  await click('运行')
+  await click('选A')
+  await click('选B')
+  // 原生 disabled 期间直接触发 React onClick 模拟并发重入
+  const runBtn = button('运行')
+  const key = Object.keys(runBtn).find(k => k.startsWith('__reactProps$'))!
+  await act(async () => Reflect.get(runBtn, key).onClick())
+  expect(deferred).toHaveLength(2)
+
+  // 第二次（B）先返回；随后第一次（A）迟到返回
+  await act(async () => {
+    deferred[1](mockPickerRunWithAsOf(['B股'], '2026-12-30'))
+    await flushPickerRuns()
+  })
+  await waitForText('B股')
+  await act(async () => {
+    deferred[0](mockPickerRunWithAsOf(['A股'], '2026-12-28'))
+    await flushPickerRuns()
+  })
+  expect(host.textContent).toContain('B股')
+  expect(host.textContent).not.toContain('已过期')
+
+  await click('一键回测')
+  const p = new URLSearchParams(host.querySelector('output')!.textContent!)
+  expect(p.get('symbols')).toBe('B股')
+  expect(p.get('as_of')).toBe('2026-12-30')
+  expect(p.get('snapshot_ver')).toContain(JSON.stringify('["technical","B"]'))
 })
 
 it.each(['冷静', ''])('历史报告只用归档情绪 [%s]', async label => {
@@ -209,8 +329,8 @@ it('监控失败可重试，成功空响应才显示暂无', async () => {
 //    主区域内容取 `viewing?.content ?? content`（:246），日期取 `viewing?.as_of ?? meta?.as_of ?? marketQuery.data?.as_of`（:234）。
 // 3) reviewStore.ts:151-173 的 `setViewingReport`（以及 :138 `abortReviewGeneration`）在 src/ 全仓 **0 个生产调用方**；
 //    它写 store `phase='done'`/content/meta，只 abort 手动流 `abortCtrl`，不重置 SSE 的 `generatingSource`，与本地 `setViewing` 是两条不同路径。
-// 4) Review.tsx:169-173 effect：`phase === 'streaming' && viewing` 即 `setViewing(null)`（注释写明供「定时触发生成切回主流」），
-//    无日期/序号守卫 —— 见下方 KNOWN_PRODUCT_GAP_C1_REVIEW 实测表征。
+// 4) PR-I1B 起 Review.tsx 已移除 streaming 时强清 viewing 的 effect（老板 Item 159 e3190 批复）：
+//    后台定时流全程保留本地 viewing 历史归档，改为非打断角标「最新复盘生成中/已生成 · 点击切换」，仅显式点击后才切回。
 const REVIEW_D0_REPORT = {
   id: 'r-d0-c1',
   as_of: D0,
@@ -397,50 +517,143 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     expect(results.every(r => r.outcome === 'assertion_caught')).toBe(true)
   })
 
-  it('KNOWN_PRODUCT_GAP_C1_REVIEW 表征：迟到/进行中 D1 review_progress meta 经 streaming effect 清掉本地 viewing', async () => {
-    // KNOWN_PRODUCT_GAP_C1_REVIEW（真实产品行为表征，不在测试 PR 改产品）：
-    // 任务期望「切到 D0 归档后迟到的 D1 review_progress 不覆盖归档」。实测当前产品：
-    // 孤立 delta/done 不覆盖（上方绿灯用例）；但带 `meta` 的 D1 SSE 定时流会把 phase 置 streaming，
-    // 触发 Review.tsx:169-173 `if (phase === 'streaming' && viewing) setViewing(null)`，无日期/序号守卫地解除归档覆盖。
-    // 源码注释表明该 effect 本意是「定时复盘开始时切回生成流」，与 C1「归档不被迟到 D1 覆盖」验收口径存在产品策略冲突，需产品拍板。
+  const REVIEW_D0B_REPORT = {
+    id: 'r-d0b-c1',
+    as_of: '2024-05-09',
+    content: '另一份历史归档正文锚点-D0B',
+    emotion_label: '平稳',
+    emotion_score: 45,
+  }
+
+  function clickArchiveDate(dateText: string) {
+    const span = [...host.querySelectorAll('span')].find(s => s.textContent === dateText)
+    expect(span, `history item ${dateText}`).toBeTruthy()
+    return act(async () => span!.click())
+  }
+
+  function badgeButton(): HTMLButtonElement | null {
+    return host.querySelector('button[data-testid="review-live-switch-badge"]')
+  }
+
+  function assertD0RetainedWithSameDom(proseNode: Element, inputNode: HTMLInputElement) {
+    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
+    // jsdom 可验证：报告 .prose 与关注输入容器 DOM 引用未变（未卸载重挂载），组件本地状态保留
+    expect(host.querySelector('.prose')).toBe(proseNode)
+    const inputNow = host.querySelector('input[placeholder*="复盘关注点"]') as HTMLInputElement
+    expect(inputNow).toBe(inputNode)
+    expect(inputNow.value).toBe('关注半导体持续性')
+  }
+
+  // 注：真实像素级滚动位置保持为 [真实浏览器/Playwright 证据缺口]；此处 jsdom 仅核对容器 DOM 未重挂载、本地输入状态与选中态留存。
+  it('C1 老板批复 e3190 正常对照：后台流 meta/delta/done 三态保留 D0 历史正文/日期头/容器与选中项，角标提示且仅点击才切换', async () => {
     vi.mocked(api.reviewReportsList).mockResolvedValue({ reports: [REVIEW_D0_REPORT] } as Awaited<ReturnType<typeof api.reviewReportsList>>)
+    vi.mocked(api.overviewMarket).mockResolvedValue({
+      as_of: D1, emotion: { label: '亢奋' },
+    } as Awaited<ReturnType<typeof api.overviewMarket>>)
+    await mount(<><QuoteStreamBridge /><Review /></>)
+    await flushSse()
+    const es = esRegistry.instances[0]
+    act(() => es.emitOpen())
+    await clickArchiveDate(D0)
+    await flushSse()
+
+    const proseBefore = host.querySelector('.prose')!
+    const inputBefore = host.querySelector('input[placeholder*="复盘关注点"]') as HTMLInputElement
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(inputBefore, '关注半导体持续性')
+      inputBefore.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    // 选中项高亮（ring-1）保留核对
+    const d0RowBefore = [...host.querySelectorAll('span')].find(s => s.textContent === D0)!.parentElement!.parentElement!.parentElement!
+    expect(d0RowBefore.className).toContain('ring-1')
+
+    // 阶段 1：后台定时流开始 meta
+    act(() => es.emitNamed('review_progress', { type: 'meta', as_of: D1, emotion_score: 88, emotion_label: '亢奋' }))
+    await flushSse()
+    assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(d0RowBefore.className).toContain('ring-1')
+    expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
+
+    // 阶段 2：增量 delta（携 77.77 哨兵与新情绪）也不污染历史正文/日期头
+    act(() => es.emitNamed('review_progress', { type: 'delta', content: `D1流式增量${D1_SENTINEL}` }))
+    await flushSse()
+    assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
+
+    // 阶段 3：done 完成后仍停留在历史归档，角标变为已生成
+    act(() => es.emitNamed('review_progress', { type: 'done' }))
+    await flushSse()
+    assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(badgeButton()?.textContent).toContain('最新复盘已生成 · 点击切换')
+
+    // 晚到孤立 delta / done（77.77 哨兵）依然零污染、不抢回视图
+    act(() => {
+      es.emitNamed('review_progress', { type: 'delta', content: `D1迟到增量正文${D1_SENTINEL}` })
+      es.emitNamed('review_progress', { type: 'done' })
+    })
+    await flushSse()
+    assertD0RetainedWithSameDom(proseBefore, inputBefore)
+
+    // 仅显式点击角标后才切回最新实时视图
+    await act(async () => badgeButton()!.click())
+    await flushSse()
+    expect(badgeButton()).toBeNull()
+    expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).not.toBe(`历史复盘 · ${D0}`)
+    expect(host.querySelector('.prose')?.textContent).toContain(`D1流式增量${D1_SENTINEL}`)
+  })
+
+  it('C1 老板批复 e3190 故障注入：生成期间自由切换另一历史 D0B/D0 稳定驻留，晚到流消息零污染', async () => {
+    vi.mocked(api.reviewReportsList).mockResolvedValue({
+      reports: [REVIEW_D0B_REPORT, REVIEW_D0_REPORT],
+    } as Awaited<ReturnType<typeof api.reviewReportsList>>)
     await mount(<><QuoteStreamBridge /><Review /></>)
     await flushSse()
     const es = esRegistry.instances[0]
     act(() => es.emitOpen())
 
-    // 场景 1：已在看 D0 归档 → 迟到 D1 meta 到达 → viewing 被 effect 清空 → 随后的 D1 delta 进入主区域
-    let span = [...host.querySelectorAll('span')].find(s => s.textContent === D0)
-    await act(async () => span!.click())
-    await flushSse()
-    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
-
-    act(() => es.emitNamed('review_progress', { type: 'meta', as_of: D1 }))
-    await flushSse()
-    const afterMeta = readArchiveViewFrom(host, host.textContent ?? '')
-    // 实测当前产品：归档标题已消失，主区域切到流式生成态
-    expect(afterMeta.reportHeader).toBe('AI 正在复盘…')
-    expect(afterMeta.d0SubtitlePresent).toBe(false)
-
-    act(() => es.emitNamed('review_progress', { type: 'delta', content: `D1流式正文${D1_SENTINEL}` }))
-    await flushSse()
-    const afterDelta = readArchiveViewFrom(host, host.textContent ?? '')
-    expect(afterDelta.prose).toContain(`D1流式正文${D1_SENTINEL}`)
-    expect(afterDelta.prose).not.toContain(REVIEW_D0_REPORT.content)
-
-    // 收尾当前 SSE 流，避免 generatingSource 泄漏
-    act(() => es.emitNamed('review_progress', { type: 'done' }))
-    await flushSse()
-
-    // 场景 2：D1 SSE 已在 streaming 时用户点 D0 归档 → effect 在同一轮提交后立刻清掉 viewing，归档无法驻留
+    // 后台流已进入 streaming（此时用户未看历史，正常显示实时流）
     act(() => {
       es.emitNamed('review_progress', { type: 'meta', as_of: D1 })
+      es.emitNamed('review_progress', { type: 'delta', content: 'D1第一段实时流' })
     })
     await flushSse()
-    span = [...host.querySelectorAll('span')].find(s => s.textContent === D0)
-    await act(async () => span!.click())
+
+    // 生成中用户打开另一份历史 D0B → 必须打开并驻留，不被踢回流
+    await clickArchiveDate(REVIEW_D0B_REPORT.as_of)
     await flushSse()
-    expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).toBe('AI 正在复盘…')
+    expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).toBe(`历史复盘 · ${REVIEW_D0B_REPORT.as_of}`)
+    expect(host.querySelector('.prose')?.textContent).toContain(REVIEW_D0B_REPORT.content)
+    expect(host.textContent).toContain(`${REVIEW_D0B_REPORT.as_of} · 情绪 平稳 45`)
+    const d0bProse = host.querySelector('.prose')!
+
+    act(() => es.emitNamed('review_progress', { type: 'delta', content: `继续生成${D1_SENTINEL}` }))
+    await flushSse()
+    expect(host.querySelector('.prose')).toBe(d0bProse)
+    expect(host.querySelector('.prose')?.textContent).toContain(REVIEW_D0B_REPORT.content)
+    expect(host.querySelector('.prose')?.textContent).not.toContain(String(D1_SENTINEL))
+
+    // 生成中再切回 D0，直到 done 与迟到消息后仍驻留 D0
+    await clickArchiveDate(D0)
+    await flushSse()
+    const d0Prose = host.querySelector('.prose')!
+    act(() => {
+      es.emitNamed('review_progress', { type: 'delta', content: `D0切换后的迟到增量${D1_SENTINEL}` })
+      es.emitNamed('review_progress', { type: 'done' })
+    })
+    await flushSse()
+    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
+    expect(host.querySelector('.prose')).toBe(d0Prose)
+
+    // 晚到带 meta 的新一轮脉冲若紧随 done 而来（异常重放）：即便进入 streaming 也不清历史，但用户仍可显式点角标离开
+    act(() => {
+      es.emitNamed('review_progress', { type: 'meta', as_of: D1 })
+      es.emitNamed('review_progress', { type: 'delta', content: `D1重放${D1_SENTINEL}` })
+    })
+    await flushSse()
+    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
+    expect(host.querySelector('.prose')).toBe(d0Prose)
+    expect(badgeButton()).toBeTruthy()
     act(() => es.emitNamed('review_progress', { type: 'done' }))
     await flushSse()
   })
