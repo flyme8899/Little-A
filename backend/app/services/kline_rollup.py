@@ -35,6 +35,7 @@
      ``coverage = "partial"``, 否则 ``"full"``; 周期触及离线日历覆盖范围外时
      fail-closed 标 ``coverage = "unknown"`` (``expected_trading_days = None``),
      绝不猜测伪造 ``"full"``; 日历窗外仍按 ``weekday() >= 5`` 剔除周末脏行;
+     日历窗外周末脏行与窗内已知休市日行统一静默跳过 (不计入 ``invalid_bar_count``);
    - 有效日线须满足几何一致性 ``low <= min(open, close) <= max(open, close) <= high``
      且全为有限正数; 坏行 (NaN / Inf / <=0 / 几何矛盾) 剔除并计入
      ``invalid_bar_count`` / ``dropped_invalid_rows``, 绝不混入桶 OHLC;
@@ -367,22 +368,40 @@ def _is_bucket_closed(
       收盘 (``last_trading_day <= as_of`` 且北京当前时间已过该日 15:00) 与数据
       新鲜度到位 (本桶实际 ``last_bar_date >= last_trading_day``, 或全市场最新
       同步日 ``data_synced_as_of >= last_trading_day``);
-    - 日历窗外未知 (``last_trading_day is None``): 退化为自然周期结束日判定:
-      ``period_end < as_of`` 且北京当前时间已过 ``period_end`` 当日 15:00, 且
-      (``data_synced_as_of is None`` 或 ``period_end <= data_synced_as_of``);
-      ``coverage`` 仍保持 ``unknown``, 绝不猜测 ``full``。
+    - 日历窗外未知 (``last_trading_day is None``): 取周期内最后一个工作日
+      ``last_weekday`` (由 ``period_end`` 向前跳过周末) 统一判定, 消除周日与
+      周五同步日的错配: ``last_weekday > as_of`` → 临时桶; 北京当前时间尚未过
+      ``last_weekday`` 15:00 → 临时桶; 历史已完成周期 (``last_weekday < now_date``)
+      在 ``data_synced_as_of is None`` / 同步日已到 / 本桶末根 bar 已到任一成立时
+      判已收盘; 当天刚过 15:00 (``last_weekday == now_date``) 严格要求本桶末根
+      bar 或显式同步日 >= ``last_weekday``。``coverage`` 仍保持 ``unknown``,
+      绝不猜测 ``full``。
     """
     now_date = now_cn.date()
     now_time = now_cn.time()
     if last_trading_day is None:
-        if period_end >= as_of:
+        # 日历窗外: 用周期内最后一个工作日 last_weekday 对齐窗内外收盘语义
+        # (周日 period_end 与周五最后交易日/同步日不再错配)。
+        last_weekday = period_end
+        while last_weekday.weekday() >= 5:
+            last_weekday -= timedelta(days=1)
+        if last_weekday > as_of:
             return False
-        if not (
-            period_end < now_date
-            or (period_end == now_date and now_time >= _DAILY_BAR_CLOSE_TIME)
+        if last_weekday > now_date or (
+            last_weekday == now_date and now_time < _DAILY_BAR_CLOSE_TIME
         ):
             return False
-        return data_synced_as_of is None or period_end <= data_synced_as_of
+        if last_weekday < now_date:
+            # 历史已完成周期: 无同步日信息 / 同步日已到 / 本桶末根 bar 已到 → 已收盘。
+            return (
+                data_synced_as_of is None
+                or data_synced_as_of >= last_weekday
+                or last_bar_date >= last_weekday
+            )
+        # last_weekday == now_date 且已过 15:00: 严格要求当日数据到位。
+        return last_bar_date >= last_weekday or (
+            data_synced_as_of is not None and data_synced_as_of >= last_weekday
+        )
     if last_trading_day > as_of:
         return False
     if not (

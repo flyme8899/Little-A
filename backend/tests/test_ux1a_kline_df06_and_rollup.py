@@ -1071,8 +1071,8 @@ def test_calendar_out_of_coverage_fail_closed_unknown_never_full() -> None:
     assert week_result["has_provisional_bar"] is False
     assert week_result["provisional_notice"] is None
 
-    # 2028-01 自然月完全在离线日历窗外: coverage=unknown; 且 as_of=月末当日,
-    # 自然周期尚未严格结束 (period_end == as_of) → 仍为未收盘临时桶。
+    # 2028-01 自然月完全在离线日历窗外: coverage=unknown; 月末工作日 1/31 已早于
+    # 当前北京日期 (now=2028-02-01) 且无同步日信息 → 历史已完成周期已收盘。
     month_result = rollup.rollup_daily_bars(
         [_bar(date(2028, 1, 4), 10.0, 10.5, 9.5, 10.2)],
         symbol=SYMBOL,
@@ -1084,11 +1084,25 @@ def test_calendar_out_of_coverage_fail_closed_unknown_never_full() -> None:
     month_bucket = month_result["bars"][0]
     assert month_bucket["coverage"] == "unknown"
     assert month_bucket["expected_trading_days"] is None
-    assert month_bucket["is_closed"] is False
-    assert month_result["has_provisional_bar"] is True
-    assert month_result["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+    assert month_bucket["is_closed"] is True
+    assert month_result["has_provisional_bar"] is False
+    assert month_result["provisional_notice"] is None
 
-    # as_of 越过自然月末后 → 窗外历史月桶 is_closed=True (coverage 仍 unknown)。
+    # 窗外当天刚过 15:00 且未同步当日收盘/末根 bar 未到 1/31 → 仍为临时桶。
+    month_same_day = rollup.rollup_daily_bars(
+        [_bar(date(2028, 1, 4), 10.0, 10.5, 9.5, 10.2)],
+        symbol=SYMBOL,
+        period="month",
+        adjustment="forward",
+        as_of=date(2028, 1, 31),
+        now=_at(date(2028, 1, 31), 15, 1, 0),
+    )
+    assert month_same_day["bars"][0]["coverage"] == "unknown"
+    assert month_same_day["bars"][0]["is_closed"] is False
+    assert month_same_day["has_provisional_bar"] is True
+    assert month_same_day["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+
+    # as_of 越过自然月末后 → 窗外历史月桶同样 is_closed=True (coverage 仍 unknown)。
     month_closed_result = rollup.rollup_daily_bars(
         [_bar(date(2028, 1, 4), 10.0, 10.5, 9.5, 10.2)],
         symbol=SYMBOL,
@@ -2111,3 +2125,194 @@ def test_r2_p2_rollup_endpoint_wires_data_synced_as_of_freshness(monkeypatch) ->
     assert failing_body["data_synced_as_of"] is None
     assert failing_body["bars"][0]["is_closed"] is False
     assert failing_body["has_provisional_bar"] is True
+
+
+# ──────────────────────────────────────────────────────────────────────
+# R3 单点封口回归 (Grok R2 唯一 P2-1: 窗外分支对齐 last_weekday)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _r3_june_2025_week_bars() -> list[dict]:
+    """2025-06-02 (周一) .. 2025-06-06 (周五) 五个工作日 bar (离线日历窗外)。"""
+    return [
+        _bar(date(2025, 6, 2) + timedelta(days=offset), 10.0 + offset, 10.5 + offset, 9.5 + offset, 10.2 + offset)
+        for offset in range(5)
+    ]
+
+
+def test_r3_p2_month_outside_coverage_closed_on_last_weekday() -> None:
+    """[R2 P2-1] 窗外月桶: as_of=月末工作日且 now 已越过 → is_closed=True、coverage=unknown。"""
+    now = _at(date(2027, 1, 1), 10, 0)
+    cases = [
+        (
+            date(2025, 12, 31),
+            [
+                _bar(date(2025, 12, 1), 10.0, 10.5, 9.5, 10.2),
+                _bar(date(2025, 12, 2), 10.2, 10.6, 10.0, 10.4),
+            ],
+        ),
+        (date(2025, 6, 30), _r3_june_2025_week_bars()),
+    ]
+    for as_of, rows in cases:
+        result = rollup.rollup_daily_bars(
+            rows,
+            symbol=SYMBOL,
+            period="month",
+            adjustment="forward",
+            as_of=as_of,
+            now=now,
+            exclude_provisional=True,
+        )
+        assert len(result["bars"]) == 1
+        bucket = result["bars"][0]
+        assert type(bucket["is_closed"]) is bool
+        assert bucket["is_closed"] is True
+        assert bucket["coverage"] == "unknown"
+        assert bucket["expected_trading_days"] is None
+        assert bucket["last_trading_day"] is None
+        assert result["has_provisional_bar"] is False
+        assert result["provisional_notice"] is None
+        assert result["excluded_provisional_bars"] == 0
+        _assert_strict_json(result)
+
+
+def test_r3_p2_week_as_of_friday_and_sunday_closed() -> None:
+    """[R2 P2-1] 2025-06-02 周: as_of=周五 (6/6) 或周日 (6/8) 均为已收盘, exclude 不剔除。"""
+    bars = _r3_june_2025_week_bars()
+    now = _at(date(2027, 1, 1), 10, 0)
+    for as_of in (date(2025, 6, 6), date(2025, 6, 8)):
+        result = rollup.rollup_daily_bars(
+            bars,
+            symbol=SYMBOL,
+            period="week",
+            adjustment="forward",
+            as_of=as_of,
+            now=now,
+            exclude_provisional=True,
+        )
+        assert len(result["bars"]) == 1
+        bucket = result["bars"][0]
+        assert bucket["first_bar_time"].startswith("2025-06-02")
+        assert bucket["bar_count"] == 5
+        assert bucket["is_closed"] is True
+        assert bucket["coverage"] == "unknown"
+        assert bucket["expected_trading_days"] is None
+        assert result["has_provisional_bar"] is False
+        assert result["provisional_notice"] is None
+        assert result["excluded_provisional_bars"] == 0
+
+
+def test_r3_p2_week_as_of_thursday_is_provisional() -> None:
+    """[R2 P2-1] 2025-06-02 周: as_of=周四 (6/5) 仍早于最后工作日 6/6 → 临时桶。"""
+    bars = _r3_june_2025_week_bars()
+    now = _at(date(2027, 1, 1), 10, 0)
+    as_of = date(2025, 6, 5)
+    result = rollup.rollup_daily_bars(
+        bars,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+    )
+    assert len(result["bars"]) == 1
+    bucket = result["bars"][0]
+    assert bucket["first_bar_time"].startswith("2025-06-02")
+    assert bucket["last_bar_time"].startswith("2025-06-05")
+    assert bucket["bar_count"] == 4  # 6/6 周五 bar 被 as_of=6/5 PIT 剔除
+    assert bucket["coverage"] == "unknown"
+    assert bucket["expected_trading_days"] is None
+    assert bucket["is_closed"] is False
+    assert bucket["invalid_bar_count"] == 0
+    assert result["has_provisional_bar"] is True
+    assert result["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+
+    excluded = rollup.rollup_daily_bars(
+        bars,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        exclude_provisional=True,
+    )
+    assert excluded["bars"] == []
+    assert excluded["excluded_provisional_bars"] == 1
+    assert excluded["has_provisional_bar"] is False
+    assert excluded["provisional_notice"] is None
+
+
+def test_r3_p2_future_outside_coverage_same_day_last_weekday_freshness() -> None:
+    """[R2 P2-1] 2028-03-10 (周五, 窗外) 当天 15:01 缺周五 bar: 同日分支用
+    last_weekday (周五) 判新鲜度, 不再错配到周日 period_end。"""
+    rows = [
+        _bar(date(2028, 3, 6) + timedelta(days=offset), 10.0 + offset, 10.5 + offset, 9.5 + offset, 10.2 + offset)
+        for offset in range(4)  # 3/6 周一 .. 3/9 周四, 缺 3/10 周五
+    ]
+    as_of = date(2028, 3, 10)
+    now = _at(date(2028, 3, 10), 15, 1, 0)
+
+    for synced in (date(2028, 3, 9), None):
+        stale = rollup.rollup_daily_bars(
+            rows,
+            symbol=SYMBOL,
+            period="week",
+            adjustment="forward",
+            as_of=as_of,
+            now=now,
+            data_synced_as_of=synced,
+        )
+        stale_bucket = stale["bars"][0]
+        assert stale_bucket["last_trading_day"] is None
+        assert stale_bucket["coverage"] == "unknown"
+        assert stale_bucket["is_closed"] is False
+        assert stale["has_provisional_bar"] is True
+        assert stale["provisional_notice"] == PROVISIONAL_NOTICE_LITERAL
+
+    # 全市场同步到周五 2028-03-10 当日 (不是周日 03-12) 即满足新鲜度 → 已收盘。
+    fresh = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=date(2028, 3, 10),
+    )
+    fresh_bucket = fresh["bars"][0]
+    assert fresh_bucket["is_closed"] is True
+    assert fresh_bucket["coverage"] == "unknown"
+    assert fresh_bucket["expected_trading_days"] is None
+    assert fresh["data_synced_as_of"] == "2028-03-10"
+    assert fresh["has_provisional_bar"] is False
+    assert fresh["provisional_notice"] is None
+
+    # 当日 15:00 前仍未收盘 → 即使同步日已有当日也为临时桶。
+    before_close = rollup.rollup_daily_bars(
+        rows,
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=_at(date(2028, 3, 10), 14, 59, 59),
+        data_synced_as_of=date(2028, 3, 10),
+    )
+    assert before_close["bars"][0]["is_closed"] is False
+    assert before_close["has_provisional_bar"] is True
+
+    # 补齐周五 bar: 本桶末根 bar >= last_weekday → 无同步日信息也可判已收盘。
+    complete = rollup.rollup_daily_bars(
+        [
+            *rows,
+            _bar(date(2028, 3, 10), 14.0, 14.5, 13.5, 14.2),
+        ],
+        symbol=SYMBOL,
+        period="week",
+        adjustment="forward",
+        as_of=as_of,
+        now=now,
+        data_synced_as_of=None,
+    )
+    assert complete["bars"][0]["bar_count"] == 5
+    assert complete["bars"][0]["is_closed"] is True
+    assert complete["has_provisional_bar"] is False
