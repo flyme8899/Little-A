@@ -1,25 +1,31 @@
 """K 线 / 同步 API。"""
 from __future__ import annotations
 
+import concurrent.futures as _cf
+import contextlib
 import gzip
 import json
 import logging
 import math
-from datetime import date, timedelta
-from pathlib import Path
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta
 from functools import lru_cache
-from typing import Optional
+from pathlib import Path
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from app.services.json_safe import json_safe
-from app.indicators.pipeline import compute_enriched, compute_enriched_single
-from app.market_time import cn_now, cn_today, in_continuous_session
-from app.price_limits import is_no_limit_day, is_risk_warning_name, parse_listing_date, price_limit_pct
 from app.db_safe import is_valid_ext_ident
-from app.services import kline_sync, trading_day
-from app.services import minute_adjust
+from app.indicators.pipeline import compute_enriched
+from app.market_time import cn_now, cn_today, in_continuous_session
+from app.price_limits import (
+    is_no_limit_day,
+    is_risk_warning_name,
+    parse_listing_date,
+    price_limit_pct,
+)
+from app.services import kline_rollup, kline_sync, minute_adjust, trading_day
+from app.services.json_safe import json_safe
 from app.services.price_basis import minute_prev_close, minute_reads_are_adjusted, repo_data_dir
 
 logger = logging.getLogger(__name__)
@@ -45,7 +51,7 @@ def _gzip_payload(request: Request, payload: dict, *, pref_key: str) -> dict | R
     if getter is not None:
         try:
             compress_on = bool(getter())
-        except Exception:  # 偏好读取异常按不压缩返回原样
+        except Exception:  # noqa: BLE001 — 偏好读取异常按不压缩返回原样
             compress_on = False
     # 统一走共享实现 (app.services.json_safe): 语义与原先本地的 _json_safe 一致,
     # 只是多覆盖 numpy 标量与 datetime/Path —— gzip 分支仍然要自己消毒, 因为它是
@@ -87,7 +93,7 @@ def _name_pinyin_keys(name: str) -> tuple[str, ...]:
     非汉字字符原样保留: '万科A' -> ('WKA',)。
     股票名总量有限且不变, lru_cache 命中后单次查询 ≈ dict 查找, 全市场遍历 < 1ms。
     """
-    from pypinyin import pinyin, Style
+    from pypinyin import Style, pinyin
     if not name:
         return ()
     keys = [""]
@@ -256,7 +262,7 @@ def _get_asset_info(repo, symbol: str, asset_type: str) -> dict:
         if hit.is_empty():
             return {}
         return {"name": hit["name"][0]}
-    except Exception:
+    except Exception:  # noqa: BLE001 — 资产维表查询失败按空信息降级
         return {}
 
 
@@ -300,7 +306,7 @@ def _get_price_limit_info(
             hit = instruments.filter(pl.col("symbol") == symbol).select(available).head(1)
             if not hit.is_empty():
                 row = hit.to_dicts()[0]
-    except Exception:
+    except Exception:  # noqa: BLE001 — 维表缺失/异常按规则口径降级
         row = None
 
     # 注册制新股上市初期无涨跌幅: listing_date 命中窗口时 no_limit=True,
@@ -357,7 +363,7 @@ def _get_previous_closes(
             end,
             columns=["date", "close", "raw_close"],
         ).sort("date")
-    except Exception:
+    except Exception:  # noqa: BLE001 — 日线读取失败按无昨收降级
         daily = None
     if daily is None or daily.is_empty() or "date" not in daily.columns or "close" not in daily.columns:
         return {trade_date: None for trade_date in trade_dates}
@@ -414,9 +420,13 @@ def get_daily(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
     days: int = Query(120, ge=10, le=2000),
-    start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
-    end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
-    ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    start_date: str | None = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
+    end_date: str | None = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
+    ext_columns: str | None = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    adjustment: Annotated[
+        Literal["none", "forward"] | None,
+        Query(description="受控复权口径: 仅 none(原始价) | forward(前复权); 不传保持既有默认行为"),
+    ] = None,
 ):
     """读取本地 enriched 表中某只股票的日 K。
 
@@ -424,17 +434,19 @@ def get_daily(
     - Free 用户: 若 enriched 表里没有该股票, 实时拉取 + 本地算 enriched 返回
     - ext_columns: 可选，动态 LEFT JOIN 扩展数据表，结果平铺到 stock_info.ext 下
       (key 为 "{config_id}__{field_name}")，供日K信息条等场景展示自定义字段
+    - adjustment: 受控契约可选参数。不传时保持旧行为(前复权 OHLC, 历史行字段不变,
+      live 行按 DF-06 补齐 raw_*); 传入 none/forward 时响应受控契约: 所有行统一
+      raw_open/raw_high/raw_low/raw_close 齐备, OHLC 按所选口径投影, 并回传
+      ``adjustment``。合法枚举仅 none | forward, 其它值 422 拒收。
     """
     import polars as pl
 
+    adjustment = _validate_daily_adjustment(adjustment)
     repo = request.app.state.repo
     # 未传 end_date 时用北京今天: 实时注入只在内存缓存命中时补当日 K,
     # 缓存冷时 parquet 当日行能否进结果取决于这个窗口右端。
     end = date.fromisoformat(end_date) if end_date else cn_today()
-    if start_date:
-        start = date.fromisoformat(start_date)
-    else:
-        start = end - timedelta(days=days)
+    start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
 
     asset_type = repo.resolve_asset_type(symbol)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
@@ -449,9 +461,12 @@ def get_daily(
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"TickFlow fetch failed: {e}") from e
         if raw.is_empty():
+            empty_resp = {"symbol": symbol, "name": stock_name, "stock_info": stock_info, "rows": []}
+            if adjustment is not None:
+                empty_resp["adjustment"] = adjustment
             return _gzip_payload(
                 request,
-                {"symbol": symbol, "name": stock_name, "stock_info": stock_info, "rows": []},
+                empty_resp,
                 pref_key="daily_batch_compress",
             )
         # 拉除权因子做前复权 (Starter+ 有权限), 否则空 df → compute_enriched 退回未复权
@@ -465,9 +480,17 @@ def get_daily(
             logger.debug("单股除权因子拉取失败 %s: %s", symbol, e)
         enriched = compute_enriched(raw, factors=factors)
         rows = enriched.tail(days).to_dicts()
+        if adjustment is not None:
+            rows = [
+                kline_rollup.project_row_adjustment(row, adjustment) for row in rows
+            ]
         # 即使 live 模式也尝试追加实时蜡烛
-        rows = _maybe_inject_live_candle(request, symbol, rows, asset_type)
+        rows = _maybe_inject_live_candle(
+            request, symbol, rows, asset_type, adjustment=adjustment
+        )
         resp = {"symbol": symbol, "name": stock_name, "stock_info": stock_info, "rows": rows, "source": "live"}
+        if adjustment is not None:
+            resp["adjustment"] = adjustment
         return _gzip_payload(
             request,
             _attach_candle_markers(_attach_ext(resp, repo, symbol, ext_columns)),
@@ -475,11 +498,17 @@ def get_daily(
         )
 
     rows = df.to_dicts()
+    if adjustment is not None:
+        rows = [kline_rollup.project_row_adjustment(row, adjustment) for row in rows]
 
     # 追加/覆盖今日实时蜡烛
-    rows = _maybe_inject_live_candle(request, symbol, rows, asset_type)
+    rows = _maybe_inject_live_candle(
+        request, symbol, rows, asset_type, adjustment=adjustment
+    )
 
     resp = {"symbol": symbol, "name": stock_name, "stock_info": stock_info, "rows": rows, "source": "enriched"}
+    if adjustment is not None:
+        resp["adjustment"] = adjustment
     return _gzip_payload(
         request,
         _attach_candle_markers(_attach_ext(resp, repo, symbol, ext_columns)),
@@ -501,7 +530,7 @@ def _attach_candle_markers(resp: dict) -> dict:
     return out
 
 
-def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> dict:
+def _attach_ext(resp: dict, repo, symbol: str, ext_columns: str | None) -> dict:
     """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据，平铺到 stock_info['ext']。
 
     key 形如 "{config_id}__{field_name}"，与自选列表 enriched 接口保持一致。
@@ -541,14 +570,39 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
     return resp
 
 
+_DAILY_RAW_KEYS: tuple[str, ...] = ("raw_open", "raw_high", "raw_low", "raw_close")
+
+
+def _validate_daily_adjustment(adjustment: str | None) -> str | None:
+    """受控日 K 复权口径校验: 仅 None(旧调用保持原行为) | none | forward。
+
+    FastAPI 查询参数用 Literal 已先在入口返回 422; 此处兜底直接函数调用与
+    service 层口径, 任何 ``raw`` / ``qfq`` / 未知字符串一律 422 拒收。
+    """
+    if adjustment is None:
+        return None
+    try:
+        return kline_rollup.validate_adjustment(adjustment)
+    except kline_rollup.KlineRollupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def _latest_live_candle(
     request: Request,
     symbol: str,
     asset_type: str = "stock",
     *,
     refresh_asset: bool = True,
+    adjustment: str | None = None,
 ) -> dict | None:
-    """从内存缓存读取单只标的的当日实时 enriched 行。"""
+    """从内存缓存读取单只标的的当日实时 enriched 行。
+
+    DF-06 / CF-15: live 行统一补齐准确的 raw_open / raw_high / raw_low /
+    raw_close。受控 adjustment="none" 时 OHLC 切换为原始价口径; "forward"
+    或 None (旧契约) 时 OHLC 为前复权价, raw_* 仍恒为原始价且精确满足
+    ``adjusted = raw * (adjusted_close / raw_close)``。绝不伪造或静默补零。
+    """
+    adjustment = _validate_daily_adjustment(adjustment)
 
     if asset_type == "stock":
         qs = getattr(request.app.state, "quote_service", None)
@@ -578,30 +632,51 @@ def _latest_live_candle(
         if not q:
             return None
         q = q[0]
-    except Exception:
+    except Exception:  # noqa: BLE001 — 缓存行解析失败时不注入实时 K, 不阻断日 K
         return None
 
-    close_price = q.get("close")
-    if not close_price or close_price <= 0:
+    close_price = kline_rollup.finite_positive(q.get("close"))
+    if close_price is None:
         return None
 
     # 沿用完整日K接口原有的实时行投影, 避免增量接口形成第二套字段契约。
     # API 在非交易时段可能返回 open/high/low=0, 用 close 填充避免异常蜡烛。
-    raw_open = q.get("open")
-    raw_high = q.get("high")
-    raw_low = q.get("low")
+    open_value = kline_rollup.finite_positive(q.get("open"))
+    high_value = kline_rollup.finite_positive(q.get("high"))
+    low_value = kline_rollup.finite_positive(q.get("low"))
+    adjusted_open = open_value if open_value is not None else close_price
+    adjusted_high = high_value if high_value is not None else close_price
+    adjusted_low = low_value if low_value is not None else close_price
     live_row = {
         "date": str(enriched_date),
         "symbol": symbol,
-        "open": raw_open if raw_open and raw_open > 0 else close_price,
-        "high": raw_high if raw_high and raw_high > 0 else close_price,
-        "low": raw_low if raw_low and raw_low > 0 else close_price,
+        "open": adjusted_open,
+        "high": adjusted_high,
+        "low": adjusted_low,
         "close": close_price,
         "volume": q.get("volume"),
         "amount": q.get("amount"),
         "change_pct": q.get("change_pct"),
         "is_live": True,
     }
+    # 原始价投影: 优先使用实时源行自带的 raw_*, 缺失时按同一复权因子反推
+    # (与仓库既有 raw_of 口径一致); 非有限/<=0 一律 None, 绝不补零。
+    raw_probe: dict = {
+        "open": adjusted_open,
+        "high": adjusted_high,
+        "low": adjusted_low,
+        "close": close_price,
+    }
+    for key in _DAILY_RAW_KEYS:
+        if key in q:
+            raw_probe[key] = q[key]
+    raw_fields = kline_rollup.raw_ohlc_from_row(raw_probe)
+    live_row.update(raw_fields)
+    if adjustment == "none":
+        live_row["open"] = raw_fields["raw_open"]
+        live_row["high"] = raw_fields["raw_high"]
+        live_row["low"] = raw_fields["raw_low"]
+        live_row["close"] = raw_fields["raw_close"]
     for key in ("ma5", "ma10", "ma20", "ma30", "ma60",
                 "macd_dif", "macd_dea", "macd_hist",
                 "kdj_k", "kdj_d", "kdj_j",
@@ -613,9 +688,18 @@ def _latest_live_candle(
     return live_row
 
 
-def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], asset_type: str = "stock") -> list[dict]:
+def _maybe_inject_live_candle(
+    request: Request,
+    symbol: str,
+    rows: list[dict],
+    asset_type: str = "stock",
+    *,
+    adjustment: str | None = None,
+) -> list[dict]:
     """如果有当日实时 enriched 数据, 用实时数据生成今日蜡烛并追加/覆盖。"""
-    live_row = _latest_live_candle(request, symbol, asset_type)
+    live_row = _latest_live_candle(
+        request, symbol, asset_type, adjustment=adjustment
+    )
     if live_row is None:
         return rows
 
@@ -637,16 +721,133 @@ def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], a
 def get_daily_latest(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
+    adjustment: Annotated[
+        Literal["none", "forward"] | None,
+        Query(description="受控复权口径: 仅 none(原始价) | forward(前复权); 不传保持既有默认行为"),
+    ] = None,
 ):
-    """返回内存中的当日单行 K 线, 供详情页实时增量更新。"""
+    """返回内存中的当日单行 K 线, 供详情页实时增量更新。
+
+    row 恒含 raw_open/raw_high/raw_low/raw_close; 传 adjustment=none 时
+    OHLC 切换为原始价口径并回传 adjustment (非法值 422)。
+    """
+    adjustment = _validate_daily_adjustment(adjustment)
     repo = request.app.state.repo
     asset_type = repo.resolve_asset_type(symbol)
-    row = _latest_live_candle(request, symbol, asset_type, refresh_asset=False)
-    return {
+    row = _latest_live_candle(
+        request, symbol, asset_type, refresh_asset=False, adjustment=adjustment
+    )
+    resp = {
         "symbol": symbol,
         "row": row,
         "source": "live" if row is not None else "none",
     }
+    if adjustment is not None:
+        resp["adjustment"] = adjustment
+    return resp
+
+
+def _rollup_data_synced_as_of(repo, asset_type: str) -> date | None:
+    """只读查询仓库本地日线最新已同步落盘交易日 (不可查时 fail-closed 返回 None)。
+
+    - 优先 ``repo.latest_enriched_date(asset_type)`` (与 rollup 读取的 enriched
+      分区同源); stock 缺省时再回退 ``repo.latest_daily_date()``;
+    - 仅用于周期桶收盘数据新鲜度判定 (``is_closed``), 不参与任何价格聚合;
+    - 属性缺失 / 抛错 / 返回非日期 → ``None``, 由 service 严格判临时桶。
+    """
+    if asset_type == "stock":
+        candidates: list[tuple[str, tuple]] = [
+            ("latest_enriched_date", (asset_type,)),
+            ("latest_daily_date", ()),
+        ]
+    else:
+        candidates = [("latest_enriched_date", (asset_type,))]
+    for method_name, args in candidates:
+        try:
+            getter = getattr(repo, method_name, None)
+        except Exception:  # noqa: BLE001 — 只读探测, 不可查按 None
+            continue
+        if not callable(getter):
+            continue
+        try:
+            value = getter(*args)
+        except Exception:  # noqa: BLE001 — 只读探测, 不可查按 None
+            continue
+        if isinstance(value, datetime):
+            value = value.date()
+        if isinstance(value, str):
+            try:
+                value = date.fromisoformat(value[:10])
+            except ValueError:
+                continue
+        if isinstance(value, date):
+            return value
+    return None
+
+
+@router.get("/{symbol}/rollup")
+def get_kline_rollup(
+    request: Request,
+    symbol: str,
+    period: Annotated[
+        Literal["week", "month"],
+        Query(description="聚合周期: week=交易日历周(ISO 周一至周日) / month=自然月"),
+    ] = "week",
+    adjustment: Annotated[
+        Literal["none", "forward"],
+        Query(description="复权口径: 仅 none(不复权) | forward(前复权); raw/qfq/其它值 422 拒收"),
+    ] = "forward",
+    as_of: Annotated[
+        date | None,
+        Query(description="PIT 截点(北京时间交易日, 默认北京今天); 严格 trade_date <= as_of 先过滤"),
+    ] = None,
+    exclude_provisional: Annotated[
+        bool,
+        Query(description="true 时剔除当期未收盘临时桶(is_closed=False)"),
+    ] = False,
+):
+    """周 K / 月 K OHLCV 只读聚合端点 (PR-UX1A, 严格 5 条硬口径)。
+
+    - 源: 仅交易日日线; 时区 Asia/Shanghai; 周按交易日历周, 月按自然月
+      (交易日/边界/末交易日复用 cn_trading_calendar 离线日历, 不另写漂移日历);
+    - 桶: OHLCV + first_bar_time/last_bar_time/bar_count/is_closed/coverage
+      + expected_trading_days + amount/volume 覆盖状态;
+    - 复权: 整段同一口径, 仅 none | forward, 非法值 422 拒收;
+    - 未收盘临时桶: is_closed=False + has_provisional_bar/provisional_notice;
+      收盘判定结合北京当前时间与仓库日线最新同步日 (data_synced_as_of) 的数据
+      新鲜度, 防止收盘后日线尚未入库时残缺末桶被误标已收盘;
+    - 停牌不造零柱, 部分停牌 coverage=partial, 日历窗外 coverage=unknown;
+      坏行 (NaN/Inf/<=0/OHLC 几何矛盾) 剔除并计入 invalid_bar_count /
+      dropped_invalid_rows;
+    - PIT: 先按 trade_date <= as_of 物理过滤, 再分组与计算 OHLCV;
+    - 只读: 仅读取本地日线, 不写库、不触发任何外部同步/网络请求。
+    """
+    adjustment = _validate_daily_adjustment(adjustment) or "forward"
+    repo = request.app.state.repo
+    asset_type = repo.resolve_asset_type(symbol)
+    cutoff = as_of or cn_today()
+    data_synced_as_of = _rollup_data_synced_as_of(repo, asset_type)
+    columns = ["date", "open", "high", "low", "close", "volume", "amount"]
+    if asset_type != "index":
+        # 指数无复权需求 (不读 raw_*); 股票/ETF enriched 落盘含原始价列。
+        columns.extend(("raw_close", "raw_high", "raw_low"))
+    df = repo.get_daily_asset(
+        asset_type, symbol, date(1990, 1, 1), cutoff, columns=columns
+    )
+    rows = df.to_dicts() if df is not None and not df.is_empty() else []
+    try:
+        return kline_rollup.rollup_daily_bars(
+            rows,
+            symbol=symbol,
+            period=period,
+            adjustment=adjustment,
+            as_of=cutoff,
+            now=cn_now(),
+            exclude_provisional=exclude_provisional,
+            data_synced_as_of=data_synced_as_of,
+        )
+    except kline_rollup.KlineRollupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class DailyBatchRequest:
@@ -668,8 +869,9 @@ def get_daily_batch(request: Request, body: dict):
     days = max(5, min(60, days))
 
     repo = request.app.state.repo
-    import polars as pl
     from datetime import timedelta
+
+    import polars as pl
 
     # 窗口右端必须是北京今天: QuoteService 当日 flush 的分区日期是北京交易日。
     # 美西主机整个 A 股交易时段、UTC 主机北京 00:00-08:00, date.today() 比北京早一天,
@@ -731,7 +933,9 @@ def get_minute_batch(request: Request, body: dict):
     - 需 Pro+ 权限 (kline.minute.batch)
     """
     from datetime import datetime
+
     import polars as pl
+
     from app.tickflow.capabilities import Cap
 
     symbols: list[str] = body.get("symbols", [])
@@ -824,7 +1028,7 @@ def get_minute_batch(request: Request, body: dict):
     #           与前部的洞 (首根显著晚于开盘 — 盘中重启/停机跨开盘的残留,
     #           连续的尾部K会被增量锚定锁死, 同样必须全天重拉)。
     # - stale:  仅尾部落后 → 增量拉, 请求量从"每轮全天"降为"每轮一根"量级。
-    _LUNCH_GAP_MIN = 91  # 11:30 → 13:01
+    _lunch_gap_min = 91  # 11:30 → 13:01
     # 前部洞基准: 开盘后 6 分钟 (容许无集合竞价K的数据源)。晚开/停牌复牌的票
     # 也会命中 → 全天拉幂等, 至多多一次批量请求, 与中间洞同一代价模型。
     day_open_floor = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 36, 0)
@@ -833,7 +1037,7 @@ def get_minute_batch(request: Request, body: dict):
         if not sub.is_empty() and sub["datetime"][0] > day_open_floor:
             return True
         gaps = sub["datetime"].diff().dt.total_minutes().drop_nulls()
-        return gaps.filter((gaps != 1) & (gaps != _LUNCH_GAP_MIN)).len() > 0
+        return gaps.filter((gaps != 1) & (gaps != _lunch_gap_min)).len() > 0
 
     result: dict[str, list[dict]] = {}
     full_pull: list[str] = []          # 无数据或中间有洞 → 全天拉
@@ -1076,7 +1280,9 @@ def get_minute_range(
 def get_minute(
     request: Request,
     symbol: str = Query(..., description="标的代码"),
-    trade_date: date | None = Query(None, alias="date", description="交易日期, 默认最新"),
+    trade_date: date | None = Query(  # noqa: B008 — FastAPI 查询参数默认值写法
+        None, alias="date", description="交易日期, 默认最新"
+    ),
     live: bool = Query(False, description="当日盘中跳过本地优先, 直接实时拉取(个股详情分时轮询用)"),
 ):
     """读取某只股票某天的分钟 K 线。
@@ -1297,10 +1503,8 @@ async def sync_minute(request: Request):
     # 可选 body: { "days": int, "extend": bool }
     # days: 拉取天数; extend: 向前扩展模式 (从最早数据往前补)
     body = {}
-    try:
+    with contextlib.suppress(Exception):
         body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
     return await trigger_minute_sync(
         request.app.state.repo,
         request.app.state.capabilities,
@@ -1313,10 +1517,15 @@ async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=N
     """触发分钟K同步/向前扩展后台任务(HTTP 端点与 AI 助手共用同一条触发路径)。"""
     import asyncio
 
-    from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, run_with_capacity, try_acquire_run_slot
     from app.api.data import invalidate_storage_cache
+    from app.services.pipeline_jobs import (
+        JobCancelledError,
+        job_store,
+        release_run_slot,
+        run_with_capacity,
+        try_acquire_run_slot,
+    )
     from app.services.preferences import get_minute_sync_days
-    from app.tickflow.capabilities import Cap
     from app.tickflow.pools import get_pool
 
     if not _minute_allowed(capset):
@@ -1386,7 +1595,7 @@ async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=N
         finally:
             release_run_slot(job_id)
 
-    asyncio.create_task(task())
+    asyncio.create_task(task())  # noqa: RUF006 — 既有后台任务语义, 不改生命周期
     return {"status": "started", "job_id": job_id}
 
 
@@ -1484,13 +1693,11 @@ async def clear_minute(request: Request):
     # 统计待删除行数 (用于返回)
     removed = 0
     if minute_dir.exists():
-        try:
+        with contextlib.suppress(Exception):
             # execute_one (cursor+close): 直连 db.execute 的未消费结果集会在 Windows 上
             # 钉住分区句柄, 导致下方 rmtree 静默删不掉被钉文件
             result = repo.execute_one("SELECT COUNT(*) AS cnt FROM kline_minute")
             removed = result[0] if result else 0
-        except Exception:
-            pass
         # 仅删 kline_minute 目录, 绝不触碰其他目录
         shutil.rmtree(minute_dir, ignore_errors=True)
 
@@ -1534,9 +1741,15 @@ async def extend_history(request: Request):
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
-        from app.services.extend_history import run_extend_history
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, run_with_capacity, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.extend_history import run_extend_history
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            run_with_capacity,
+            try_acquire_run_slot,
+        )
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1574,7 +1787,7 @@ async def extend_history(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        asyncio.create_task(task())  # noqa: RUF006 — 既有后台任务语义, 不改生命周期
         return {"status": "started", "job_id": job_id}
     except HTTPException:
         raise
@@ -1603,8 +1816,10 @@ async def repair_daily(request: Request):
             raise HTTPException(status_code=400, detail="start_date 必填 (YYYY-MM-DD)")
         try:
             start_date = _date.fromisoformat(str(raw))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="start_date 格式错误 (应为 YYYY-MM-DD)")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="start_date 格式错误 (应为 YYYY-MM-DD)"
+            ) from exc
 
         if start_date > cn_today():
             raise HTTPException(status_code=400, detail="起始日期不能晚于今天")
@@ -1616,9 +1831,15 @@ async def repair_daily(request: Request):
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
-        from app.services.repair_daily import run_repair_daily
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, run_with_capacity, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            run_with_capacity,
+            try_acquire_run_slot,
+        )
+        from app.services.repair_daily import run_repair_daily
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1660,7 +1881,7 @@ async def repair_daily(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        asyncio.create_task(task())  # noqa: RUF006 — 既有后台任务语义, 不改生命周期
         return {"status": "started", "job_id": job_id}
     except HTTPException:
         raise
@@ -1679,8 +1900,14 @@ async def rebuild_enriched(request: Request):
     try:
         repo = request.app.state.repo
 
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, run_with_capacity, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            run_with_capacity,
+            try_acquire_run_slot,
+        )
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1720,13 +1947,11 @@ async def rebuild_enriched(request: Request):
                 for view_name, glob in [
                     ("kline_enriched", f"{d}/kline_daily_enriched/**/*.parquet"),
                 ]:
-                    try:
+                    with contextlib.suppress(Exception):
                         repo.db.execute(
                             f"CREATE OR REPLACE VIEW {view_name} AS "
                             f"SELECT * FROM read_parquet('{glob}', union_by_name=true)"
                         )
-                    except Exception:
-                        pass
 
                 progress("rebuild_enriched", 100, f"完成,覆盖 {enriched_days} 天")
                 job_store.succeed(job_id, {
@@ -1744,7 +1969,7 @@ async def rebuild_enriched(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        asyncio.create_task(task())  # noqa: RUF006 — 既有后台任务语义, 不改生命周期
         return {"status": "started", "job_id": job_id}
     except Exception as e:
         import traceback as _tb
@@ -1753,5 +1978,4 @@ async def rebuild_enriched(request: Request):
 
 
 # 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
-import concurrent.futures as _cf
 _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")

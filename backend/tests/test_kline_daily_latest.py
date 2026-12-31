@@ -95,6 +95,11 @@ def test_daily_latest_returns_only_current_memory_row(monkeypatch) -> None:
         "change_pct": None,
         "ma5": 10.2,
         "is_live": True,
+        # DF-06 / CF-15: live 行统一补齐 raw_* 原始价投影 (无复权信息时按未复权不变量 raw == adjusted)
+        "raw_open": 10.0,
+        "raw_high": 10.8,
+        "raw_low": 9.9,
+        "raw_close": 10.6,
     }
     assert repo.latest_asset_calls == 0
 
