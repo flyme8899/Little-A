@@ -239,6 +239,56 @@ describe('useUxMasterPreviewFlag hook 状态机', () => {
     expect(readState().enabled).toBe(true)
   })
 
+  it('父 useUxMasterPreviewFlag + 子 useUxDerivedSubFlagEnabled 同树共享 store 时跨标签同步父子双双翻转且仅 1 个 storage 监听', () => {
+    const store = makeMemStore({ [UX_MASTER_LOCAL_STORAGE_KEY]: '1' })
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+
+    function ChildSub() {
+      const derived = useUxDerivedSubFlagEnabled('etfCenter', false, store.api)
+      return createElement('span', { 'data-testid': 'derived-sub' }, String(derived))
+    }
+    function ParentMaster() {
+      const m = useUxMasterPreviewFlag(store.api)
+      return createElement('div', null,
+        createElement('output', { 'data-testid': 'parent-master' }, String(m.enabled)),
+        createElement(ChildSub),
+      )
+    }
+
+    try {
+      render(createElement(ParentMaster))
+      expect(host.querySelector('[data-testid="parent-master"]')!.textContent).toBe('true')
+      expect(host.querySelector('[data-testid="derived-sub"]')!.textContent).toBe('true')
+      // React 提交期子组件先订阅，统一监听由首个订阅者挂上且只挂一次
+      const storageAdds = addSpy.mock.calls.filter(c => c[0] === 'storage')
+      expect(storageAdds).toHaveLength(1)
+      const listener = storageAdds[0]![1] as EventListener
+
+      act(() => {
+        store.data[UX_MASTER_LOCAL_STORAGE_KEY] = '0'
+        window.dispatchEvent(new StorageEvent('storage', { key: UX_MASTER_LOCAL_STORAGE_KEY, newValue: '0' }))
+      })
+      expect(host.querySelector('[data-testid="parent-master"]')!.textContent).toBe('false')
+      expect(host.querySelector('[data-testid="derived-sub"]')!.textContent).toBe('false')
+
+      act(() => {
+        store.data[UX_MASTER_LOCAL_STORAGE_KEY] = '1'
+        window.dispatchEvent(new StorageEvent('storage', { key: UX_MASTER_LOCAL_STORAGE_KEY, newValue: '1' }))
+      })
+      expect(host.querySelector('[data-testid="parent-master"]')!.textContent).toBe('true')
+      expect(host.querySelector('[data-testid="derived-sub"]')!.textContent).toBe('true')
+
+      act(() => root.unmount())
+      const storageRemoves = removeSpy.mock.calls.filter(c => c[0] === 'storage')
+      expect(storageRemoves.some(c => c[1] === listener)).toBe(true)
+      root = createRoot(host)
+    } finally {
+      addSpy.mockRestore()
+      removeSpy.mockRestore()
+    }
+  })
+
   it('订阅期间快照引用稳定（相同输入返回同一 snapshot 对象）', () => {
     const store = makeMemStore()
     function Probe({ onSnap }: { onSnap: (s: object) => void }) {

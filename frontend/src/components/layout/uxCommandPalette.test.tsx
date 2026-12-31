@@ -22,6 +22,7 @@ let root: Root
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.sessionStorage.clear()
+  document.body.style.overflow = ''
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -30,6 +31,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   host.remove()
+  document.body.style.overflow = ''
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   window.sessionStorage.clear()
@@ -195,6 +197,75 @@ describe('受控全局命令面板 UxCommandPalette', () => {
     act(() => clearBtn.click())
     expect(input().value).toBe('')
     expect(host.querySelectorAll('[data-ux-cmd-to]').length).toBeGreaterThan(20)
+  })
+
+  it('P2-1：Ctrl+Shift+K / Ctrl+Alt+K 不打开；关闭态输入框/文本域/下拉/contenteditable 内 Ctrl+K 不抢焦点；打开态 Ctrl+K 正常关闭', () => {
+    const store = makeMemStore()
+    renderApp(store.api, '/?ux_preview=1', false)
+    key(window, { key: 'k', ctrlKey: true, shiftKey: true })
+    expect(palette()).toBeNull()
+    key(window, { key: 'k', ctrlKey: true, altKey: true })
+    expect(palette()).toBeNull()
+
+    const inputEl = document.createElement('input')
+    const ta = document.createElement('textarea')
+    const sel = document.createElement('select')
+    const ce = document.createElement('div')
+    ce.setAttribute('contenteditable', 'true')
+    const ceChild = document.createElement('span')
+    ceChild.textContent = '可编辑子节点'
+    ce.appendChild(ceChild)
+    for (const el of [inputEl, ta, sel, ce]) document.body.appendChild(el)
+    try {
+      for (const el of [inputEl, ta, sel, ceChild]) {
+        inputEl.focus()
+        if (el === inputEl) expect(document.activeElement).toBe(inputEl)
+        act(() => {
+          const ev = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })
+          el.dispatchEvent(ev)
+          expect(ev.defaultPrevented).toBe(false)
+        })
+        expect(palette()).toBeNull()
+      }
+      expect(document.activeElement).toBe(inputEl)
+    } finally {
+      for (const el of [inputEl, ta, sel, ce]) el.remove()
+    }
+
+    const trigger = host.querySelector('#palette-trigger') as HTMLButtonElement
+    trigger.focus()
+    key(window, { key: 'k', ctrlKey: true })
+    expect(palette()).not.toBeNull()
+    expect(document.activeElement).toBe(input())
+    // 打开态焦点位于面板 input 内时 Ctrl+K 仍正常切换关闭
+    key(input(), { key: 'k', ctrlKey: true })
+    expect(palette()).toBeNull()
+  })
+
+  it('P2-2：打开时锁定 document.body 滚动并给遮罩 overscroll-contain，关闭/卸载恢复原 overflow 值', () => {
+    const store = makeMemStore()
+    document.body.style.overflow = 'scroll'
+    try {
+      renderApp(store.api, '/?ux_preview=1', false)
+      expect(document.body.style.overflow).toBe('scroll')
+      key(window, { key: 'k', ctrlKey: true })
+      expect(palette()).not.toBeNull()
+      expect(document.body.style.overflow).toBe('hidden')
+      expect(host.querySelector('[data-testid="ux-command-backdrop"]')!.className).toContain('overscroll-contain')
+
+      key(window, { key: 'k', ctrlKey: true })
+      expect(palette()).toBeNull()
+      expect(document.body.style.overflow).toBe('scroll')
+
+      key(window, { key: 'k', ctrlKey: true })
+      expect(palette()).not.toBeNull()
+      expect(document.body.style.overflow).toBe('hidden')
+      act(() => root.unmount())
+      expect(document.body.style.overflow).toBe('scroll')
+      root = createRoot(host)
+    } finally {
+      document.body.style.overflow = ''
+    }
   })
 
   it('filterUxCommands 纯函数匹配中文标签、路径与关键词', () => {

@@ -8,6 +8,12 @@ import { buildUxCommandAllowlist, buildUxSceneNavTree, type UxCommandCandidate }
 import { cn } from '@/lib/cn'
 import './ux0Preview.css'
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
+}
+
 /** 纯函数筛选：匹配中文标签、同源关键词与路径，空查询返回全部。 */
 export function filterUxCommands(allowlist: readonly UxCommandCandidate[], query: string): UxCommandCandidate[] {
   const q = query.trim().toLowerCase()
@@ -84,6 +90,8 @@ export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeO
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (e.altKey || e.shiftKey) return
+        if (!openRef.current && isEditableEventTarget(e.target)) return
         e.preventDefault()
         e.stopPropagation()
         if (openRef.current) closePalette()
@@ -99,6 +107,13 @@ export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeO
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [closePalette, openFromShortcut])
+
+  useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = prevOverflow }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -144,7 +159,7 @@ export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeO
   return (
     <div
       data-testid="ux-command-backdrop"
-      className="ux0-safe-bottom fixed inset-0 z-[95] flex items-start justify-center bg-black/55 px-3 pt-[10dvh] max-md:items-stretch max-md:p-0"
+      className="ux0-safe-bottom overscroll-contain fixed inset-0 z-[95] flex items-start justify-center bg-black/55 px-3 pt-[10dvh] max-md:items-stretch max-md:p-0"
       onClick={closePalette}
     >
       <div

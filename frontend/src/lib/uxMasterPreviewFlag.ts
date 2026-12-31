@@ -231,6 +231,41 @@ export interface UxMasterPreviewFlagState {
   readonly disableUxPreview: () => void
 }
 
+function subscribeUxMasterStore(state: UxMasterStoreState, onStoreChange: () => void): () => void {
+  state.subscribers.add(onStoreChange)
+  if (!state.storageListener && typeof window !== 'undefined') {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === UX_MASTER_LOCAL_STORAGE_KEY) {
+        state.memoryFallback = null
+        state.sessionPreviewSuppressed = !removeMasterSessionPreview()
+        bumpUxMasterStoreVersion(state)
+      } else {
+        // 非 master 键变化（如子开关跨标签修改）同样唤醒订阅者重读显式设置；快照值未变则不重渲染
+        state.subscribers.forEach(callback => callback())
+      }
+    }
+    state.storageListener = onStorage
+    window.addEventListener('storage', onStorage)
+  }
+  return () => {
+    state.subscribers.delete(onStoreChange)
+    if (state.subscribers.size === 0) {
+      if (state.storageListener) {
+        if (typeof window !== 'undefined') window.removeEventListener('storage', state.storageListener)
+        state.storageListener = null
+      }
+      if (state === nullUxMasterStoreState) {
+        state.memoryFallback = null
+        state.readFailed = false
+        state.writeFailed = false
+        state.storageUnavailable = false
+        state.sessionPreviewSuppressed = false
+        nullUxMasterStoreState = null
+      }
+    }
+  }
+}
+
 export function useUxMasterPreviewFlag(localStore: KVStoreLike | null): UxMasterPreviewFlagState {
   const location = useLocation()
   const navigate = useNavigate()
@@ -243,37 +278,10 @@ export function useUxMasterPreviewFlag(localStore: KVStoreLike | null): UxMaster
     [localStore, state],
   )
 
-  const subscribe = useCallback((onStoreChange: () => void) => {
-    state.subscribers.add(onStoreChange)
-    if (state.subscribers.size === 1 && typeof window !== 'undefined') {
-      const onStorage = (e: StorageEvent) => {
-        if (e.key === null || e.key === UX_MASTER_LOCAL_STORAGE_KEY) {
-          state.memoryFallback = null
-          state.sessionPreviewSuppressed = !removeMasterSessionPreview()
-          bumpUxMasterStoreVersion(state)
-        }
-      }
-      state.storageListener = onStorage
-      window.addEventListener('storage', onStorage)
-    }
-    return () => {
-      state.subscribers.delete(onStoreChange)
-      if (state.subscribers.size === 0) {
-        if (state.storageListener) {
-          window.removeEventListener('storage', state.storageListener)
-          state.storageListener = null
-        }
-        if (state === nullUxMasterStoreState) {
-          state.memoryFallback = null
-          state.readFailed = false
-          state.writeFailed = false
-          state.storageUnavailable = false
-          state.sessionPreviewSuppressed = false
-          nullUxMasterStoreState = null
-        }
-      }
-    }
-  }, [state])
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeUxMasterStore(state, onStoreChange),
+    [state],
+  )
 
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
@@ -413,13 +421,7 @@ export function resolveUxDerivedSubFlagEnabled(
 }
 
 function subscribeDerivedFlags(state: UxMasterStoreState, onChange: () => void): () => void {
-  state.subscribers.add(onChange)
-  const onWindowStorage = () => onChange()
-  if (typeof window !== 'undefined') window.addEventListener('storage', onWindowStorage)
-  return () => {
-    state.subscribers.delete(onChange)
-    if (typeof window !== 'undefined') window.removeEventListener('storage', onWindowStorage)
-  }
+  return subscribeUxMasterStore(state, onChange)
 }
 
 /** 非破坏性派生 hook：不调用子开关写入函数，只根据 master 与显式设置实时计算有效开关值。 */

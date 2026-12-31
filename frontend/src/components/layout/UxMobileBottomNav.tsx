@@ -1,6 +1,7 @@
 import { Link, useLocation } from 'react-router-dom'
 import { Crosshair, Eye, LayoutDashboard, Radar, Sparkles } from 'lucide-react'
 import type { UxSceneNavTree } from '@/lib/uxSceneNavTree'
+import { isV9ItemTargetActive } from '@/lib/uiV9WorkspaceMap'
 import { cn } from '@/lib/cn'
 import './ux0Preview.css'
 
@@ -12,13 +13,11 @@ const SLOT_ICONS = {
   execute: Radar,
 } as const
 
-/** 依据当前 pathname 计算激活的场景槽位（与单一导航树条目 pathname 对齐）。 */
-export function activeUxBottomSceneId(tree: UxSceneNavTree, pathname: string): string | null {
+/** 依据当前 pathname + search 计算激活的场景槽位（与单一导航树条目激活规则一致）。 */
+export function activeUxBottomSceneId(tree: UxSceneNavTree, pathname: string, search = ''): string | null {
   for (const scene of tree.scenes) {
+    if (scene.items.some(item => isV9ItemTargetActive(item.to, pathname, search))) return scene.id
     if (scene.defaultTo === pathname) return scene.id
-  }
-  for (const scene of tree.scenes) {
-    if (scene.items.some(item => item.to.split('?')[0] === pathname)) return scene.id
   }
   return null
 }
@@ -32,7 +31,7 @@ export interface UxMobileBottomNavProps {
 
 export function UxMobileBottomNav({ tree, onNavigate, suspended = false }: UxMobileBottomNavProps) {
   const location = useLocation()
-  const activeId = activeUxBottomSceneId(tree, location.pathname)
+  const activeId = activeUxBottomSceneId(tree, location.pathname, location.search)
 
   return (
     <nav

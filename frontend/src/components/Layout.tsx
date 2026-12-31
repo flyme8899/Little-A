@@ -1157,7 +1157,7 @@ export function Layout() {
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || masterUxEnabled) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
+        className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || showUxSceneTree) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
       >
         {masterUxEnabled && (
           <div
@@ -1197,7 +1197,7 @@ export function Layout() {
             aria-live="polite"
             className={cn(
               'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md',
-              (uiV9Enabled || masterUxEnabled) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+              (uiV9Enabled || showUxSceneTree) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
             )}
           >
             <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
@@ -1211,7 +1211,7 @@ export function Layout() {
             aria-live="polite"
             className={cn(
               'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-muted shadow-lg backdrop-blur-md',
-              (uiV9Enabled || masterUxEnabled) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+              (uiV9Enabled || showUxSceneTree) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
             )}
           >
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />

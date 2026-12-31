@@ -9,15 +9,18 @@ import { clearRawStorageItems, getRawStorageItem, setRawStorageItem } from '@/li
 
 import { CORE_ROUTE_PATHS } from '@/lib/coreRoutes'
 import { S1_REGISTERED_ROUTE_PATHS } from '@/lib/uiV9WorkspaceMap'
+import { V9_NAV_LOCAL_STORAGE_KEY } from '@/lib/uiV9Flags'
+import { buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
+import { UxMobileBottomNav, activeUxBottomSceneId } from './layout/UxMobileBottomNav'
 
-const layoutState = vi.hoisted(() => ({ isDesktop: true }))
+const layoutState = vi.hoisted(() => ({ isDesktop: true, streamStatus: 'connected', streamDataStatus: 'fresh', realtimeEnabled: false }))
 const outletLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
 
 vi.mock('@/lib/useMediaQuery', () => ({ useIsDesktop: () => layoutState.isDesktop }))
 vi.mock('@/lib/useQuoteStream', () => ({
   useQuoteStream: () => undefined,
-  useQuoteStreamStatus: () => 'connected',
-  useQuoteStreamDataStatus: () => 'fresh',
+  useQuoteStreamStatus: () => layoutState.streamStatus,
+  useQuoteStreamDataStatus: () => layoutState.streamDataStatus,
 }))
 vi.mock('@/components/Toast', () => ({ ToastContainer: () => null, toast: vi.fn() }))
 vi.mock('@/components/AlertToast', () => ({ AlertToastContainer: () => null }))
@@ -32,7 +35,7 @@ vi.mock('@/lib/useSharedQueries', () => ({
   useCapabilityMatrix: () => ({ data: { capabilities: [] } }),
   useSettings: () => ({ data: { onboarding_completed: true, ai_configured: true, ai_model: 'test' } }),
   usePreferences: () => ({
-    data: { nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: false, sse_refresh_pages: undefined },
+    data: { nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: layoutState.realtimeEnabled, sse_refresh_pages: undefined },
   }),
   useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, paused: false, mode: 'none' } }),
   useVersion: () => ({ data: { version: 'test' } }),
@@ -99,6 +102,9 @@ function renderLayout(initialEntry = '/') {
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   layoutState.isDesktop = true
+  layoutState.streamStatus = 'connected'
+  layoutState.streamDataStatus = 'fresh'
+  layoutState.realtimeEnabled = false
   outletLifecycle.mounts = 0
   outletLifecycle.unmounts = 0
   clearRawStorageItems()
@@ -208,5 +214,65 @@ describe('Layout × master UX 体验预览集成（33 路由/Outlet 零破坏红
 
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
     expect(host.querySelector('[data-testid="ux-command-palette"]')).toBeNull()
+  })
+
+  it('P3-1：移动端 5 槽底栏复用 isV9ItemTargetActive，精确区分 /dsa?section=screening 与 /dsa?section=dashboard', () => {
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    expect(activeUxBottomSceneId(tree, '/dsa', '?section=screening')).toBe('discover')
+    expect(activeUxBottomSceneId(tree, '/dsa', '?section=dashboard')).toBe('review')
+
+    const renderAt = (entry: string) => {
+      act(() => root.unmount())
+      root = createRoot(host)
+      act(() => {
+        root.render(
+          <MemoryRouter initialEntries={[entry]}>
+            <UxMobileBottomNav tree={tree} />
+          </MemoryRouter>,
+        )
+      })
+      return Array.from(host.querySelectorAll('[data-testid="ux-mobile-bottom-nav"] [data-active="true"]')).map(el => el.getAttribute('data-slot'))
+    }
+    expect(renderAt('/dsa?section=screening')).toEqual(['discover'])
+    expect(renderAt('/dsa?section=dashboard')).toEqual(['review'])
+  })
+
+  it('P3-2：master ON 但显式关闭 s1Nav 时不渲染 UX 底栏且 main 与两条横幅均不残留 4rem 底边距', () => {
+    layoutState.isDesktop = false
+    layoutState.streamStatus = 'reconnecting'
+    layoutState.realtimeEnabled = true
+    const mainEl = () => host.querySelector('main') as HTMLElement
+    const reconnectBanner = () => Array.from(host.querySelectorAll('[role="status"]')).find(el => el.textContent?.includes('与服务连接已断开')) as HTMLElement
+    const pbToken = 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))]'
+    const bottomToken = 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))]'
+
+    renderLayout('/?ux_preview=1')
+    expect(host.querySelector('[data-testid="ux-preview-topbar"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux-mobile-bottom-nav"]')).not.toBeNull()
+    expect(mainEl().className).toContain(pbToken)
+    expect(reconnectBanner().className).toContain(bottomToken)
+
+    act(() => root.unmount())
+    clearRawStorageItems()
+    window.sessionStorage.clear()
+    root = createRoot(host)
+
+    // 用户显式关闭 s1Nav：V9 自身开关亦关、UX 底栏不渲染，master 顶栏仍开
+    setRawStorageItem(V9_NAV_LOCAL_STORAGE_KEY, '0')
+    renderLayout('/?ux_preview=1')
+    expect(host.querySelector('[data-testid="ux-preview-topbar"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux-mobile-bottom-nav"]')).toBeNull()
+    expect(mainEl().className).not.toContain(pbToken)
+    expect(reconnectBanner().className).not.toContain(bottomToken)
+    expect(reconnectBanner().className).toContain('bottom-4')
+
+    // 切 recovering 横幅分支同样验证第 1214 行判断
+    layoutState.streamStatus = 'connected'
+    layoutState.streamDataStatus = 'recovering'
+    renderLayout('/?ux_preview=1')
+    const recoveringBanner = Array.from(host.querySelectorAll('[role="status"]')).find(el => el.textContent?.includes('连接已恢复')) as HTMLElement
+    expect(recoveringBanner).toBeTruthy()
+    expect(recoveringBanner.className).not.toContain(bottomToken)
+    expect(recoveringBanner.className).toContain('bottom-4')
   })
 })
