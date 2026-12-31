@@ -1,5 +1,5 @@
-<!-- Little A（小A看盘）主标识 — 浅色背景版（紫渐变 #A78BFA → #7C3AED） -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Little A（小A看盘）">
+<!-- Little A Stock（小A看盘）主标识 — 浅色背景版（紫渐变 #A78BFA → #7C3AED） -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Little A Stock（小A看盘）">
   <defs>
     <linearGradient id="little-a-light" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#A78BFA"/>

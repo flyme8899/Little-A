@@ -1,4 +1,4 @@
-// Little A（小A看盘）几何主标识：A 字折线包裹中央多头 K 线
+// Little A Stock（小A看盘）几何主标识：A 字折线包裹中央多头 K 线
 // 使用 currentColor 继承父级颜色，自动适配浅色 / 深色主题与品牌色。
 import { DEFAULT_BRAND } from '@/lib/brand'
 
