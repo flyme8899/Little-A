@@ -279,7 +279,7 @@ function handleV9(method: string, fullUrl: string, body: any): { status: number;
 
   try {
     if (path === '/api/v9-flow/health' && method === 'GET') {
-      return { status: 200, json: { enabled: true, status: 'ok', schema_version: 'watch_plan_v1', readonly: true, no_push: true, alert_retention: { days: 7, records: 5000 } } }
+      return { status: 200, json: { enabled: true, status: 'ok', schema_version: 'watch_plan_v1', readonly: true, no_push: true, alert_retention: { days: 7, max_records: 5000 } } }
     }
     if (path === '/api/v9-flow/plans' && method === 'POST') {
       assertNoForbidden(body)

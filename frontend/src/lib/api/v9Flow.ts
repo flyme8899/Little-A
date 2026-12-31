@@ -182,7 +182,7 @@ export function isV9FlowDisabled(value: unknown): value is V9DisabledResponse {
 
 export const v9FlowApi = {
   health: (signal?: AbortSignal) =>
-    request<V9DisabledResponse | { enabled: true; status: string; alert_retention?: { days?: number; records?: number } }>(
+    request<V9DisabledResponse | { enabled: true; status: string; alert_retention?: { days?: number; max_records?: number } }>(
       `${BASE}/health`, { signal, quiet: true },
     ),
 

@@ -20,7 +20,7 @@ let fetchMock: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
   toastSpy.mockClear()
-  fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResponse({ enabled: true, status: 'ok', plan: { plan_id: 'p1' }, resolution: {}, review: {} }))
+  fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResponse({ enabled: true, status: 'ok', plan: { plan_id: 'p1' }, resolution: {}, review: {}, alert_retention: { days: 7, max_records: 5000 } }))
   vi.stubGlobal('fetch', fetchMock)
 })
 
@@ -36,7 +36,8 @@ function bodyAt(i = 0) {
 describe('v9FlowApi 客户端契约与白名单防线', () => {
   it('覆盖 11 个真实后端路径/方法/query，且全部透传 AbortSignal、quiet=true 不弹全局 toast', async () => {
     const ctl = new AbortController()
-    await v9FlowApi.health(ctl.signal)
+    const health = await v9FlowApi.health(ctl.signal)
+    expect('alert_retention' in health && health.alert_retention?.max_records).toBe(5000)
     await v9FlowApi.createPlan({ plan_id: 'p1', effective_trade_date: '2026-09-11', source_as_of: '2026-09-10', source_snapshot_hash: 'sig', share_asof_mode: 'strict_pit', symbols: ['000001.SZ'] }, ctl.signal)
     await v9FlowApi.listPlans({ plan_id: 'p1', trade_date: '2026-09-11' }, ctl.signal)
     await v9FlowApi.getPlan('p1', ctl.signal)

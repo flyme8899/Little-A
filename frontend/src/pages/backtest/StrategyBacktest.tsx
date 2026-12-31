@@ -1112,8 +1112,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   // tryReconnect() 非幂等（每次调用都会新建任务并连 SSE），仅在原挂载 effect 内调用一次并记录恢复口径
   const [reconnectMode, setReconnectMode] = useState<ShareAsofMode | null>(null)
   const [resolvedInvalidModeKey, setResolvedInvalidModeKey] = useState<string | null>(null)
-  const rawModeKey = linkedShareAsofMode ?? ''
-  const invalidModeKey = pickerContext.shareAsofModeInvalid ? rawModeKey : null
+  // P3-2 R2：全量上下文键（source/as_of/snapshot_ver/share_asof_mode/symbols）作为非法口径放行作用域，
+  // 同实例换链接（不同 as_of 或 snapshot_ver）即便非法 mode 字符串相同也必定重新拦截
+  const contextKey = ['source', 'as_of', 'snapshot_ver', 'share_asof_mode', 'symbols']
+    .map(k => `${k}=${searchParams.get(k) ?? ''}`).join('&')
+  const invalidModeKey = pickerContext.shareAsofModeInvalid ? contextKey : null
   const shareAsofModeBlocked = contextActive && invalidModeKey !== null && resolvedInvalidModeKey !== invalidModeKey
   useEffect(() => {
     // 恢复任务运行中保护原口径；非法 share_asof_mode 与缺省值绝不代入默认口径

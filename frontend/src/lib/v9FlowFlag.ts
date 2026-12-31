@@ -44,6 +44,12 @@ function writeSessionPreview(value: '1' | '0'): void {
   } catch { /* sessionStorage 不可用时仅内存态 */ }
 }
 
+function removeSessionPreview(): void {
+  try {
+    window.sessionStorage.removeItem(V9_FLOW_SESSION_PREVIEW_KEY)
+  } catch { /* ignore */ }
+}
+
 const listeners = new Set<() => void>()
 let storageListenerAttached = false
 
@@ -75,10 +81,15 @@ function subscribe(onStoreChange: () => void) {
 
 /** 显式开关（供面板按钮/测试调用）：写 KVStoreLike，本标签页与跨标签同步。 */
 export function setV9FlowEnabled(localStore: V9FlowKVStoreLike | null, enabled: boolean): void {
+  let localOk = localStore !== null
   try {
     localStore?.setItem(V9_FLOW_LOCAL_STORAGE_KEY, enabled ? '1' : '0')
-  } catch { /* localStore 写失败时回退 sessionStorage */ }
-  writeSessionPreview(enabled ? '1' : '0')
+  } catch {
+    localOk = false
+  }
+  // P3-1：localStorage 写成功即清除本标签 session 预览（不回写同值遮蔽跨标签 storage 新值）；仅写失败回退 session 预览
+  if (localOk) removeSessionPreview()
+  else writeSessionPreview(enabled ? '1' : '0')
   emitChange()
 }
 

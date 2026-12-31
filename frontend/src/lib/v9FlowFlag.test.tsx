@@ -112,6 +112,33 @@ describe('v9FlowFlag 默认 OFF 与存储隔离', () => {
     expect(host.querySelector('[data-testid="b"]')!.textContent).toBe('OFF')
   })
 
+  it('P3-1 R2 setV9FlowEnabled 写 localStore 成功后清除旧 session 预览而非回写，跨标签 storage 同步不被预览遮蔽', async () => {
+    const { store, data } = memoryStore()
+    // 预先存在本标签旧 session 预览 '0'
+    window.sessionStorage.setItem(V9_FLOW_SESSION_PREVIEW_KEY, '0')
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/monitor']}>
+          <HookProbe id="a" store={store} />
+        </MemoryRouter>,
+      )
+    })
+    expect(host.querySelector('[data-testid="a"]')!.textContent).toBe('OFF')
+
+    await act(async () => { setV9FlowEnabled(store, true) })
+    expect(data[V9_FLOW_LOCAL_STORAGE_KEY]).toBe('1')
+    expect(window.sessionStorage.getItem(V9_FLOW_SESSION_PREVIEW_KEY)).toBeNull()
+    expect(host.querySelector('[data-testid="a"]')!.textContent).toBe('ON')
+
+    // 另一标签写入 '0' 后派发 storage 事件：本标签直接以 localStorage 为真源立即变 OFF
+    await act(async () => {
+      data[V9_FLOW_LOCAL_STORAGE_KEY] = '0'
+      window.dispatchEvent(new StorageEvent('storage', { key: V9_FLOW_LOCAL_STORAGE_KEY, newValue: '0' }))
+    })
+    expect(window.sessionStorage.getItem(V9_FLOW_SESSION_PREVIEW_KEY)).toBeNull()
+    expect(host.querySelector('[data-testid="a"]')!.textContent).toBe('OFF')
+  })
+
   it('localStore 读写抛 SecurityError 时安全回退不崩溃', async () => {
     const broken: KVStoreLike = {
       getItem: () => { throw new DOMException('denied', 'SecurityError') },

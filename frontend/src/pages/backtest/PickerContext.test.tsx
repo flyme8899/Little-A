@@ -101,9 +101,9 @@ function LocationProbe() {
   return <output data-testid="location-search">{useLocation().search}</output>
 }
 
-function ReopenBtn({ target }: { target: string }) {
+function ReopenBtn({ target, testId = 'reopen-context-link' }: { target: string; testId?: string }) {
   const navigate = useNavigate()
-  return <button type="button" data-testid="reopen-context-link" onClick={() => navigate(target)}>重开上下文链接</button>
+  return <button type="button" data-testid={testId} onClick={() => navigate(target)}>重开上下文链接</button>
 }
 
 let buildTree: (() => React.ReactElement) | null = null
@@ -112,7 +112,7 @@ function rerender() {
   act(() => { root.render(buildTree!()) })
 }
 
-function mountAt(search: string, reopenTarget?: string) {
+function mountAt(search: string, reopenTarget?: string, extraReopenTargets: string[] = []) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -125,6 +125,7 @@ function mountAt(search: string, reopenTarget?: string) {
         <StrategyBacktest />
         <LocationProbe />
         {reopenTarget ? <ReopenBtn target={reopenTarget} /> : null}
+        {extraReopenTargets.map((t, i) => <ReopenBtn key={t} target={t} testId={`extra-reopen-link-${i}`} />)}
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -426,6 +427,61 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     expect(modeSelect().value).toBe('display_compat')
     expect(state.tryReconnectCalls).toBe(1)
     expect(state.startBacktestCalls).toEqual([])
+  })
+
+  it('P3-2 R2 contextKey 全量作用域：同实例链接 A 放行后跳入不同 as_of/snapshot_ver 但同非法 mode 的链接 B 仍重新拦截（运行新增请求===0）', async () => {
+    const linkA = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-10&share_asof_mode=bad'
+    const linkB = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-11&share_asof_mode=bad'
+    const linkC = '?symbols=A&strategy=ma_golden_cross&source=stock-picker&as_of=2026-09-11&snapshot_ver=sig-changed&share_asof_mode=bad'
+    mountAt(linkA, linkB, [linkC])
+    await flush()
+
+    const blocker = () => container.querySelector('[data-testid="invalid-share-asof-mode-blocker"]')
+    // 链接 A 初始拦截，处理前运行请求 === 0
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(0)
+
+    // 对链接 A 显式确认放行（下拉值不变也可点确认按钮）→ 放行后运行 1 次
+    await act(async () => { (container.querySelector('[data-testid="confirm-current-share-mode-btn"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(blocker()).toBeNull()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1)
+    expect(state.startBacktestCalls[0].share_asof_mode).toBe('display_compat')
+
+    // 同实例跳入链接 B（仅 as_of 不同，非法 mode 字符串同为 bad）→ 必须重新出现拦截
+    await act(async () => { (container.querySelector('[data-testid="reopen-context-link"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(banner()!.textContent).toContain('2026-09-11')
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(1) // 新增回测请求数 === 0
+
+    // 对链接 B 显式下拉选择 strict_pit → 再次放行且精确传入
+    const sel = modeSelect()
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(sel, 'strict_pit')
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await flush()
+    expect(blocker()).toBeNull()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(2)
+    expect(state.startBacktestCalls[1].share_asof_mode).toBe('strict_pit')
+
+    // 同非法 mode 但 snapshot_ver 不同的链接 C → 同样重新拦截
+    await act(async () => { (container.querySelector('[data-testid="extra-reopen-link-0"]') as HTMLButtonElement).click() })
+    await flush()
+    expect(blocker()).toBeTruthy()
+    await act(async () => { buttonByText('运行回测').click() })
+    await flush()
+    expect(state.startBacktestCalls).toHaveLength(2) // 新增回测请求数 === 0
   })
 
   it('P3-2 用户手动发起新回测时复位 reconnectMode=null 解除冲突提示', async () => {
