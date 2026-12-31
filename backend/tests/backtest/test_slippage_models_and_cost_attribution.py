@@ -456,3 +456,251 @@ def test_opt_backtest_kwargs_carries_slippage_model_fields():
     assert bt["tick_size"] == 0.001
     for key in ("slippage_model", "slippage_ticks", "tick_size"):
         assert key in _OPT_BT_FIELDS
+
+
+# ---------------------------------------------------------------
+# 4. R2 清零回归: 未平仓成本 / 独立候选复利毛收益 / 失败原因 /
+#    涨跌停 clamp / bool 拒收 / 空结果归因字段
+# ---------------------------------------------------------------
+
+def _unclosed_portfolio_result(legacy: bool = False):
+    panel = _panel(
+        ["A"],
+        days=3,
+        overrides={
+            ("A", 2): {
+                "open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0,
+                "signal_limit_down": True,
+            },
+        },
+    )
+    entries = _mask(panel, {("A", 0)})
+    exits = _mask(panel, set())
+    if legacy:
+        cfg = MatcherConfig(
+            matching="open_t+1",
+            entry_fill="open_t+1",
+            exit_fill="close_t",
+            commission_pct=0.001,
+            stamp_tax_pct=0.0,
+            slippage_bps=100.0,
+            max_positions=1,
+            max_hold_days=1,
+            initial_capital=100_000,
+        )
+        return BacktestEngine(repo=None).simulate_portfolio_legacy(
+            panel, entries, exits, cfg
+        )
+    cfg = MatcherConfig(
+        matching="open_t+1",
+        entry_fill="open_t+1",
+        exit_fill="close_t",
+        commission_pct=0.001,
+        stamp_tax_pct=0.0,
+        slippage_model="bps",
+        slippage_bps=100.0,
+        max_positions=1,
+        max_hold_days=1,
+        initial_capital=100_000,
+    )
+    return BacktestEngine(repo=None).simulate_portfolio(panel, entries, exits, cfg)
+
+
+def test_unclosed_position_costs_are_included_and_reconciled_to_final_equity():
+    for legacy in (False, True):
+        result = _unclosed_portfolio_result(legacy=legacy)
+        stats = result.stats
+        assert stats["n_trades"] == 0
+        assert stats["total_commission"] > 0
+        assert stats["total_slippage_cost"] > 0
+        assert stats["total_stamp_duty"] == 0
+        assert stats["gross_return"] > stats["net_return"]
+        assert stats["cost_conservation_ok"] is True
+        assert abs(stats["cost_conservation_error"]) < 1e-6
+        assert stats["total_trading_cost"] == pytest.approx(
+            stats["total_commission"] + stats["total_slippage_cost"]
+            + stats["total_stamp_duty"],
+            abs=1e-9,
+        )
+        expected_final_equity = 89_122.0 if legacy else 89_121.02
+        assert stats["final_equity"] == pytest.approx(
+            expected_final_equity, abs=0.02
+        )
+        assert stats["gross_return"] - stats["net_return"] == pytest.approx(
+            stats["cost_drag_pct"], abs=1e-12
+        )
+
+
+def test_independent_candidate_flat_ten_roundtrips_compound_gross_zero():
+    # 10 笔连续 1 日平盘交易（开收均 10.0, bps=50）：真实毛收益必须为 0。
+    panel = _panel(["A"], days=11, price=10.0)
+    entries = _mask(panel, {("A", i) for i in range(10)})
+    exits = _mask(panel, set())
+    result = BacktestEngine(repo=None).simulate_independent_candidates(
+        panel,
+        entries,
+        exits,
+        MatcherConfig(
+            matching="close_t",
+            commission_pct=0.0,
+            stamp_tax_pct=0.0,
+            slippage_bps=50.0,
+            slippage_model="bps",
+            max_hold_days=1,
+        ),
+    )
+    assert len(result.trades) == 10
+    stats = result.stats
+    assert stats["gross_return"] == pytest.approx(0.0, abs=1e-12)
+    assert stats["gross_return"] - stats["net_return"] == pytest.approx(
+        stats["cost_drag_pct"], abs=1e-12
+    )
+    assert stats["net_return"] < 0
+    assert stats["cost_conservation_ok"] is True
+    assert abs(stats["cost_conservation_error"]) < 1e-6
+    # 金额维度仍守恒: 每笔成本合计 = total_slippage_cost（本例佣金/印花为 0）。
+    assert stats["total_trading_cost"] == pytest.approx(stats["total_slippage_cost"])
+
+
+def test_legacy_independent_candidate_flat_compound_gross_zero():
+    panel = _panel(["A"], days=11, price=10.0)
+    entries = _mask(panel, {("A", i) for i in range(10)})
+    exits = _mask(panel, set())
+    result = BacktestEngine(repo=None).simulate_independent_candidates_legacy(
+        panel,
+        entries,
+        exits,
+        MatcherConfig(
+            matching="close_t",
+            commission_pct=0.0,
+            stamp_tax_pct=0.0,
+            slippage_bps=50.0,
+            max_hold_days=1,
+        ),
+    )
+    assert len(result.trades) == 10
+    stats = result.stats
+    assert stats["gross_return"] == pytest.approx(0.0, abs=1e-12)
+    assert stats["gross_return"] - stats["net_return"] == pytest.approx(
+        stats["cost_drag_pct"], abs=1e-12
+    )
+    assert stats["cost_conservation_ok"] is True
+
+
+def test_sell_invalid_price_does_not_increment_sell_volume_limit():
+    panel = _panel(["A"], days=3, price=10.0)
+    entries = _mask(panel, {("A", 0)})
+    exits = _mask(panel, set())
+    result = BacktestEngine(repo=None).simulate_portfolio(
+        panel,
+        entries,
+        exits,
+        MatcherConfig(
+            matching="open_t+1",
+            commission_pct=0.0,
+            stamp_tax_pct=0.0,
+            slippage_model="bps",
+            slippage_bps=10_000.0,
+            max_positions=1,
+            max_hold_days=1,
+            initial_capital=100_000,
+            volume_limit=None,
+        ),
+    )
+    assert result.stats["execution"]["sell_invalid_price"] > 0
+    assert result.stats["execution"]["sell_volume_limit"] == 0
+
+
+def test_price_level_slippage_clamps_to_limit_up_and_limit_down():
+    # 前收 10.00, 次日开盘 10.95, bps=200 → 买价 10.95*1.02=11.169 被 clamp 至涨停 11.00。
+    panel = _panel(
+        ["A"],
+        days=3,
+        overrides={
+            ("A", 1): {"open": 10.95, "high": 11.0, "low": 10.95, "close": 10.98},
+            ("A", 2): {"open": 10.98, "high": 10.98, "low": 10.98, "close": 10.98},
+        },
+    )
+    entries = _mask(panel, {("A", 0)})
+    exits = _mask(panel, set())
+    result = BacktestEngine(repo=None).simulate_portfolio(
+        panel,
+        entries,
+        exits,
+        MatcherConfig(
+            matching="open_t+1",
+            commission_pct=0.0,
+            stamp_tax_pct=0.0,
+            slippage_model="bps",
+            slippage_bps=200.0,
+            max_positions=1,
+            max_hold_days=1,
+            initial_capital=100_000,
+        ),
+    )
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(11.00)
+    assert result.stats["cost_conservation_ok"] is True
+    assert result.stats["total_slippage_cost"] > 0
+
+    # 前收 10.00, 次日开盘 9.05, bps=200 → 卖价 9.05*0.98=8.869 被 clamp 至跌停 9.00。
+    panel_down = _panel(
+        ["A"],
+        days=3,
+        overrides={
+            ("A", 1): {"open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0},
+            ("A", 2): {"open": 9.05, "high": 9.05, "low": 9.05, "close": 9.05},
+        },
+    )
+    entries_down = _mask(panel_down, {("A", 0)})
+    exits_down = _mask(panel_down, set())
+    result_down = BacktestEngine(repo=None).simulate_portfolio(
+        panel_down,
+        entries_down,
+        exits_down,
+        MatcherConfig(
+            matching="open_t+1",
+            commission_pct=0.0,
+            stamp_tax_pct=0.0,
+            slippage_model="bps",
+            slippage_bps=200.0,
+            max_positions=1,
+            max_hold_days=1,
+            initial_capital=100_000,
+        ),
+    )
+    assert len(result_down.trades) == 1
+    assert result_down.trades[0].exit_price == pytest.approx(9.00)
+    assert result_down.stats["cost_conservation_ok"] is True
+    assert result_down.stats["total_slippage_cost"] > 0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "fees_pct",
+        "commission_pct",
+        "stamp_tax_pct",
+        "slippage_bps",
+        "slippage_ticks",
+        "tick_size",
+    ],
+)
+def test_matcher_config_rejects_bool_cost_fields(field):
+    with pytest.raises(ValueError):
+        MatcherConfig(**{field: True})
+
+
+def test_empty_result_includes_zero_cost_attribution_fields():
+    stats = BacktestEngine._empty_result().stats
+    assert stats["error"] == "no data or no signals"
+    assert stats["gross_return"] == 0.0
+    assert stats["net_return"] == 0.0
+    assert stats["total_commission"] == 0.0
+    assert stats["total_stamp_duty"] == 0.0
+    assert stats["total_slippage_cost"] == 0.0
+    assert stats["total_trading_cost"] == 0.0
+    assert stats["cost_drag_pct"] == 0.0
+    assert stats["cost_conservation_ok"] is True
+    assert stats["cost_conservation_error"] == 0.0
