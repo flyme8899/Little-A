@@ -680,3 +680,67 @@ def test_group6_off_validation_and_readonly(tmp_path: Path, monkeypatch):
     assert client.get("/api/v9-flow/active").status_code == 422
     # 只读访问 0 改 alerts.jsonl
     assert alerts_path.read_bytes() == before
+
+
+# ── 组 7：e3245 口径 as_of / snapshot_ver 全链路透传留存 ────────────────────
+
+def test_group7_asof_and_snapshot_ver_passthrough(tmp_path: Path, monkeypatch):
+    """source_as_of / source_snapshot_hash 写入计划并在计划查询、复盘绑定、回读全链路留存。"""
+    _enable(monkeypatch)
+    _persist_reports(monkeypatch, tmp_path, ["mkr_pass"], D1)
+    client = _client(tmp_path)
+    rv = rule_version(RULE_V1)
+    _clock(_at(D1, 8))
+    body = _plan_body(
+        D1, plan_id="plan_P", source_as_of="2026-09-10", source_snapshot_hash="sig_abc123"
+    )
+    created = client.post("/api/v9-flow/plans", json=body)
+    assert created.status_code == 200, created.text
+    plan = created.json()["plan"]
+    assert plan["source_as_of"] == "2026-09-10"
+    assert plan["source_snapshot_hash"] == "sig_abc123"
+
+    # 计划查询（列表）透传
+    listed = client.get("/api/v9-flow/plans", params={"plan_id": "plan_P"}).json()["plans"][0]
+    assert listed["source_as_of"] == "2026-09-10"
+    assert listed["source_snapshot_hash"] == "sig_abc123"
+    # 计划详情透传
+    detail = client.get("/api/v9-flow/plans/plan_P").json()["versions"][0]
+    assert detail["source_as_of"] == "2026-09-10"
+    assert detail["source_snapshot_hash"] == "sig_abc123"
+
+    assert client.post("/api/v9-flow/plans/plan_P/versions/1/confirm").status_code == 200
+    active = client.get("/api/v9-flow/active", params={"trade_date": D1}).json()["active_plans"][0]
+    assert active["source_as_of"] == "2026-09-10"
+    assert active["source_snapshot_hash"] == "sig_abc123"
+
+    alert = _alert("uid_pass", _at(D1, 9), rv)
+    _write_alerts(tmp_path, [alert])
+    saved = client.post(
+        "/api/v9-flow/reviews",
+        json={
+            "review_report_id": "mkr_pass",
+            "review_report_date": D1,
+            "evidence_refs": [_ref(alert, plan_id="plan_P", plan_version=1)],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    item = saved.json()["review"]["evidence_refs"][0]
+    assert item["source_as_of"] == "2026-09-10"
+    assert item["source_snapshot_hash"] == "sig_abc123"
+    assert item["frozen_summary"]["source_as_of"] == "2026-09-10"
+    assert item["frozen_summary"]["source_snapshot_hash"] == "sig_abc123"
+
+    # 回读链路留存（实时状态重算后仍在）
+    back = client.get("/api/v9-flow/reviews/mkr_pass").json()["review"]["evidence_refs"][0]
+    assert back["source_as_of"] == "2026-09-10"
+    assert back["source_snapshot_hash"] == "sig_abc123"
+    assert back["frozen_summary"]["source_as_of"] == "2026-09-10"
+    assert back["frozen_summary"]["source_snapshot_hash"] == "sig_abc123"
+
+    # 解析候选也透传，便于人工选择时核对口径
+    res = client.post("/api/v9-flow/evidence/resolve", json=_ref(alert)).json()["resolution"]
+    cand = next(c for c in res["candidate_plans"] if c["plan_id"] == "plan_P")
+    assert cand["source_as_of"] == "2026-09-10"
+    assert cand["source_snapshot_hash"] == "sig_abc123"
+    _assert_json_finite(back)

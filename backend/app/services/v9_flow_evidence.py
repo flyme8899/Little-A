@@ -143,6 +143,8 @@ def _response(
                     "plan_version": p["plan_version"],
                     "status": p["status"],
                     "effective_trade_date": p["effective_trade_date"],
+                    "source_as_of": p.get("source_as_of"),
+                    "source_snapshot_hash": p.get("source_snapshot_hash"),
                 }
                 for p in (candidates or [])
             ],

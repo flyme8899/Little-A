@@ -431,6 +431,8 @@ async def save_review(request: Request) -> dict[str, Any]:
             )
             status = resolved["resolution_status"]
             plan_date = plan["effective_trade_date"] if plan else "unknown"
+            source_as_of = plan.get("source_as_of") if plan else None
+            source_snapshot_hash = plan.get("source_snapshot_hash") if plan else None
             frozen_summary = {
                 "uid": item.get("uid"),
                 "event_time": item.get("event_time"),
@@ -440,6 +442,8 @@ async def save_review(request: Request) -> dict[str, Any]:
                 "plan_id": item.get("plan_id"),
                 "plan_version": item.get("plan_version"),
                 "plan_effective_trade_date": plan_date,
+                "source_as_of": source_as_of,
+                "source_snapshot_hash": source_snapshot_hash,
                 "review_report_date": report_date,
                 "saved_at_cst": saved_at,
                 "validation_status": (
@@ -452,6 +456,8 @@ async def save_review(request: Request) -> dict[str, Any]:
                 {
                     **item,
                     "plan_effective_trade_date": plan_date,
+                    "source_as_of": source_as_of,
+                    "source_snapshot_hash": source_snapshot_hash,
                     "review_report_id": report_id,
                     "review_report_date": report_date,
                     "saved_at_cst": saved_at,
