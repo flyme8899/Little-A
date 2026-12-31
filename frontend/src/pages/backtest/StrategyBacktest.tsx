@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useRef, useCallback, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
+import { parsePickerBacktestContext } from '@/lib/pickerBacktestContext'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Play, FlaskConical, Clock, Loader2, Square, Search, Plus, X, SlidersHorizontal, BarChart3, Gauge, Zap, ListPlus, HelpCircle, ChevronRight, AlertTriangle, Layers, BookmarkPlus, Download, Sparkles } from 'lucide-react'
 import {
@@ -1027,7 +1028,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   onLoadConsumed?: () => void
 }) {
   const queryClient = useQueryClient()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const signalNames = useSignalNames()
   const [saved] = useState(() => storage.strategyBacktestLast.get(null))
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(saved?.selectedStrategy ?? null)
@@ -1102,6 +1103,40 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     if (linkedSymbols) setSymbols(linkedSymbols)
     if (linkedStrategy) setSelectedStrategy(linkedStrategy)
   }, [linkedSymbols, linkedStrategy])
+
+  // 选股来源上下文（PR-I1B）：只读提示 + 合法白名单口径预填；绝不自动触发回测。
+  const pickerContext = useMemo(() => parsePickerBacktestContext(searchParams), [searchParams])
+  const contextKey = ['source', 'as_of', 'snapshot_ver', 'share_asof_mode']
+    .map(k => `${k}=${searchParams.get(k) ?? ''}`).join('&')
+  const [dismissedContextKey, setDismissedContextKey] = useState<string | null>(null)
+  const contextActive = pickerContext.hasContext && dismissedContextKey !== contextKey
+  const linkedShareAsofMode = searchParams.get('share_asof_mode')
+  // tryReconnect() 非幂等（每次调用都会新建任务并连 SSE），仅在原挂载 effect 内调用一次并记录恢复口径
+  const [reconnectMode, setReconnectMode] = useState<ShareAsofMode | null>(null)
+  useEffect(() => {
+    if (linkedShareAsofMode === null || reconnectMode !== null) return
+    const parsed = parsePickerBacktestContext(new URLSearchParams({ share_asof_mode: linkedShareAsofMode }))
+    const nextMode: ShareAsofMode = parsed.shareAsofMode ?? 'display_compat'
+    setShareAsofMode(nextMode)
+  }, [linkedShareAsofMode, reconnectMode])
+  const reconnectModeConflict = reconnectMode !== null
+    && !pickerContext.shareAsofModeInvalid
+    && pickerContext.shareAsofMode !== null
+    && pickerContext.shareAsofMode !== reconnectMode
+  const shareModeDisplay = (m: ShareAsofMode) => m === 'strict_pit' ? 'strict_pit（严格时点 PIT）' : 'display_compat（显示兼容）'
+  const sourceModeLabel = pickerContext.shareAsofModeInvalid
+    ? '非法值（未指定有效口径）'
+    : pickerContext.shareAsofMode !== null ? shareModeDisplay(pickerContext.shareAsofMode) : '未指定'
+  const dismissPickerContext = () => {
+    const next = new URLSearchParams(searchParams)
+    next.delete('source')
+    next.delete('as_of')
+    next.delete('snapshot_ver')
+    next.delete('share_asof_mode')
+    setSearchParams(next, { replace: true })
+    // 剥离完成后复位 dismissed 标记，同一实例再次导航到相同上下文链接时提示条正常重现
+    setDismissedContextKey(null)
+  }
 
   // 候选方案「载入复测」: 把保存的 23 项回测配置回填到表单 (字段缺失时保留当前值)
   useEffect(() => {
@@ -1271,6 +1306,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       const reconnMode = getReconnectShareAsofMode()
       runShareAsofModeRef.current = reconnMode
       setShareAsofMode(reconnMode)
+      setReconnectMode(reconnMode)
     }
   }, [])
 
@@ -1919,6 +1955,37 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     <div className="h-full min-h-0 overflow-hidden rounded-card border border-border bg-surface/80 grid grid-cols-1 xl:grid-cols-[18rem_minmax(0,1fr)]">
       {/* 配置面板 */}
       <section className="space-y-3 border-b xl:border-b-0 xl:border-r border-border bg-base/25 px-3 py-3 xl:overflow-y-auto">
+        {contextActive && (
+          <div data-testid="picker-source-context-banner" className="space-y-1 rounded-btn border border-border bg-elevated/40 px-2.5 py-2 text-[11px] leading-relaxed text-secondary">
+            <div className="flex items-start justify-between gap-2">
+              <div className="font-medium text-foreground">来源上下文：{pickerContext.sourceLabel}</div>
+              <button
+                type="button"
+                onClick={dismissPickerContext}
+                className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-secondary transition-colors hover:text-foreground"
+              >
+                忽略来源上下文
+              </button>
+            </div>
+            <div>标的数：{pickerContext.symbolCount} 只</div>
+            <div>选股时点（as_of）：{pickerContext.asOf ?? '未提供'}</div>
+            <div className="flex items-center gap-1">
+              <span className="shrink-0">来源参数签名（snapshot_ver）：</span>
+              <span className="min-w-0 truncate font-mono" title={pickerContext.snapshotVer ?? undefined}>{pickerContext.snapshotVer ?? '未提供'}</span>
+            </div>
+            <div>来源口径（share_asof_mode）：{sourceModeLabel}</div>
+            <div>回测页当前采用口径：{shareModeDisplay(shareAsofMode)}</div>
+            <div className="text-amber-400/90">固定历史池回测存在事后选择偏差</div>
+            {reconnectModeConflict && (
+              <div role="alert" className="text-amber-400">
+                当前恢复的回测口径为 {reconnectMode}，来源链接口径 {pickerContext.shareAsofMode} 未应用
+              </div>
+            )}
+            {pickerContext.warnings.map(w => (
+              <div key={w} role="alert" className="text-amber-400">{w}</div>
+            ))}
+          </div>
+        )}
         <div>
           <div className="flex items-center justify-between mb-1.5">
             <label className="text-xs font-medium text-secondary">选择策略</label>

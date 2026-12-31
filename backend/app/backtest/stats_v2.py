@@ -27,11 +27,15 @@ def _clean_values(values) -> np.ndarray:
 def newey_west_t(values, lag: int) -> tuple[float, float, float] | None:
     """Newey-West HAC 稳健 t 统计量 (Bartlett 核)。
 
-    返回 (t值, 均值, NW标准误); 样本不足 (n <= lag+2) 或方差为零返回 None。
+    返回 (t值, 均值, NW标准误); 样本不足 (n <= lag+2)、常量序列或近零标准误返回 None。
     """
     array = _clean_values(values)
     n = array.size
     if n <= lag + 2 or n < 3:
+        return None
+    # 常量保护: 必须先于减均值, 否则非二进制精确小数 (如 0.1) 减均值后残留
+    # ~1 ULP 误差会被误当方差, 放大出虚高 t 值。
+    if float(array.max() - array.min()) == 0.0:
         return None
     mean = float(array.mean())
     centered = array - mean
@@ -43,7 +47,7 @@ def newey_west_t(values, lag: int) -> tuple[float, float, float] | None:
         long_variance += 2.0 * weight * gamma[lag_i]
     long_variance = max(long_variance, 0.0)
     nw_se = math.sqrt(long_variance / n)
-    if nw_se == 0:
+    if not math.isfinite(nw_se) or nw_se <= 1e-12 * max(1.0, abs(mean)):
         return None
     return (mean - 0.0) / nw_se, mean, nw_se
 

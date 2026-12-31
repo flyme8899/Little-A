@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download, FlaskConical, Loader2, Play, Star, X } from 'lucide-react'
@@ -11,6 +11,7 @@ import { ApiError, api, type PickerRow, type PickerRunRequest, type PickerRunRes
 import { cn } from '@/lib/cn'
 import { fmtBigNum } from '@/lib/format'
 import { toNavItems } from '@/lib/listNav'
+import { buildPickerBacktestSearch } from '@/lib/pickerBacktestContext'
 import { QK } from '@/lib/queryKeys'
 import { validationBadgeClass, validationLabel, validationNote, validationTextClass, type ValidationStatus } from '@/lib/strategyValidation'
 
@@ -20,6 +21,7 @@ type RunInput = {
   params: PickerRunRequest
   signature: string
   sourceNames: string[]
+  seq: number
 }
 
 function confirmSourceLabel(confirm?: {
@@ -228,14 +230,18 @@ export function StockPicker() {
     if (changed) setExpired(true)
   }, [changed, snapshot])
 
+  // 单调递增序号：乱序到达的旧请求响应/错误绝不覆盖最新一次选股快照
+  const runSeqRef = useRef(0)
   const run = useMutation({
     mutationFn: (input: RunInput) => api.pickerRun(input.params),
     onSuccess: (result, input) => {
+      if (input.seq !== runSeqRef.current) return
       setSnapshot({ ...input, result, completedAt: new Date() })
       setExpired(false)
       setChecked(new Set())
     },
-    onError: (error: Error) => {
+    onError: (error: Error, input) => {
+      if (input.seq !== runSeqRef.current) return
       setExpired(true)
       toast(error.message || '选股运行失败', 'error')
     },
@@ -294,6 +300,7 @@ export function StockPicker() {
       params,
       signature,
       sourceNames: picks.map(item => names.get(`${item.type}:${item.id}`) || item.id),
+      seq: ++runSeqRef.current,
     })
   }
 
@@ -475,12 +482,18 @@ export function StockPicker() {
               type="button"
               disabled={blocked || multi}
               onClick={() => {
-                if (blocked || multi) return
+                if (blocked || multi || !snapshot || stale) return
                 const symbols = actionSymbols()
+                if (!symbols.length) return
                 const [source] = sourcesUsed
-                const params = new URLSearchParams({ symbols: symbols.join(',') })
-                if (source.type === 'technical' || source.type === 'factor') params.set('strategy', source.id)
-                navigate(`/backtest?${params.toString()}`)
+                const strategy = source && (source.type === 'technical' || source.type === 'factor') ? source.id : null
+                const search = buildPickerBacktestSearch({
+                  symbols,
+                  strategy,
+                  asOf: snapshot.result.summary?.as_of ?? null,
+                  snapshotVer: snapshot.signature,
+                })
+                navigate(`/backtest?${search}`)
               }}
               className="inline-flex h-8 items-center gap-1 rounded-btn border border-border bg-surface px-2.5 text-xs text-secondary disabled:opacity-40"
             >
