@@ -11,6 +11,7 @@ import {
   getFrontendExtensionLoadErrors,
   getFrontendExtensionRoutes,
 } from './extensions/registry'
+import { CORE_ROUTE_PATHS } from '@/lib/coreRoutes'
 
 // 代码分割: 页面全部 lazy 加载, 避免首屏打包所有页面 (ECharts / lightweight-charts /
 // framer-motion 等重库) → 大幅减小首屏 bundle。命名导出用 .then 映射为 default。
@@ -48,43 +49,6 @@ const Help = lazy(() => import('./pages/Help').then(m => ({ default: m.Help })))
 const Onboarding = lazy(() => import('./pages/Onboarding').then(m => ({ default: m.Onboarding })))
 const Auth = lazy(() => import('./pages/Auth').then(m => ({ default: m.Auth })))
 
-const CORE_ROUTE_PATHS = new Set([
-  '/',
-  '/onboarding',
-  '/login',
-  '/overview',
-  '/analysis',
-  '/analysis/:menuId',
-  '/sector-analysis',
-  '/concept-analysis',
-  '/industry-analysis',
-  '/stock-analysis',
-  '/review',
-  '/watchlist',
-  '/stock-picker',
-  '/screener',
-  '/backtest',
-  '/factors',
-  '/mining',
-  '/financials',
-  '/data',
-  '/monitor',
-  '/limit-ladder',
-  '/indices',
-  '/regime',
-  '/hot-events',
-  '/theme-board',
-  '/fund-flow',
-  '/etf',
-  '/abnormal',
-  '/branding',
-  '/settings',
-  '/dev',
-  '/settings/keys',
-  '/settings/ai',
-  '/settings/queries',
-  '/help',
-])
 
 finalizeFrontendExtensions(CORE_ROUTE_PATHS)
 const frontendExtensionRoutes = getFrontendExtensionRoutes()

@@ -158,19 +158,27 @@ export function Review() {
 
   // 自动滚动到报告底部(streaming 时)
   useEffect(() => {
-    if (phase === 'streaming') {
+    // 查看历史时不随后台流内容变化自动滚到底部，避免干扰阅读
+    if (phase === 'streaming' && !viewing) {
       reportEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
     }
-  }, [content, phase])
+  }, [content, phase, viewing])
 
-  // 当进入生成中(streaming)时, 清掉「查看历史」状态, 让主区域显示流内容。
-  // 手动 generate 已自带 setViewing(null), 这里主要补定时 SSE 流的场景:
-  // 用户若正看着历史报告, 定时触发生成时也要切回主区域显示流式内容。
+  // C1（Item 159 e3190）：后台定时 SSE 流全程保留当前历史归档，不再 effect 强清 viewing；
+  // 仅记录后台有新流生成，渲染非打断角标，由用户显式点击后才切回实时视图。
+  const [liveStreamWhileViewing, setLiveStreamWhileViewing] = useState(false)
   useEffect(() => {
-    if (phase === 'streaming' && viewing) {
-      setViewing(null)
+    if (!viewing) {
+      setLiveStreamWhileViewing(false)
+    } else if (phase === 'streaming' || phase === 'loading') {
+      setLiveStreamWhileViewing(true)
     }
   }, [phase, viewing])
+  const liveGenerating = phase === 'loading' || phase === 'streaming'
+  const showLiveSwitchBadge = !!viewing && (liveGenerating || (liveStreamWhileViewing && (phase === 'done' || phase === 'error')))
+  const liveSwitchLabel = phase === 'error'
+    ? '最新复盘生成失败 · 点击查看'
+    : liveGenerating ? '最新复盘生成中 · 点击切换' : '最新复盘已生成 · 点击切换'
 
   // 自动归档(生成完成后台静默保存)—— 通过回调注入 store,避免 store 直接依赖 qc/marketQuery
   const onGenerationDone = useCallback(async (fullContent: string, doneMeta: { as_of?: string; summary?: string; emotion_score?: number; emotion_label?: string } | null) => {
@@ -345,6 +353,21 @@ export function Review() {
                   <button onClick={() => setFocus('')} className="text-xs text-muted transition-colors hover:text-foreground">清除</button>
                 )}
               </div>
+
+              {/* ===== 后台流切换角标：非打断、仅显式点击后切回最新实时视图 ===== */}
+              {showLiveSwitchBadge && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    data-testid="review-live-switch-badge"
+                    onClick={() => setViewing(null)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-accent/10 px-3 py-1 text-xs font-medium text-accent shadow-sm transition-colors hover:bg-accent/20"
+                  >
+                    <RefreshCw className={cn('h-3 w-3', isGenerating && 'animate-spin')} />
+                    {liveSwitchLabel}
+                  </button>
+                </div>
+              )}
 
               {/* ===== 报告 + 历史 双栏(报告为主体)===== */}
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_18rem]">
@@ -729,7 +752,7 @@ function ReportPanel({
   onRegenerate: () => void
   reportEndRef: React.RefObject<HTMLDivElement>
 }) {
-  if (phase === 'error') {
+  if (phase === 'error' && !viewing) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 rounded-card border border-border bg-surface/80 px-6 py-14">
         <div className="grid h-12 w-12 place-items-center rounded-full bg-danger/10">
@@ -747,7 +770,7 @@ function ReportPanel({
     )
   }
 
-  if (phase === 'idle' && !content) {
+  if (phase === 'idle' && !content && !viewing) {
     return (
       <div className="flex min-h-[28rem] flex-col items-center justify-center gap-5 rounded-card border border-border bg-surface/80 px-6 py-16">
         <div className="relative">
@@ -793,7 +816,7 @@ function ReportPanel({
   // 查看历史时(即使后台在生成)也能复制/下载该历史报告
   const showActions = !!content && (!isGenerating || !!viewing)
   const showViewingTag = !!viewing
-  const isLoading = phase === 'loading' && !content
+  const isLoading = phase === 'loading' && !content && !viewing
 
   return (
     <motion.div
