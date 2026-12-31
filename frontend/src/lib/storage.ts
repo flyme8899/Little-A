@@ -217,4 +217,7 @@ export const storage = {
     paper: boolean
     strategyId: string
   }>('trade_mark_overlay'),
+
+  /** 可选用户自定义品牌覆盖（仅只读消费，默认不主动落盘） */
+  customBrand: kv<unknown>('tf-custom-brand'),
 } as const

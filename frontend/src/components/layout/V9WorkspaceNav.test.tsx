@@ -282,7 +282,7 @@ describe('Layout 集成：经典/V9 双态、品牌、AI 插槽、Outlet 稳定�
     expect(main).toBeTruthy()
     expect(main.getAttribute('class')).toBe('h-full overflow-auto scrollbar-gutter-stable')
     // PR #324 品牌块保留
-    expect(host.querySelector('aside')!.textContent).toContain('Little A')
+    expect(host.querySelector('aside')!.textContent).toContain('Little A Stock')
     // 经典菜单仍在（自选/选股等）
     expect(host.querySelector('aside')!.querySelectorAll('a[href="/stock-picker"]').length).toBeGreaterThan(0)
     // layout.navigation.extra 扩展插槽保留
@@ -293,7 +293,7 @@ describe('Layout 集成：经典/V9 双态、品牌、AI 插槽、Outlet 稳定�
     expect(slots.some(s => s.getAttribute('data-slot-name') === 'layout.navigation.extra')).toBe(true)
   })
 
-  it('V9 态保留 Little A 品牌、layout.navigation.extra 插槽、<Outlet> 表单不 remount；切回经典保留路径/query/hash 与布局', async () => {
+  it('V9 态保留 Little A Stock 品牌、layout.navigation.extra 插槽、<Outlet> 表单不 remount；切回经典保留路径/query/hash 与布局', async () => {
     // 原 nav_order 自定义顺序，验证 S1 零写 preferences/nav_order
 
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
@@ -302,7 +302,7 @@ describe('Layout 集成：经典/V9 双态、品牌、AI 插槽、Outlet 稳定�
     // URL 开启 V9 态，未写 localStorage 为 '1'
     expect(setItemSpy.mock.calls.some(c => c[0] === V9_NAV_LOCAL_STORAGE_KEY && c[1] === '1')).toBe(false)
     expect(host.querySelector('[data-testid="v9-workspace-nav"]')).not.toBeNull()
-    expect(host.querySelector('aside')!.textContent).toContain('Little A')
+    expect(host.querySelector('aside')!.textContent).toContain('Little A Stock')
     expect(document.querySelectorAll('[data-testid="ai-ext-slot"]').length).toBeGreaterThan(0)
 
     const main = Array.from(host.querySelectorAll('main')).find(m => m.getAttribute('class')?.includes('scrollbar-gutter-stable'))!

@@ -1,5 +1,7 @@
+import { storage } from '@/lib/storage'
+
 /**
- * 应用可见品牌信息（Little A / 小A看盘）。
+ * 应用可见品牌信息（Little A Stock / 小A看盘）。
  *
  * 设计约束：
  * - 仅用于用户可见的标题、导航、登录、引导、加载、关于等展示文案；
@@ -7,8 +9,6 @@
  * - 预留只读自定义品牌覆盖入口（全局 window 注入或 localStorage['tf-custom-brand']，
  *   当前主仓默认不主动写入该键），若部署环境或用户显式配置则优先采用。
  */
-import { getRawStorageItem } from './storage'
-
 export interface AppBrand {
   /** 主品牌英文名 */
   name: string
@@ -27,16 +27,16 @@ export interface AppBrand {
 }
 
 export const DEFAULT_BRAND: AppBrand = {
-  name: 'Little A',
+  name: 'Little A Stock',
   zhName: '小A看盘',
-  tagline: '自托管的 A 股投研工作台',
-  pageTitle: 'Little A · 小A看盘',
-  shortTitle: 'Little A',
-  ariaLabel: 'Little A（小A看盘）',
+  tagline: '自托管的 A 股全链路投研与看盘工作台',
+  pageTitle: 'Little A Stock · 小A看盘',
+  shortTitle: 'Little A Stock',
+  ariaLabel: 'Little A Stock（小A看盘）',
   isCustom: false,
 }
 
-export const REPO_URL = 'https://github.com/flyme8899/Little-A'
+export const REPO_URL = 'https://github.com/flyme8899/Little-A-Stock'
 
 /** 可选用户自定义品牌覆盖结构（仅只读消费，不主动落盘）。 */
 export interface CustomBrandOverride {
@@ -46,8 +46,6 @@ export interface CustomBrandOverride {
   pageTitle?: string
   shortTitle?: string
 }
-
-const CUSTOM_BRAND_STORAGE_KEY = 'tf-custom-brand'
 
 function cleanText(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -59,34 +57,29 @@ function readCustomBrandOverride(): CustomBrandOverride | null {
   if (typeof window === 'undefined') return null
 
   const win = window as Window & {
+    __LITTLE_A_STOCK_BRAND__?: unknown
     __LITTLE_A_BRAND__?: unknown
     __TSP_BRAND__?: unknown
   }
-  const injected = win.__LITTLE_A_BRAND__ ?? win.__TSP_BRAND__
+  const injected = win.__LITTLE_A_STOCK_BRAND__ ?? win.__LITTLE_A_BRAND__ ?? win.__TSP_BRAND__
   if (injected && typeof injected === 'object') {
     return injected as CustomBrandOverride
   }
 
-  try {
-    const raw = getRawStorageItem(CUSTOM_BRAND_STORAGE_KEY)
-    if (!raw) return null
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed === 'string') {
-      const name = cleanText(parsed)
-      return name ? { name } : null
-    }
-    if (parsed && typeof parsed === 'object') {
-      return parsed as CustomBrandOverride
-    }
-  } catch {
-    // 隐私模式或畸形值静默回退默认品牌
+  const parsed = storage.customBrand.get(null)
+  if (typeof parsed === 'string') {
+    const name = cleanText(parsed)
+    return name ? { name } : null
+  }
+  if (parsed && typeof parsed === 'object') {
+    return parsed as CustomBrandOverride
   }
 
   return null
 }
 
 /**
- * 解析当前生效的可见品牌：存在合法用户自定义品牌时优先保留，否则回退 Little A（小A看盘）。
+ * 解析当前生效的可见品牌：存在合法用户自定义品牌时优先保留，否则回退 Little A Stock（小A看盘）。
  */
 export function resolveAppBrand(override?: CustomBrandOverride | null): AppBrand {
   const src = override === undefined ? readCustomBrandOverride() : override
