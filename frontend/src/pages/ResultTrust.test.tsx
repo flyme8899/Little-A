@@ -525,6 +525,15 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     emotion_score: 45,
   }
 
+  const REVIEW_D1_NEW_REPORT = {
+    id: 'r-d1-new-c1',
+    as_of: D1,
+    content: `D1最新复盘正文锚点-${D1}`,
+    emotion_label: '亢奋',
+    emotion_score: 88,
+    summary: '上证指数 +1.00%',
+  }
+
   function clickArchiveDate(dateText: string) {
     const span = [...host.querySelectorAll('span')].find(s => s.textContent === dateText)
     expect(span, `history item ${dateText}`).toBeTruthy()
@@ -556,6 +565,8 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     act(() => es.emitOpen())
     await clickArchiveDate(D0)
     await flushSse()
+    const scrollSpy = Element.prototype.scrollIntoView as unknown as ReturnType<typeof vi.fn>
+    scrollSpy.mockClear()
 
     const proseBefore = host.querySelector('.prose')!
     const inputBefore = host.querySelector('input[placeholder*="复盘关注点"]') as HTMLInputElement
@@ -572,20 +583,30 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     act(() => es.emitNamed('review_progress', { type: 'meta', as_of: D1, emotion_score: 88, emotion_label: '亢奋' }))
     await flushSse()
     assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(scrollSpy).not.toHaveBeenCalled()
     expect(d0RowBefore.className).toContain('ring-1')
     expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
 
-    // 阶段 2：增量 delta（携 77.77 哨兵与新情绪）也不污染历史正文/日期头
-    act(() => es.emitNamed('review_progress', { type: 'delta', content: `D1流式增量${D1_SENTINEL}` }))
+    // 阶段 2：增量 delta 也不污染历史正文/日期头，且不触发自动滚动
+    act(() => es.emitNamed('review_progress', { type: 'delta', content: REVIEW_D1_NEW_REPORT.content }))
     await flushSse()
     assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(host.querySelector('.prose')?.textContent).not.toContain(REVIEW_D1_NEW_REPORT.content)
+    expect(scrollSpy).not.toHaveBeenCalled()
     expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
 
-    // 阶段 3：done 完成后仍停留在历史归档，角标变为已生成
+    // 阶段 3：done 触发 reviewReports 失效重取（列表返回 [D1新报告, D0]），完成后仍停留在历史归档
+    vi.mocked(api.reviewReportsList).mockResolvedValue({
+      reports: [REVIEW_D1_NEW_REPORT, REVIEW_D0_REPORT],
+    } as Awaited<ReturnType<typeof api.reviewReportsList>>)
     act(() => es.emitNamed('review_progress', { type: 'done' }))
     await flushSse()
     assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(scrollSpy).not.toHaveBeenCalled()
     expect(badgeButton()?.textContent).toContain('最新复盘已生成 · 点击切换')
+    const d1HistorySpan = [...host.querySelectorAll('span')].find(s => s.textContent === D1)
+    expect(d1HistorySpan, 'D1 新报告已出现在历史列表').toBeTruthy()
+    expect(d1HistorySpan!.parentElement?.textContent).toContain('亢奋')
 
     // 晚到孤立 delta / done（77.77 哨兵）依然零污染、不抢回视图
     act(() => {
@@ -594,13 +615,25 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     })
     await flushSse()
     assertD0RetainedWithSameDom(proseBefore, inputBefore)
+    expect(scrollSpy).not.toHaveBeenCalled()
 
-    // 仅显式点击角标后才切回最新实时视图
+    // 仅显式点击角标后才切回最新实时视图：切回后角标消失、列表新 D1 与主区域正文一致
     await act(async () => badgeButton()!.click())
     await flushSse()
     expect(badgeButton()).toBeNull()
     expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).not.toBe(`历史复盘 · ${D0}`)
-    expect(host.querySelector('.prose')?.textContent).toContain(`D1流式增量${D1_SENTINEL}`)
+    expect(host.querySelector('.prose')?.textContent).toContain(REVIEW_D1_NEW_REPORT.content)
+    expect(host.querySelector('.prose')?.textContent).not.toContain(String(D1_SENTINEL))
+    expect(host.textContent).toContain(D1)
+
+    // 再核对历史列表中该 D1 条目正文与主区域内容一致（点击 D1 条目打开同一份内容）
+    const d1SpanNow = [...host.querySelectorAll('span')].find(s => s.textContent === D1)
+    expect(d1SpanNow).toBeTruthy()
+    await act(async () => d1SpanNow!.click())
+    await flushSse()
+    expect(readArchiveViewFrom(host, host.textContent ?? '').reportHeader).toBe(`历史复盘 · ${D1}`)
+    expect(host.querySelector('.prose')?.textContent).toBe(REVIEW_D1_NEW_REPORT.content)
+    expect(badgeButton()).toBeNull()
   })
 
   it('C1 老板批复 e3190 故障注入：生成期间自由切换另一历史 D0B/D0 稳定驻留，晚到流消息零污染', async () => {
@@ -656,5 +689,37 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     expect(badgeButton()).toBeTruthy()
     act(() => es.emitNamed('review_progress', { type: 'done' }))
     await flushSse()
+  })
+
+  it('P3-2 查看历史期间后台流进入 error：角标提示「最新复盘生成失败 · 点击查看」，点击后切回错误详情并清除历史视图', async () => {
+    vi.mocked(api.reviewReportsList).mockResolvedValue({ reports: [REVIEW_D0_REPORT] } as Awaited<ReturnType<typeof api.reviewReportsList>>)
+    await mount(<><QuoteStreamBridge /><Review /></>)
+    await flushSse()
+    const es = esRegistry.instances[0]
+    act(() => es.emitOpen())
+    await clickArchiveDate(D0)
+    await flushSse()
+
+    act(() => {
+      es.emitNamed('review_progress', { type: 'meta', as_of: D1 })
+      es.emitNamed('review_progress', { type: 'delta', content: '后台流一半正文' })
+    })
+    await flushSse()
+    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
+    expect(badgeButton()?.textContent).toContain('最新复盘生成中 · 点击切换')
+
+    act(() => es.emitNamed('review_progress', { type: 'error', message: 'AI 复盘接口超时' }))
+    await flushSse()
+
+    // 错误发生时不强行顶掉正在阅读的历史，而是显示失败角标
+    assertArchiveUntouched(readArchiveViewFrom(host, host.textContent ?? ''))
+    expect(badgeButton()?.textContent).toContain('最新复盘生成失败 · 点击查看')
+
+    await act(async () => badgeButton()!.click())
+    await flushSse()
+    expect(badgeButton()).toBeNull()
+    expect(host.textContent).toContain('复盘失败')
+    expect(host.textContent).toContain('AI 复盘接口超时')
+    expect(host.querySelector('.prose')).toBeNull()
   })
 })

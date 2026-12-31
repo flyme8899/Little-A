@@ -1111,20 +1111,31 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const [dismissedContextKey, setDismissedContextKey] = useState<string | null>(null)
   const contextActive = pickerContext.hasContext && dismissedContextKey !== contextKey
   const linkedShareAsofMode = searchParams.get('share_asof_mode')
+  // tryReconnect() 非幂等（每次调用都会新建任务并连 SSE），仅在原挂载 effect 内调用一次并记录恢复口径
+  const [reconnectMode, setReconnectMode] = useState<ShareAsofMode | null>(null)
   useEffect(() => {
-    if (linkedShareAsofMode === null) return
+    if (linkedShareAsofMode === null || reconnectMode !== null) return
     const parsed = parsePickerBacktestContext(new URLSearchParams({ share_asof_mode: linkedShareAsofMode }))
     const nextMode: ShareAsofMode = parsed.shareAsofMode ?? 'display_compat'
     setShareAsofMode(nextMode)
-  }, [linkedShareAsofMode])
+  }, [linkedShareAsofMode, reconnectMode])
+  const reconnectModeConflict = reconnectMode !== null
+    && !pickerContext.shareAsofModeInvalid
+    && pickerContext.shareAsofMode !== null
+    && pickerContext.shareAsofMode !== reconnectMode
+  const shareModeDisplay = (m: ShareAsofMode) => m === 'strict_pit' ? 'strict_pit（严格时点 PIT）' : 'display_compat（显示兼容）'
+  const sourceModeLabel = pickerContext.shareAsofModeInvalid
+    ? '非法值（未指定有效口径）'
+    : pickerContext.shareAsofMode !== null ? shareModeDisplay(pickerContext.shareAsofMode) : '未指定'
   const dismissPickerContext = () => {
-    setDismissedContextKey(contextKey)
     const next = new URLSearchParams(searchParams)
     next.delete('source')
     next.delete('as_of')
     next.delete('snapshot_ver')
     next.delete('share_asof_mode')
     setSearchParams(next, { replace: true })
+    // 剥离完成后复位 dismissed 标记，同一实例再次导航到相同上下文链接时提示条正常重现
+    setDismissedContextKey(null)
   }
 
   // 候选方案「载入复测」: 把保存的 23 项回测配置回填到表单 (字段缺失时保留当前值)
@@ -1295,6 +1306,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       const reconnMode = getReconnectShareAsofMode()
       runShareAsofModeRef.current = reconnMode
       setShareAsofMode(reconnMode)
+      setReconnectMode(reconnMode)
     }
   }, [])
 
@@ -1957,9 +1969,18 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
             </div>
             <div>标的数：{pickerContext.symbolCount} 只</div>
             <div>选股时点（as_of）：{pickerContext.asOf ?? '未提供'}</div>
-            <div className="break-all">快照版本（snapshot_ver）：{pickerContext.snapshotVer ?? '未提供'}</div>
-            <div>口径（share_asof_mode）：{shareAsofMode === 'strict_pit' ? 'strict_pit（严格时点 PIT）' : 'display_compat（显示兼容）'}</div>
+            <div className="flex items-center gap-1">
+              <span className="shrink-0">来源参数签名（snapshot_ver）：</span>
+              <span className="min-w-0 truncate font-mono" title={pickerContext.snapshotVer ?? undefined}>{pickerContext.snapshotVer ?? '未提供'}</span>
+            </div>
+            <div>来源口径（share_asof_mode）：{sourceModeLabel}</div>
+            <div>回测页当前采用口径：{shareModeDisplay(shareAsofMode)}</div>
             <div className="text-amber-400/90">固定历史池回测存在事后选择偏差</div>
+            {reconnectModeConflict && (
+              <div role="alert" className="text-amber-400">
+                当前恢复的回测口径为 {reconnectMode}，来源链接口径 {pickerContext.shareAsofMode} 未应用
+              </div>
+            )}
             {pickerContext.warnings.map(w => (
               <div key={w} role="alert" className="text-amber-400">{w}</div>
             ))}

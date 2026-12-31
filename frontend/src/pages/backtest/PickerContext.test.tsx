@@ -7,7 +7,7 @@
  */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { storage } from '@/lib/storage'
@@ -17,6 +17,9 @@ import { buildPickerBacktestSearch } from '@/lib/pickerBacktestContext'
 const state = vi.hoisted(() => ({
   presets: [] as any[],
   startBacktestCalls: [] as any[],
+  tryReconnectValue: false,
+  tryReconnectCalls: 0,
+  reconnectShareAsofMode: 'display_compat' as string,
 }))
 
 function preset(id: string, source: string, name = id) {
@@ -50,8 +53,8 @@ function preset(id: string, source: string, name = id) {
 vi.mock('@/lib/backtestTask', () => ({
   startBacktest: (params: any) => { state.startBacktestCalls.push(params) },
   stopBacktest: () => {},
-  tryReconnect: () => false,
-  getReconnectShareAsofMode: () => 'display_compat',
+  tryReconnect: () => { state.tryReconnectCalls += 1; return state.tryReconnectValue },
+  getReconnectShareAsofMode: () => state.reconnectShareAsofMode,
   useBacktestTask: () => null,
 }))
 
@@ -97,7 +100,12 @@ function LocationProbe() {
   return <output data-testid="location-search">{useLocation().search}</output>
 }
 
-function mountAt(search: string) {
+function ReopenBtn({ target }: { target: string }) {
+  const navigate = useNavigate()
+  return <button type="button" data-testid="reopen-context-link" onClick={() => navigate(target)}>重开上下文链接</button>
+}
+
+function mountAt(search: string, reopenTarget?: string) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -110,6 +118,7 @@ function mountAt(search: string) {
         <MemoryRouter initialEntries={[`/backtest${search}`]}>
           <StrategyBacktest />
           <LocationProbe />
+          {reopenTarget ? <ReopenBtn target={reopenTarget} /> : null}
         </MemoryRouter>
       </QueryClientProvider>,
     )
@@ -140,6 +149,9 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   state.presets = [preset('ma_golden_cross', 'builtin', '均线金叉')]
   state.startBacktestCalls.length = 0
+  state.tryReconnectValue = false
+  state.tryReconnectCalls = 0
+  state.reconnectShareAsofMode = 'display_compat'
   storage.strategyBacktestLast.remove()
   storage.strategyBacktestQuickRanges.remove()
   fetchSpy = vi.fn(() => Promise.reject(new Error('NETWORK_DENIED')))
@@ -174,7 +186,8 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
       expect(el!.textContent).toContain('来源上下文：选股页（StockPicker）')
       expect(el!.textContent).toContain('标的数：2 只')
       expect(el!.textContent).toContain('2026-12-30')
-      expect(el!.textContent).toContain('{"sources":[["technical","A"]]}')
+      expect(el!.textContent).toContain('来源参数签名（snapshot_ver）：')
+      expect(el!.querySelector('.truncate')?.getAttribute('title')).toBe('{"sources":[["technical","A"]]}')
       expect(el!.textContent).toContain('strict_pit（严格时点 PIT）')
       expect(el!.textContent).toContain('固定历史池回测存在事后选择偏差')
       expect(el!.querySelectorAll('[role="alert"]')).toHaveLength(0)
@@ -245,6 +258,56 @@ describe('StrategyBacktest 选股来源上下文承接（PR-I1B）', () => {
     await flush()
     expect(modeSelect().value).toBe('display_compat')
     expect(banner()!.textContent).toContain('标的数：1 只')
-    expect(banner()!.textContent).toContain('快照版本（snapshot_ver）：未提供')
+    expect(banner()!.textContent).toContain('来源参数签名（snapshot_ver）：')
+    expect(banner()!.textContent).toContain('未提供')
+  })
+
+  it('P2-1 tryReconnect 冲突：恢复在途口径与 URL 合法口径不一致时显式告警、来源/当前口径分列且来源口径未覆盖恢复口径', async () => {
+    state.tryReconnectValue = true
+    state.reconnectShareAsofMode = 'display_compat'
+    mountAt('?symbols=A&source=stock-picker&as_of=2026-12-30&share_asof_mode=strict_pit')
+    await flush()
+
+    const el = banner()
+    expect(el).toBeTruthy()
+    expect(el!.textContent).toContain('来源口径（share_asof_mode）：strict_pit（严格时点 PIT）')
+    expect(el!.textContent).toContain('回测页当前采用口径：display_compat（显示兼容）')
+    const alerts = [...el!.querySelectorAll('[role="alert"]')].map(n => n.textContent)
+    expect(alerts.some(t => t?.includes('当前恢复的回测口径为 display_compat，来源链接口径 strict_pit 未应用'))).toBe(true)
+    expect(modeSelect().value).toBe('display_compat')
+    // tryReconnect() 非幂等：整次挂载只允许原挂载 effect 调用一次
+    expect(state.tryReconnectCalls).toBe(1)
+    expect(state.startBacktestCalls).toEqual([])
+  })
+
+  it('P2-1 来源未传 share_asof_mode 时标「未指定」（不冒充默认），与回测页当前采用口径分开显示', async () => {
+    mountAt('?symbols=A&source=stock-picker&as_of=2026-12-30')
+    await flush()
+
+    const el = banner()
+    expect(el!.textContent).toContain('来源口径（share_asof_mode）：未指定')
+    expect(el!.textContent).toContain('回测页当前采用口径：display_compat（显示兼容）')
+    expect(el!.querySelectorAll('[role="alert"]')).toHaveLength(0)
+  })
+
+  it('P3-1 忽略后剥离 URL 并复位 dismissed 标记：同一实例再次导航到完全相同上下文链接时提示条重现', async () => {
+    const search = '?symbols=A&source=stock-picker&as_of=2026-12-30&snapshot_ver=sig-1'
+    mountAt(search, search)
+    await flush()
+    expect(banner()).toBeTruthy()
+
+    await act(async () => { buttonByText('忽略来源上下文').click() })
+    await flush()
+    expect(banner()).toBeNull()
+
+    const reopen = container.querySelector('[data-testid="reopen-context-link"]') as HTMLButtonElement
+    await act(async () => { reopen.click() })
+    await flush()
+
+    const el = banner()
+    expect(el).toBeTruthy()
+    expect(el!.textContent).toContain('来源参数签名（snapshot_ver）：')
+    expect(el!.textContent).toContain('sig-1')
+    expect(el!.textContent).toContain('固定历史池回测存在事后选择偏差')
   })
 })

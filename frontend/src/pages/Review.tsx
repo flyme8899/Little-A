@@ -175,8 +175,10 @@ export function Review() {
     }
   }, [phase, viewing])
   const liveGenerating = phase === 'loading' || phase === 'streaming'
-  const showLiveSwitchBadge = !!viewing && (liveGenerating || (liveStreamWhileViewing && phase === 'done'))
-  const liveSwitchLabel = liveGenerating ? '最新复盘生成中 · 点击切换' : '最新复盘已生成 · 点击切换'
+  const showLiveSwitchBadge = !!viewing && (liveGenerating || (liveStreamWhileViewing && (phase === 'done' || phase === 'error')))
+  const liveSwitchLabel = phase === 'error'
+    ? '最新复盘生成失败 · 点击查看'
+    : liveGenerating ? '最新复盘生成中 · 点击切换' : '最新复盘已生成 · 点击切换'
 
   // 自动归档(生成完成后台静默保存)—— 通过回调注入 store,避免 store 直接依赖 qc/marketQuery
   const onGenerationDone = useCallback(async (fullContent: string, doneMeta: { as_of?: string; summary?: string; emotion_score?: number; emotion_label?: string } | null) => {
