@@ -8,17 +8,16 @@
  *
  * KNOWN_PRODUCT_GAP_*：
  * - SignalEvidenceCard 自有 evidenceText/formatTs 未做内嵌 unknown 清洗与超大时间戳防御（Drawer 已修而它未同步）；
- * - 规则改参/启停只失效 ['monitor-rules']，证据卡 queryKey 不含规则版本且 staleTime 内重开不重取，继承旧证据。
+ * 规则改参保存/启停/删除后统一失效内联与抽屉证据卡缓存（原第二项 KNOWN_PRODUCT_GAP 已修复翻转）。
  */
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from '@/components/Toast'
-import { api, type AlertEvent } from '@/lib/api'
+import { api, type AlertEvent, type MonitorRule } from '@/lib/api'
 import type { EvidenceCardV1 } from '@/lib/api/monitor'
-import { QK } from '@/lib/queryKeys'
 import {
   alertBarStateLabel,
   alertEvidenceClassLabel,
@@ -30,9 +29,15 @@ import {
 import { EvidenceCardDrawer, EvidenceCardDrawerHost } from '@/components/evidence/EvidenceCardDrawer'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
 import { SYMBOL_A, SYMBOL_B, deferred, createNetworkDenyGuard } from '@/test/item153SyntheticTestKit'
-import { AlertsList } from './Monitor'
+import { RuleEditor } from '@/components/monitor/RuleEditor'
+import { AlertsList, RulesList } from './Monitor'
 
 vi.mock('@/components/Toast', () => ({ toast: vi.fn(), ToastContainer: () => null }))
+vi.mock('@/lib/useSharedQueries', () => ({
+  usePreferences: () => ({ data: undefined }),
+  useQuoteStatus: () => ({ data: undefined }),
+}))
+vi.mock('@/components/screener/SignalPicker', () => ({ SignalPicker: () => null }))
 vi.mock('@/lib/useCustomSignalNames', () => ({ useCustomSignalNames: () => ({}) }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/DimensionMembersDialog', () => ({ DimensionMembersDialog: () => null }))
@@ -423,39 +428,141 @@ describe('Item 164 B3 证据卡与监控规则契约', () => {
     expect(toast).not.toHaveBeenCalled()
   })
 
-  it('KNOWN_PRODUCT_GAP_B3_规则改参只失效规则列表且证据卡queryKey无版本_重开继承旧证据不重取', async () => {
-    const spy = vi.spyOn(api, 'monitorEvidenceCard')
-      .mockResolvedValueOnce(makeCard({ rule_version: 'rv1:old-param', pool: '旧参数样本池' }))
-      .mockResolvedValue(makeCard({
-        rule_version: 'rv2:new-param', pool: '新参数样本池',
-        blocks_and_missing: { blocks: [], missing: ['rule_version_mismatch'] },
-      }))
+  it('B3 回归契约：规则编辑保存/启停切换/删除均失效内联与抽屉证据卡缓存，60s staleTime 内重开仍重拉新证据', async () => {
+    const rule: MonitorRule = {
+      id: 'mr_1', name: '规则甲', enabled: true, type: 'price', scope: 'symbols',
+      symbols: ['600519.SH'], direction: 'up',
+      conditions: [{ field: 'price', op: '>=', value: 10 } as never],
+      logic: 'and', cooldown_seconds: 300, severity: 'info', message: '价格突破',
+    }
 
-    await renderAlerts(true)
-    const expandBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '查看证据卡') as HTMLButtonElement
-    await act(async () => { expandBtn.click() })
-    await flush(8)
+    let stageVersion = 'rv1:old-param'
+    let stagePool = '旧参数样本池'
+    let stageMismatch = false
+    const spy = vi.spyOn(api, 'monitorEvidenceCard').mockImplementation(async () => makeCard({
+      rule_version: stageVersion,
+      pool: stagePool,
+      blocks_and_missing: { blocks: [], missing: stageMismatch ? ['rule_version_mismatch'] : [] },
+    }))
+
+    vi.spyOn(api, 'monitorRuleOptions').mockResolvedValue({} as never)
+    vi.spyOn(api, 'screenerStrategies').mockResolvedValue({ presets: [] } as never)
+    vi.spyOn(api, 'instrumentNames').mockResolvedValue({ names: {} } as never)
+    const saveSpy = vi.spyOn(api, 'monitorRuleSave').mockImplementation(async r => ({ ok: true, rule: r } as never))
+    const delSpy = vi.spyOn(api, 'monitorRuleDelete').mockResolvedValue({ ok: true } as never)
+
+    function Harness() {
+      const [editing, setEditing] = useState<MonitorRule | null>(null)
+      const alertsQuery = {
+        data: { alerts: sampleAlerts, total: sampleAlerts.length }, isLoading: false, isError: false,
+      } as never
+      return (
+        <>
+          <AlertsList
+            alertsQuery={alertsQuery}
+            confirmClear={false}
+            setConfirmClear={noop}
+            total={sampleAlerts.length}
+            enterTs={0}
+            monitorExtFields={{ concept: null, industry: null }}
+            evidenceCardEnabled
+          />
+          <div data-testid="rules-list-wrap">
+            <RulesList
+              rulesQuery={{ data: { rules: [rule] }, isLoading: false, isError: false } as never}
+              onEdit={r => setEditing(r)}
+            />
+          </div>
+          {editing && <RuleEditor rule={editing} onClose={() => setEditing(null)} onSaved={() => setEditing(null)} />}
+        </>
+      )
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/monitor']}>
+            <Harness />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await flush(4)
+
+    // 预置全局深链抽屉缓存（queryKey=['evidence-drawer', target]），验证前缀失效同时覆盖抽屉
+    const drawerKey = ['evidence-drawer', { ruleId: 'mr_1', eventUid: 'u-a' }]
+    const seedDrawer = () => client.setQueryData(drawerKey, makeCard({ pool: '抽屉旧证据' }))
+    seedDrawer()
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(false)
+
+    const rulesWrap = () => host.querySelector('[data-testid="rules-list-wrap"]') as HTMLElement
+    const findBtn = (text: string, title?: string) => {
+      const btn = Array.from(host.querySelectorAll('button')).find(b =>
+        title !== undefined ? b.title === title : b.textContent?.trim() === text)
+      expect(btn, `button text=${text} title=${title}`).toBeTruthy()
+      return btn as HTMLButtonElement
+    }
+    const clickAndFlush = async (btn: HTMLButtonElement, times = 8) => {
+      await act(async () => { btn.click() })
+      await flush(times)
+    }
+    const expandAndVerifyFresh = async (expectPool: string, expectVersion: string, forbidPool: string, expectNewFetch = true) => {
+      const before = spy.mock.calls.length
+      await clickAndFlush(findBtn('查看证据卡'))
+      // 未展开时被标脏（未重拉过）的证据卡，staleTime=60s 内重开仍必须重新请求
+      if (expectNewFetch) expect(spy.mock.calls.length).toBeGreaterThan(before)
+      expect(host.textContent).toContain(expectVersion)
+      expect(host.textContent).toContain(expectPool)
+      expect(host.textContent).not.toContain(forbidPool)
+    }
+    const collapse = async () => {
+      await clickAndFlush(findBtn('收起证据卡'), 2)
+    }
+
+    // 初始展开拉取旧参数证据
+    await clickAndFlush(findBtn('查看证据卡'))
     expect(spy).toHaveBeenCalledTimes(1)
-    expect(host.textContent).toContain('rv1:old-param')
     expect(host.textContent).toContain('旧参数样本池')
 
-    // 用户保存规则改参（RuleEditor.tsx:305 / Monitor.tsx:1048 只 invalidate QK.monitorRules）
-    await act(async () => { await client.invalidateQueries({ queryKey: QK.monitorRules }) })
-    // 收起并立即重开同一事件证据卡（QueryClient 与 60s staleTime 不变）
-    await act(async () => {
-      (Array.from(host.querySelectorAll('button')).find(b => b.textContent === '收起证据卡') as HTMLButtonElement).click()
-    })
-    await flush(2)
-    await act(async () => {
-      (Array.from(host.querySelectorAll('button')).find(b => b.textContent === '查看证据卡') as HTMLButtonElement).click()
-    })
-    await flush(8)
+    // 1) 真实 RuleEditor 保存改参 → 证据卡缓存被失效（当前展开态立即重拉 + 抽屉缓存标脏）
+    stageVersion = 'rv2:new-param'
+    stagePool = '新参数样本池'
+    stageMismatch = true
+    seedDrawer()
+    await clickAndFlush(rulesWrap().querySelector('button[title="编辑"]') as HTMLButtonElement, 6)
+    await clickAndFlush(findBtn('保存'))
+    expect(saveSpy).toHaveBeenCalledTimes(1)
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(true)
+    expect(spy.mock.calls.length).toBeGreaterThan(1) // 激活中的旧证据卡也立即重拉
+    await collapse()
+    await expandAndVerifyFresh('新参数样本池', 'rv2:new-param', '旧参数样本池', false)
+    expect(host.textContent).toContain('规则参数已变更')
+    expect(host.textContent).not.toContain('rv1:old-param')
 
-    // 当前缺陷事实：证据卡 queryKey=['monitor','evidence-card',ruleId,uid] 不含 rule_version，
-    // staleTime=60_000 内命中缓存且规则保存只失效 ['monitor-rules'] -> 重开 0 次新请求，仍展示改参前旧证据。
-    expect(spy).toHaveBeenCalledTimes(1) // 期望 >= 2（改参后重开应重新拉取或由后端返回 rule_version_mismatch）
-    expect(host.textContent).toContain('rv1:old-param')
-    expect(host.textContent).toContain('旧参数样本池')
-    expect(host.textContent).not.toContain('规则参数已变更') // 后端新返回会带的「规则参数已变更」提示根本未请求到
+    // 2) RulesList 启停切换 → 证据卡缓存失效，重开拉取启停后新证据
+    await collapse()
+    seedDrawer()
+    stageVersion = 'rv3:toggle-off'
+    stagePool = '启停后新样本池'
+    stageMismatch = false
+    await clickAndFlush(rulesWrap().querySelector('button[title="停用"]') as HTMLButtonElement)
+    expect(saveSpy).toHaveBeenCalledTimes(2)
+    expect(saveSpy.mock.calls[1]![0]).toMatchObject({ id: 'mr_1', enabled: false })
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(true)
+    await expandAndVerifyFresh('启停后新样本池', 'rv3:toggle-off', '新参数样本池')
+
+    // 3) RulesList 二次确认删除 → 证据卡缓存失效，重开不复用删除前缓存
+    await collapse()
+    seedDrawer()
+    stageVersion = 'rv4:after-delete'
+    stagePool = '删除后服务端证据'
+    await clickAndFlush(rulesWrap().querySelector('button[title="删除"]') as HTMLButtonElement, 3)
+    await clickAndFlush(findBtn('确认', '再次点击确认删除'))
+    expect(delSpy).toHaveBeenCalledTimes(1)
+    expect(delSpy.mock.calls[0]![0]).toBe('mr_1')
+    expect(client.getQueryState(drawerKey)?.isInvalidated).toBe(true)
+    await expandAndVerifyFresh('删除后服务端证据', 'rv4:after-delete', '启停后新样本池')
+
+    expect(toast).not.toHaveBeenCalled()
   })
 })

@@ -222,7 +222,7 @@ export const reviewApi = {
    * AI 大盘复盘 — 流式调用(NDJSON,与个股/财务分析同协议)。
    * meta 里带 as_of / emotion_score / emotion_label / summary,供前端先渲染信号灯。
    */
-  async *reviewStream(asOf?: string, focus?: string): AsyncGenerator<{
+  async *reviewStream(asOf?: string, focus?: string, signal?: AbortSignal): AsyncGenerator<{
     type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
     as_of?: string
     emotion_score?: number
@@ -231,10 +231,12 @@ export const reviewApi = {
     content?: string
     message?: string
   }> {
-    // 流式 AI 响应：不设整体超时（与拆分前一致），错误统一由请求层 toast + ApiError 处理
+    // 流式 AI 响应：不设整体超时；透传取消 signal 且 quiet（错误由 reviewStore 内联呈现，不双弹 toast）
     const res = await requestRaw('/api/market-recap/analyze', {
       method: 'POST',
       timeoutMs: null,
+      quiet: true,
+      ...(signal ? { signal } : {}),
       body: JSON.stringify({ as_of: asOf ?? null, focus: focus ?? '' }),
     })
     if (!res.body) throw new Error('响应无 body')

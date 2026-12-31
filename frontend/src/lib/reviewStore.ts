@@ -34,6 +34,8 @@ const INITIAL: ReviewState = { phase: 'idle', content: '', error: '', meta: null
 // ===== 模块级单例状态(组件卸载不销毁)=====
 let state: ReviewState = { ...INITIAL }
 let abortCtrl: AbortController | null = null
+// 单调递增代际：取消/中止/切代即递增，旧流的晚到事件、onDone 与 finally 一律凭代际+控制器身份判定失效
+let generation = 0
 
 // 当前生成来源: 'manual'(手动点生成) | 'sse'(定时任务 SSE 推送) | null(空闲)
 // 用于区分两条流, 避免互相丢弃事件或重复归档。
@@ -80,21 +82,24 @@ export async function startReviewGeneration(
   // 已在生成中,不重复启动
   if (isReviewGenerating()) return
 
+  const myGen = ++generation
+  const ctrl = new AbortController()
+  abortCtrl = ctrl
   generatingSource = 'manual'
   state = { phase: 'loading', content: '', error: '', meta: null, focus }
   notify()
 
-  abortCtrl = new AbortController()
-  // 捕获 signal 局部引用: 外部中止 (查看历史/取消) 会把 abortCtrl 置空,
-  // 循环与 catch 若仍解引用模块变量会空指针
-  const signal = abortCtrl.signal
+  // 捕获 signal 与控制器局部引用: 外部中止/新一代启动后旧流立即失去写权,
+  // 循环、catch、onDone 与 finally 均只操作本代且仅在本代仍是当前代时生效
+  const signal = ctrl.signal
+  const isCurrent = () => generation === myGen && abortCtrl === ctrl
   let buf = ''
   let failed = false
   let doneMeta: ReviewMeta | null = null
 
   try {
-    for await (const evt of api.reviewStream(asOf, focus)) {
-      if (signal.aborted) break
+    for await (const evt of api.reviewStream(asOf, focus, signal)) {
+      if (signal.aborted || !isCurrent()) break
       if (evt.type === 'meta') {
         doneMeta = evt
         state = { ...state, meta: evt }
@@ -113,36 +118,47 @@ export async function startReviewGeneration(
         notify()
       }
     }
-    // 流正常结束但无 done 事件,按 done 处理; 被中止的流半途内容不归档,
-    // 状态由中止发起方 (查看历史/取消按钮) 自行设定, 这里不动
-    if (buf && !failed && !signal.aborted) {
+    // 流正常结束但无 done 事件,按 done 处理; 被中止/跨代的流不归档也不改状态
+    if (buf && !failed && !signal.aborted && isCurrent()) {
       state = { ...state, phase: 'done' }
       notify()
-      // 自动归档(仅手动流: 定时流由后端归档, SSE done 不走这里)
-      if (buf && !failed) {
-        onDone?.(buf, doneMeta)
-      }
+      onDone?.(buf, doneMeta)
     }
   } catch (e: any) {
-    if (!signal.aborted) {
+    if (!signal.aborted && isCurrent()) {
       state = { ...state, error: friendlyStreamError(e?.message) || '复盘失败', phase: 'error' }
       notify()
     }
   } finally {
-    abortCtrl = null
-    generatingSource = null
+    // 仅当当前仍是本代才清理共享句柄与来源标记，绝不误清新一代流
+    if (isCurrent()) {
+      abortCtrl = null
+      generatingSource = null
+    }
   }
 }
 
-/** 中断当前生成(供"查看历史"等场景主动中断流)。 */
+/** 中断当前手动生成(供"查看历史"等场景主动中断流): 立即释放生成锁并允许 SSE 接管。 */
 export function abortReviewGeneration(): void {
-  abortCtrl?.abort()
-}
-
-/** 取消当前生成并回到 idle (取消按钮): 中止流 + 清空面板, 半途内容不归档。 */
-export function cancelReviewGeneration(): void {
+  const wasManual = generatingSource === 'manual'
+  generation += 1
   abortCtrl?.abort()
   abortCtrl = null
+  if (wasManual) {
+    generatingSource = null
+    if (state.phase === 'loading' || state.phase === 'streaming') {
+      state = { ...state, phase: 'idle' }
+    }
+  }
+  notify()
+}
+
+/** 取消当前生成并回到 idle (取消按钮): 中止流 + 释放来源锁 + 清空面板, 半途内容不归档。 */
+export function cancelReviewGeneration(): void {
+  generation += 1
+  abortCtrl?.abort()
+  abortCtrl = null
+  generatingSource = null
   state = { ...INITIAL }
   notify()
 }
@@ -155,8 +171,10 @@ export function setViewingReport(report: {
   emotion_label?: string
   summary?: string
 }): void {
+  generation += 1
   abortCtrl?.abort()
   abortCtrl = null
+  if (generatingSource === 'manual') generatingSource = null
   state = {
     phase: 'done',
     content: report.content,

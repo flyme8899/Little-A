@@ -6,6 +6,7 @@ import { api, genRuleId, type MonitorRule, type MonitorCondition, type SectorKin
 import { SECTOR_TARGET_LIMIT, deselectVisibleSectorTargets, isSectorTargetUnavailable, sectorDirectionClass, selectVisibleSectorTargets } from '@/components/monitor/sectorSelection'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS, LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS } from '@/lib/strategyMonitorEvents'
 import { QK } from '@/lib/queryKeys'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { SignalPicker } from '@/components/screener/SignalPicker'
@@ -303,6 +304,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       onSaved?.()
       onClose()
     },
