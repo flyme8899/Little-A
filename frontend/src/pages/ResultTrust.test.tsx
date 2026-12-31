@@ -204,12 +204,12 @@ it('监控失败可重试，成功空响应才显示暂无', async () => {
 
 // ===== Item 153 ★C1 增补：Review 归档报告与迟到 D1 SSE review_progress 隔离 =====
 // 路径差异备忘（静态源码核对，基准 96aaf295）：
-// 1) Review.tsx:70-71 写死 `const asOf: string | undefined = undefined`（复盘日期固定最新交易日，无页面日期选择器）。
-// 2) Review.tsx:227-231 `viewReport` 只调本地 `setViewing(r)`（:72 useState），不改 reviewStore 的 phase/content，也不中止后台流；
-//    主区域内容取 `viewing?.content ?? content`（:250），日期取 `viewing?.as_of ?? meta?.as_of ?? marketQuery.data?.as_of`（:237）。
+// 1) Review.tsx:71 写死 `const asOf: string | undefined = undefined`（复盘日期固定最新交易日，无页面日期选择器）。
+// 2) Review.tsx:229-231 `viewReport` 只调本地 `setViewing(r)`（:75 useState），不改 reviewStore 的 phase/content，也不中止后台流；
+//    主区域内容取 `viewing?.content ?? content`（:246），日期取 `viewing?.as_of ?? meta?.as_of ?? marketQuery.data?.as_of`（:234）。
 // 3) reviewStore.ts:151-173 的 `setViewingReport`（以及 :138 `abortReviewGeneration`）在 src/ 全仓 **0 个生产调用方**；
 //    它写 store `phase='done'`/content/meta，只 abort 手动流 `abortCtrl`，不重置 SSE 的 `generatingSource`，与本地 `setViewing` 是两条不同路径。
-// 4) Review.tsx:171-175 effect：`phase === 'streaming' && viewing` 即 `setViewing(null)`（注释写明供「定时触发生成切回主流」），
+// 4) Review.tsx:169-173 effect：`phase === 'streaming' && viewing` 即 `setViewing(null)`（注释写明供「定时触发生成切回主流」），
 //    无日期/序号守卫 —— 见下方 KNOWN_PRODUCT_GAP_C1_REVIEW 实测表征。
 const REVIEW_D0_REPORT = {
   id: 'r-d0-c1',
@@ -288,22 +288,27 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
   })
 
   afterEach(() => {
-    act(() => {
-      feedReviewEvent({ type: 'done' })
-      feedReviewEvent({ type: 'error' })
-      resetReview()
-    })
-    if (scrollIntoViewDescriptor) {
-      Object.defineProperty(Element.prototype, 'scrollIntoView', scrollIntoViewDescriptor)
-    } else {
-      delete (Element.prototype as Partial<Element>).scrollIntoView
+    try {
+      act(() => {
+        feedReviewEvent({ type: 'done' })
+        feedReviewEvent({ type: 'error' })
+        resetReview()
+      })
+      expect(guard.blocked).toEqual([])
+      expect(esRegistry.nonLocalUrls).toEqual([])
+    } finally {
+      // 即使上方断言失败也无条件还原 scrollIntoView、mock、定时器与全局 stub
+      if (scrollIntoViewDescriptor) {
+        Object.defineProperty(Element.prototype, 'scrollIntoView', scrollIntoViewDescriptor)
+      } else {
+        delete (Element.prototype as Partial<Element>).scrollIntoView
+      }
+      vi.mocked(api.overviewMarket).mockImplementation(async () => ({
+        as_of: '2026-12-28', emotion: { label: '亢奋' },
+      } as Awaited<ReturnType<typeof api.overviewMarket>>))
+      vi.useRealTimers()
+      // 全局 unstub 由外层 afterEach 在 root.unmount() 之后执行，避免提前抹掉 IS_REACT_ACT_ENVIRONMENT
     }
-    expect(guard.blocked).toEqual([])
-    expect(esRegistry.nonLocalUrls).toEqual([])
-    vi.useRealTimers()
-    vi.mocked(api.overviewMarket).mockImplementation(async () => ({
-      as_of: '2026-12-28', emotion: { label: '亢奋' },
-    } as Awaited<ReturnType<typeof api.overviewMarket>>))
   })
 
   it('C1 正常对照：D0 归档视图不被迟到孤立 D1 delta/done（携 77.77 内容）覆盖', async () => {
@@ -396,7 +401,7 @@ describe('Item 153 C1 Review D1 SSE 与 D0 归档隔离', () => {
     // KNOWN_PRODUCT_GAP_C1_REVIEW（真实产品行为表征，不在测试 PR 改产品）：
     // 任务期望「切到 D0 归档后迟到的 D1 review_progress 不覆盖归档」。实测当前产品：
     // 孤立 delta/done 不覆盖（上方绿灯用例）；但带 `meta` 的 D1 SSE 定时流会把 phase 置 streaming，
-    // 触发 Review.tsx:171-175 `if (phase === 'streaming' && viewing) setViewing(null)`，无日期/序号守卫地解除归档覆盖。
+    // 触发 Review.tsx:169-173 `if (phase === 'streaming' && viewing) setViewing(null)`，无日期/序号守卫地解除归档覆盖。
     // 源码注释表明该 effect 本意是「定时复盘开始时切回生成流」，与 C1「归档不被迟到 D1 覆盖」验收口径存在产品策略冲突，需产品拍板。
     vi.mocked(api.reviewReportsList).mockResolvedValue({ reports: [REVIEW_D0_REPORT] } as Awaited<ReturnType<typeof api.reviewReportsList>>)
     await mount(<><QuoteStreamBridge /><Review /></>)

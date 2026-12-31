@@ -288,12 +288,16 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  await act(async () => root.unmount())
-  client.clear()
-  host.remove()
-  vi.useRealTimers()
-  expect(guard.blocked).toEqual([])
-  vi.unstubAllGlobals()
+  try {
+    await act(async () => root.unmount())
+    client.clear()
+    host.remove()
+    expect(guard.blocked).toEqual([])
+  } finally {
+    // 即使上方断言失败也无条件还原定时器与全局 stub，防异常路径同文件泄漏
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
 })
 
 it('A1 正常对照：A 首包挂起 → 切 B → 先回 B 再放迟到 A，稳定帧与中间帧四联始终归属 B', async () => {
@@ -382,85 +386,72 @@ it('A1 补充对照：A 已展示后再切 B，切换中间帧也不允许 B 标
   assertFourTupleMatch(readSnapshot('B-after-switch-settled'), EXPECT_B)
 })
 
-it('A1 故障注入必捕获：在真实 StockInfoBar DOM 与图表 DOM 上注入串股/串时反例，区分断言捕获与崩溃', () => {
-  type Mode = 'title' | 'quote' | 'series' | 'time'
-  type InjectionOutcome = { caseId: string; result: 'assertion_caught' | 'unexpected_error' | 'not_caught'; detail: string }
+it('A1 故障注入必捕获：4 类反例统一用真实 StockInfoBar DOM 渲染，逐项命中指定字段断言', () => {
+  type Mode = 'clean' | 'title' | 'quote' | 'series' | 'time'
+  type InjectionOutcome = { caseId: string; field: string; result: 'assertion_caught' | 'unexpected_error' | 'not_caught'; detail: string }
   const outcomes: InjectionOutcome[] = []
 
-  // 外层统一包一层与 StockPanel 相同的壳：<div><StockInfoBar/><charts/></div>
+  // 四种模式全部由真实 <StockInfoBar /> 提供标题与报价行，避免与组件 DOM 结构漂移
   const renderFixture = (mode: Mode) => {
+    const infoSymbol = mode === 'title' ? SYMBOL_A : SYMBOL_B
+    const infoRows = mode === 'quote'
+      ? [{ date: D1, open: PRICE_A, high: PRICE_A, low: PRICE_A, close: PRICE_A, volume: 100 }]
+      : mode === 'time'
+        ? [{ date: D0, open: PRICE_B, high: PRICE_B, low: PRICE_B, close: PRICE_B, volume: 100 }]
+        : [{ date: D1, open: PRICE_B, high: PRICE_B, low: PRICE_B, close: PRICE_B, volume: 100 }]
+    const chartSeries = mode === 'time'
+      ? [{ date: D0, close: PRICE_B }]
+      : mode === 'series'
+        ? [{ date: D1, close: PRICE_A }]
+        : [{ date: D1, close: PRICE_B }]
+
     act(() => {
       root.render(
         <div>
-          {mode === 'quote' ? (
-            // 真实 StockInfoBar：B 标题配 A 报价 11.11（跨字段错配）
-            <StockInfoBar
-              symbol={SYMBOL_B}
-              name="标的乙"
-              stockInfo={{ name: '标的乙' }}
-              rows={[{ date: D1, open: 11.11, high: 11.11, low: 11.11, close: 11.11, volume: 100 }]}
-              fields={[]}
-              onFieldsChange={() => {}}
-            />
-          ) : (
-            <div className="px-2 pb-3 font-mono">
-              <div className="flex items-baseline gap-x-3">
-                <span className="text-foreground font-bold text-sm tracking-wide">
-                  {mode === 'title' ? SYMBOL_A : SYMBOL_B}
-                </span>
-                <span className="text-secondary font-medium">{mode === 'title' ? '标的甲' : '标的乙'}</span>
-                <span className="text-lg font-bold">{PRICE_B.toFixed(2)}</span>
-              </div>
-            </div>
-          )}
-          <div data-testid="stock-panel-daily-series" data-symbol={mode === 'series' ? SYMBOL_A : SYMBOL_B}>
-            {JSON.stringify(mode === 'time'
-              ? [{ date: D0, close: PRICE_B }]
-              : mode === 'series'
-                ? [{ date: D1, close: PRICE_A }]
-                : [{ date: D1, close: PRICE_B }])}
+          <StockInfoBar
+            symbol={infoSymbol}
+            name="标的乙"
+            stockInfo={{ name: '标的乙' }}
+            rows={infoRows}
+            fields={[]}
+            onFieldsChange={() => {}}
+          />
+          <div data-testid="stock-panel-daily-series" data-symbol={SYMBOL_B}>
+            {JSON.stringify(chartSeries)}
           </div>
         </div>,
       )
     })
   }
 
-  const cases: { caseId: string; mode: Mode }[] = [
-    { caseId: 'title-A-under-B-quote', mode: 'title' },
-    { caseId: 'A-quote-11.11-under-B-title-real-StockInfoBar', mode: 'quote' },
-    { caseId: 'A-chart-series-under-B-title', mode: 'series' },
-    { caseId: 'A-bar-time-D0-under-B', mode: 'time' },
+  const cases: { caseId: string; mode: Mode; expectedField: string }[] = [
+    { caseId: 'title-A-under-B-quote', mode: 'title', expectedField: 'titleSymbol' },
+    { caseId: 'A-quote-11.11-under-B-title-real-StockInfoBar', mode: 'quote', expectedField: 'priceText' },
+    { caseId: 'A-chart-series-under-B-title', mode: 'series', expectedField: 'dailySeriesLastClose' },
+    { caseId: 'A-bar-time-D0-under-B', mode: 'time', expectedField: 'dailyTime' },
   ]
   for (const c of cases) {
     renderFixture(c.mode)
     const snap = readSnapshot(c.caseId)
     try {
       assertFourTupleMatch(snap, EXPECT_B)
-      outcomes.push({ caseId: c.caseId, result: 'not_caught', detail: 'unexpected pass' })
+      outcomes.push({ caseId: c.caseId, field: c.expectedField, result: 'not_caught', detail: 'unexpected pass' })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+      const hitField = message.startsWith('A1_FOUR_TUPLE_MISMATCH ') ? message.split(' ')[1] : null
       outcomes.push({
         caseId: c.caseId,
-        result: err instanceof Error && message.startsWith('A1_FOUR_TUPLE_MISMATCH ')
-          ? 'assertion_caught'
-          : 'unexpected_error',
+        field: hitField ?? 'none',
+        result: hitField === c.expectedField ? 'assertion_caught' : 'unexpected_error',
         detail: message.slice(0, 140),
       })
     }
   }
 
-  // 正常对照快照不应被误伤（校验器不是「永远抛错」的假断言）
-  expect(() => assertFourTupleMatch({
-    label: 'clean-B-control',
-    titleSymbol: SYMBOL_B,
-    titleName: '标的乙',
-    priceText: PRICE_B.toFixed(2),
-    dailySymbol: SYMBOL_B,
-    dailySeries: [{ date: D1, close: PRICE_B }],
-    intradayDate: null,
-    intradaySeries: null,
-    rawText: 'B 22.22',
-  }, EXPECT_B)).not.toThrow()
+  // 正常对照（同样由真实 StockInfoBar 渲染干净 B）不应被误伤
+  renderFixture('clean')
+  expect(() => assertFourTupleMatch(readSnapshot('clean-B-control'), EXPECT_B)).not.toThrow()
 
-  expect(outcomes.map(o => [o.caseId, o.result])).toEqual(cases.map(c => [c.caseId, 'assertion_caught']))
+  expect(outcomes.map(o => [o.caseId, o.field, o.result]))
+    .toEqual(cases.map(c => [c.caseId, c.expectedField, 'assertion_caught']))
 })

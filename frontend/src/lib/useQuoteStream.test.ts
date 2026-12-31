@@ -177,14 +177,19 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  clearFocusSymbol()
-  await act(async () => root.unmount())
-  client.clear()
-  host.remove()
-  vi.useRealTimers()
-  expect(guard.blocked).toEqual([])
-  expect(esRegistry.nonLocalUrls).toEqual([])
-  vi.unstubAllGlobals()
+  try {
+    clearFocusSymbol()
+    await act(async () => root.unmount())
+    client.clear()
+    host.remove()
+    expect(guard.blocked).toEqual([])
+    expect(esRegistry.nonLocalUrls).toEqual([])
+  } finally {
+    // 即使上方断言失败也无条件还原焦点态、定时器与全局 stub
+    clearFocusSymbol()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
 })
 
 it('B2 当前契约：onerror→reconnecting、3 次失败 toast 锁存、onopen 归零 failCount、60s 退避上限、cleanup 断连', async () => {
