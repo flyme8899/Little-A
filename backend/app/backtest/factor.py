@@ -75,6 +75,8 @@ def _resolve_newey_west_lag(horizon: int, n_obs: int) -> int | None:
     """
     if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
         raise ValueError(f"horizon 必须是 >=1 的整数, 收到 {horizon!r}")
+    if isinstance(n_obs, bool) or not isinstance(n_obs, int):
+        raise ValueError(f"n_obs 必须是整数, 收到 {n_obs!r}")
     if n_obs < _NW_MIN_OBSERVATIONS:
         return None
     if horizon <= 1:
@@ -85,28 +87,34 @@ def _resolve_newey_west_lag(horizon: int, n_obs: int) -> int | None:
     return max(1, min(candidate, max_lag))
 
 
-def _finite_observation_count(values) -> int:
-    """与 stats_v2._clean_values 同口径统计有效样本: 非 None 且有限数值。"""
-    count = 0
+def _finite_numeric_values(values) -> list[float]:
+    """统一预清洗: 仅保留非 bool 的有限数值并转 float。"""
+    cleaned: list[float] = []
     for value in values:
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
-        try:
-            if np.isfinite(value):
-                count += 1
-        except TypeError:
+        if not isinstance(value, (int, float, np.integer, np.floating)):
             continue
-    return count
+        as_float = float(value)
+        if np.isfinite(as_float):
+            cleaned.append(as_float)
+    return cleaned
+
+
+def _finite_observation_count(values) -> int:
+    """与 stats_v2._clean_values 同口径统计有效样本: 非 bool 的有限数值。"""
+    return len(_finite_numeric_values(values))
 
 
 def _safe_newey_west_t(values, lag: int) -> tuple[float, float, float] | None:
     """调用 stats_v2.newey_west_t, 守住负方差 sqrt 异常与 NaN/±inf 泄漏。"""
     if lag < 0:
         return None
+    cleaned = _finite_numeric_values(values)
     try:
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            result = stats_v2.newey_west_t(values, lag=lag)
-    except (ArithmeticError, ValueError, Warning):
+            result = stats_v2.newey_west_t(cleaned, lag=lag)
+    except (ArithmeticError, TypeError, ValueError, Warning):
         return None
     if result is None:
         return None

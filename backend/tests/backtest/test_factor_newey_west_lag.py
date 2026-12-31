@@ -13,6 +13,7 @@ from app.backtest.factor import (
     FactorBacktestService,
     FactorBatchConfig,
     FactorConfig,
+    _finite_observation_count,
     _nw_bandwidth_rule_of_thumb,
     _resolve_newey_west_lag,
     _safe_newey_west_t,
@@ -137,6 +138,21 @@ def test_resolve_lag_rejects_invalid_horizon(horizon) -> None:
         _resolve_newey_west_lag(horizon, 100)
 
 
+@pytest.mark.parametrize("n_obs", [4.9, 5.0, True, False, "100", None])
+def test_resolve_lag_rejects_non_integer_n_obs(n_obs) -> None:
+    with pytest.raises(ValueError, match="n_obs"):
+        _resolve_newey_west_lag(5, n_obs)
+
+
+@pytest.mark.parametrize("horizon", [1, 5, 10])
+def test_newey_west_t_raw_constant_float_series_returns_none(horizon) -> None:
+    # 0.1 非二进制精确浮点: 减均值后 ~1 ULP 残差不得被误当方差放大成虚高 t 值
+    values = [0.1] * 50
+    assert stats_v2.newey_west_t(values, lag=horizon) is None
+    assert _safe_newey_west_t(values, lag=horizon) is None
+    assert stats_v2.newey_west_t([0.3] * 80, lag=horizon) is None
+
+
 def test_overlapping_horizons_deflate_autocorrelated_t() -> None:
     values = _ar1_values()
     n_obs = len(values)
@@ -200,6 +216,20 @@ def test_safe_newey_west_t_guards_numeric_edges(monkeypatch) -> None:
     ):
         monkeypatch.setattr(stats_v2, "newey_west_t", lambda *args, _bad=bad, **kwargs: _bad)
         assert _safe_newey_west_t([0.1, 0.2, 0.3, 0.4, 0.5], 1) is None
+
+
+def test_finite_observation_count_and_safe_t_handle_non_numeric_symmetrically() -> None:
+    clean = [0.1, 0.2, 0.3, 0.15, 0.25, 0.05]
+    mixed = [0.1, "bad", object(), True, False, None, float("nan"), float("inf"),
+             -float("inf"), 0.2, 0.3, 0.15, 0.25, 0.05]
+    assert _finite_observation_count(mixed) == len(clean)
+    assert _finite_observation_count([True, False, 1.0, 2.0, 3.0, 4.0]) == 4
+    assert _safe_newey_west_t(mixed, 1) == _safe_newey_west_t(clean, 1)
+    assert _safe_newey_west_t(mixed, 1) is not None
+
+    invalid = ["bad", object(), True, False, None, float("nan"), float("inf"), -float("inf")]
+    assert _finite_observation_count(invalid) == 0
+    assert _safe_newey_west_t(invalid, 1) is None
 
 
 def test_ic_decay_uses_horizon_aware_lag_and_keeps_existing_fields() -> None:
