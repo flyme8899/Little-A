@@ -42,7 +42,7 @@ const expectedEvents = [
   { type: 'done' },
 ]
 
-const cases: Array<{ name: string; run: () => AsyncIterable<any>; path: string; body: any }> = [
+const cases: Array<{ name: string; run: () => AsyncIterable<any>; path: string; body: any; extraInit?: Record<string, unknown> }> = [
   {
     name: 'financialAnalyzeStream',
     run: () => financialsApi.financialAnalyzeStream('600519', '财务'),
@@ -60,6 +60,7 @@ const cases: Array<{ name: string; run: () => AsyncIterable<any>; path: string; 
     run: () => reviewApi.reviewStream('2026-01-05', '大盘'),
     path: '/api/market-recap/analyze',
     body: { as_of: '2026-01-05', focus: '大盘' },
+    extraInit: { quiet: true },
   },
   {
     name: 'rotationAnalyzeStream',
@@ -81,7 +82,7 @@ beforeEach(() => {
 })
 
 describe('按域拆分后的 NDJSON 流式方法', () => {
-  it.each(cases)('$name 走 requestRaw、timeoutMs:null，并按行解析跨 chunk 事件', async ({ run, path, body }) => {
+  it.each(cases)('$name 走 requestRaw、timeoutMs:null，并按行解析跨 chunk 事件', async ({ run, path, body, extraInit }) => {
     core.requestRaw.mockResolvedValueOnce(streamOf(chunks))
 
     const events = await collect(run())
@@ -91,6 +92,7 @@ describe('按域拆分后的 NDJSON 流式方法', () => {
       method: 'POST',
       timeoutMs: null,
       body: JSON.stringify(body),
+      ...extraInit,
     })
     expect(core.request).not.toHaveBeenCalled()
     expect(events).toEqual(expectedEvents)

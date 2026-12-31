@@ -135,7 +135,10 @@ it('flag ON: 点击展开后才请求并渲染只读证据卡', async () => {
   // P2-1: queryFn 的 AbortSignal 必须透传给 monitorEvidenceCard
   expect(spy.mock.calls[0][0].signal).toBeDefined()
 
-  await act(async () => { await Promise.resolve() })
+  // 确定性等待异步查询 resolve 与 React 提交，不赌单次微任务时序
+  await vi.waitFor(() => {
+    expect(host.querySelector('[data-testid="signal-evidence-card"]')).not.toBeNull()
+  })
   const cardEl = host.querySelector('[data-testid="signal-evidence-card"]')
   expect(cardEl).not.toBeNull()
   expect(cardEl!.getAttribute('data-status')).toBe('INDETERMINATE')
@@ -150,8 +153,9 @@ it('P2-1: 关闭开关清空展开行, 再开启不复活旧卡也不自动请�
   )
   expect(btn).toBeTruthy()
   await act(async () => { btn!.click() })
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-  expect(host.querySelector('[data-testid="signal-evidence-card"]')).not.toBeNull()
+  await vi.waitFor(() => {
+    expect(host.querySelector('[data-testid="signal-evidence-card"]')).not.toBeNull()
+  })
   expect(spy).toHaveBeenCalledTimes(1)
 
   // flag 关闭 → 入口消失, 展开行状态被清空

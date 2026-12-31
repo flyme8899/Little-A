@@ -4,7 +4,7 @@
  *
  * 覆盖：三源分列不跨源补零、真 0 vs 缺失、行情/份额截至日分源、空态/筛选空/未检查不伪装无缺口、
  * 开关 OFF 零挂载零请求、ON→OFF 与切页签取消在途 AbortSignal、错误 quiet 不双弹 toast；
- * KNOWN_PRODUCT_GAP_*：排行表头「披露变动」传非法 sort_by=change_1 触发后端 422，且切窗口不再发起请求。
+ * 排行表头「披露变动」合法 sort_by（change_1d/5d/20d）正反排序与全周期切窗联动回归契约。
  */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -276,48 +276,77 @@ describe('Item 164 A3 ETF 口径真实性与开关隔离', () => {
     expect(toast).not.toHaveBeenCalled()
   })
 
-  it('KNOWN_PRODUCT_GAP_A3_排行表头点披露变动发sort_by=change_1触发后端422且再切5期不再发请求', async () => {
+  it('A3 回归契约：披露变动表头传合法 sort_by 且正反排序可切，全部周期切窗自动同步排序字段/重置页码/列高亮正确', async () => {
     // 走真实 etfCenterApi.ranking → request → 本地受控 fetch，按后端真实白名单校验响应 422
     const allowed = new Set(['amount', 'pct_chg', 'shares', 'change_1d', 'change_5d', 'change_20d'])
-    const urls: string[] = []
+    const queries: Array<{ sortBy: string; order: string; offset: string }> = []
     const fetchMock = vi.fn().mockImplementation(async (input: unknown) => {
-      const url = String(input)
-      urls.push(url)
-      const sortBy = new URLSearchParams(url.split('?')[1] ?? '').get('sort_by') ?? ''
+      const params = new URLSearchParams(String(input).split('?')[1] ?? '')
+      const sortBy = params.get('sort_by') ?? ''
+      queries.push({ sortBy, order: params.get('order') ?? '', offset: params.get('offset') ?? '' })
       // backend/app/api/etf_center.py:48-49 与 services/etf_center.py:36-38 _SORT_FIELDS 白名单一致
       if (!allowed.has(sortBy)) {
         return new Response(JSON.stringify({ detail: 'invalid sort_by' }), {
           status: 422, headers: { 'Content-Type': 'application/json' },
         })
       }
-      return new Response(JSON.stringify(makeRankResp([makeItem('510300', '沪深300ETF')])), {
+      return new Response(JSON.stringify({ ...makeRankResp([makeItem('510300', '沪深300ETF')]), total: 120 }), {
         status: 200, headers: { 'Content-Type': 'application/json' },
       })
     })
     vi.stubGlobal('fetch', fetchMock)
 
+    const changeTh = () => Array.from(host.querySelectorAll('th')).find(th => th.textContent?.includes('披露变动·万份'))!
+    const clickBtn = async (text: string, exact = false) => {
+      const btn = Array.from(host.querySelectorAll('button')).find(b => exact ? b.textContent === text : b.textContent?.includes(text)) as HTMLButtonElement
+      expect(btn, `button ${text}`).toBeTruthy()
+      await act(async () => { btn.click() })
+      await flush()
+    }
+
     await renderNode(<EtfRankingTab selectedCodes={[]} onToggleCompare={() => {}} />)
-    expect(urls).toHaveLength(1)
-    expect(urls[0]).toContain('sort_by=amount')
-    expect(host.querySelector('[data-testid="ranking-table-desktop"]')).not.toBeNull()
+    expect(queries).toEqual([{ sortBy: 'amount', order: 'desc', offset: '0' }])
 
-    await act(async () => { buttonByText('披露变动·万份').click() })
-    await flush()
+    // 1 期窗口点表头披露变动：发 change_1d（非 change_1），无 422，默认降序且列高亮
+    await clickBtn('披露变动·万份')
+    expect(queries.at(-1)).toEqual({ sortBy: 'change_1d', order: 'desc', offset: '0' })
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(changeTh().getAttribute('aria-sort')).toBe('descending')
 
-    // 当前缺陷事实：表头按钮传 `change_${period}`（period=1 → 'change_1'）而类型强转 as EtfSortBy 绕过 TS 检查，
-    // 后端白名单要求 change_1d/change_5d/change_20d -> 返回 422 invalid sort_by。
-    expect(urls).toHaveLength(2)
-    expect(urls[1]).toContain('sort_by=change_1&')
-    expect(urls[1]).not.toContain('sort_by=change_1d')
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('排行加载失败：invalid sort_by')
-    expect(toast).not.toHaveBeenCalled() // quiet:true 未双弹 toast（仅内联报错）
+    // 同列表头反排序：change_1d + asc，aria-sort 同步
+    await clickBtn('披露变动·万份')
+    expect(queries.at(-1)).toEqual({ sortBy: 'change_1d', order: 'asc', offset: '0' })
+    expect(changeTh().getAttribute('aria-sort')).toBe('ascending')
 
-    // 连锁缺陷：sortBy 卡在非法 'change_1'，changeWindowSort 只匹配 change_1d/5d/20d，切 5 期不再发起任何请求
-    const btn5 = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '5期')!
-    await act(async () => { btn5.click() })
-    await flush()
-    expect(btn5.getAttribute('aria-pressed')).toBe('true') // UI 显示 5 期已选中
-    expect(urls).toHaveLength(2) // 期望 length=3 且新请求 sort_by=change_5d；当前实际仍只有 2 次
+    // 已按涨跌幅列排序时切到第 2 页，再切全部支持周期（5 / 20 / 1）：自动同步合法 sort_by、重置 offset=0、保持列高亮
+    await clickBtn('下一页', true)
+    expect(queries.at(-1)).toMatchObject({ sortBy: 'change_1d', offset: '50' })
+
+    for (const [label, sortBy] of [['5期', 'change_5d'], ['20期', 'change_20d'], ['1期', 'change_1d']] as const) {
+      const prevCount = queries.length
+      await clickBtn(label, true)
+      expect(queries.length).toBe(prevCount + 1) // 每次切窗都真实发起新请求
+      expect(queries.at(-1)).toEqual({ sortBy, order: 'asc', offset: '0' })
+      const btn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === label)!
+      expect(btn.getAttribute('aria-pressed')).toBe('true')
+      expect(changeTh().getAttribute('aria-sort')).toBe('ascending')
+      expect(changeTh().textContent).toContain('↑')
+      expect(host.querySelector('[role="alert"]')).toBeNull()
+    }
+
+    // 非涨跌排序切窗不强改排序字段；在非 1 期窗口点披露变动表头直接取当前窗口的合法 sort_by
+    await clickBtn('成交额（亿元）')
+    expect(queries.at(-1)).toEqual({ sortBy: 'amount', order: 'desc', offset: '0' })
+    await clickBtn('5期', true)
+    expect(queries.at(-1)).toEqual({ sortBy: 'amount', order: 'desc', offset: '0' })
+    expect(changeTh().getAttribute('aria-sort')).toBe('none')
+    await clickBtn('披露变动·万份')
+    expect(queries.at(-1)).toEqual({ sortBy: 'change_5d', order: 'desc', offset: '0' })
+
+    // 全程发出的 sort_by 全部落在后端白名单内，零非法字段与零 toast
+    expect(queries.every(q => allowed.has(q.sortBy))).toBe(true)
+    expect(queries.some(q => q.sortBy === 'change_1' || q.sortBy === 'change_5' || q.sortBy === 'change_20')).toBe(false)
+    expect(toast).not.toHaveBeenCalled()
   })
 
   it('A3 正契约：覆盖页切60日失败仅显错误不残留旧30日无缺口绿标，手动重试成功恢复60日真实缺口数据', async () => {

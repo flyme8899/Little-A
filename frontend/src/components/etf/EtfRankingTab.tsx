@@ -26,6 +26,11 @@ export interface EtfRankingTabProps {
 
 const PAGE_SIZE = 50
 
+const isChangeSortBy = (s: EtfSortBy): boolean =>
+  s === 'change_1d' || s === 'change_5d' || s === 'change_20d'
+
+const changeSortForPeriod = (w: WindowPeriod): EtfSortBy => `change_${w}d`
+
 export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabProps) {
   const [sortBy, setSortBy] = useState<EtfSortBy>('amount')
   const [order, setOrder] = useState<EtfSortOrder>('desc')
@@ -36,9 +41,9 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
   const [offset, setOffset] = useState(0)
   const [expandedCode, setExpandedCode] = useState<string | null>(null)
 
-  // 切窗口时联动份额变动排序（若当前按份额变化排序）
-  const changeSortBy: EtfSortBy = sortBy === 'change_1d' || sortBy === 'change_5d' || sortBy === 'change_20d'
-    ? `change_${period}` as EtfSortBy
+  // 切窗口时联动份额变动排序（后端合法字段为 change_1d / change_5d / change_20d，带 d 后缀）
+  const changeSortBy: EtfSortBy = isChangeSortBy(sortBy)
+    ? changeSortForPeriod(period)
     : sortBy
 
   const query = useQuery({
@@ -53,17 +58,17 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
 
   const changeWindowSort = (w: WindowPeriod) => {
     setPeriod(w)
-    if (sortBy === 'change_1d' || sortBy === 'change_5d' || sortBy === 'change_20d') {
-      setSortBy(`change_${w}` as EtfSortBy)
+    if (isChangeSortBy(sortBy)) {
+      setSortBy(changeSortForPeriod(w))
       setOffset(0)
     }
   }
 
   const toggleSort = (field: EtfSortBy) => {
-    if (field === 'change_1d') field = `change_${period}` as EtfSortBy
+    const target = isChangeSortBy(field) ? changeSortForPeriod(period) : field
     setOffset(0)
-    if (sortBy === field) setOrder(o => (o === 'desc' ? 'asc' : 'desc'))
-    else { setSortBy(field); setOrder('desc') }
+    if (sortBy === target) setOrder(o => (o === 'desc' ? 'asc' : 'desc'))
+    else { setSortBy(target); setOrder('desc') }
   }
 
   const data = query.data
@@ -74,8 +79,8 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
     pickExchangeChange(i, period) === null || pickArticleFlowYi(i, period) === null)
 
   const ariaSort = (field: EtfSortBy) => {
-    const eff = field === 'change_1d' ? `change_${period}` : field
-    if (sortBy !== eff && !(field === 'change_1d' && sortBy.startsWith('change_'))) return 'none'
+    const eff = isChangeSortBy(field) ? changeSortForPeriod(period) : field
+    if (sortBy !== eff) return 'none'
     return order === 'desc' ? 'descending' : 'ascending'
   }
 
@@ -203,8 +208,8 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
                   <th rowSpan={2} className="px-2 py-2 text-center font-medium">加入对比</th>
                 </tr>
                 <tr className="border-b border-border text-[10px] text-muted">
-                  <th aria-sort={ariaSort(`change_${period}` as EtfSortBy)} className="border-l border-border/70 px-2 py-1 text-right font-medium">
-                    <button type="button" onClick={() => toggleSort(`change_${period}` as EtfSortBy)} className="min-h-[32px] font-mono hover:text-accent">
+                  <th aria-sort={ariaSort('change_1d')} className="border-l border-border/70 px-2 py-1 text-right font-medium">
+                    <button type="button" onClick={() => toggleSort('change_1d')} className="min-h-[32px] font-mono hover:text-accent">
                       披露变动·万份{sortBy.startsWith('change_') ? (order === 'desc' ? '↓' : '↑') : ''}
                     </button>
                   </th>

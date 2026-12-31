@@ -5,8 +5,8 @@
  * 覆盖：
  * - 手动流与 SSE 定时流并发隔离、孤立事件拒写、错误恢复与失败不归档；
  * - SSE 定时流 retry/done 状态迁移与后端已归档不重复回调；
- * - KNOWN_PRODUCT_GAP_*：真实复现 reviewStream 未接 AbortSignal / 未 quiet、
- *   挂起流中止未同步释放锁，以及旧流 finally 无条件清空新流控制器导致取消后正文复活。
+ * - 回归契约（原 KNOWN_PRODUCT_GAP_A2 三项已修复翻转）：reviewStream 接入 AbortSignal 且 quiet、
+ *   挂起流中止同步释放锁与 generatingSource、跨代 finally 与晚到回调不污染新代且取消后绝不复活/归档。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from '@/components/Toast'
@@ -195,66 +195,142 @@ describe('Item 164 A2 reviewStore 离线状态机契约', () => {
     expect(getReviewState().content).toBe('重试后正文')
   })
 
-  it('KNOWN_PRODUCT_GAP_A2_reviewStream_未把AbortSignal接到fetch且非quiet_取消不断网与HTTP失败双通道报错', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'AI 网关故障' }), {
+  it('A2 回归契约：reviewStream 接入 AbortSignal 且 quiet，取消透传到 fetch 且 HTTP 失败仅内联报错不弹全局 toast', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ detail: 'AI 网关故障' }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
     }))
     vi.stubGlobal('fetch', fetchMock)
 
-    // 与 startReviewGeneration 相同的调用方式（api.reviewStream 内部请求参数）
+    // 直接调用透传自定义 signal
+    const ctl = new AbortController()
     await expect((async () => {
-      for await (const _evt of api.reviewStream(D1, '取消测试')) void _evt
+      for await (const _evt of api.reviewStream(D1, '取消测试', ctl.signal)) void _evt
     })()).rejects.toMatchObject({ status: 500 })
-
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    const init = fetchMock.mock.calls[0][1] as RequestInit
-    // 期望契约（修复目标）：init.signal 应接入可取消的 AbortSignal，且请求 quiet 不弹全局 toast。
-    // 当前缺陷事实：timeoutMs:null 且未传 signal -> fetch init.signal 为 undefined；非 quiet -> 全局 toast 已弹 1 次。
-    expect(init.signal).toBeUndefined()
-    expect(toast).toHaveBeenCalledTimes(1)
-    expect(toast).toHaveBeenCalledWith('AI 网关故障', 'error')
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).signal).toBe(ctl.signal)
+    expect(toast).not.toHaveBeenCalled()
+
+    // startReviewGeneration 内部同样把本代 signal 传给 api.reviewStream，500 只进 error 态且不双弹/不归档
+    const onDone = vi.fn()
+    await startReviewGeneration(D1, '', onDone)
+    await tick()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const autoSignal = (fetchMock.mock.calls[1]![1] as RequestInit).signal
+    expect(autoSignal).toBeInstanceOf(AbortSignal)
+    expect(getReviewState()).toMatchObject({ phase: 'error', error: 'AI 网关故障' })
+    expect(isReviewGenerating()).toBe(false)
+    expect(toast).not.toHaveBeenCalled()
+    expect(onDone).not.toHaveBeenCalled()
   })
 
-  it('KNOWN_PRODUCT_GAP_A2_挂起手动流abortReview后未同步释放锁且cancel后SSE仍被generatingSource阻断', async () => {
-    const hung = trackedStream()
-    const spy = vi.spyOn(api, 'reviewStream').mockImplementation(() => hung.stream() as never)
+  it('A2 回归契约：挂起手动流 abortReview/cancel 立即释放锁与 generatingSource，SSE 与手动重启均不被旧流阻断', async () => {
+    const hung1 = trackedStream()
+    const hung2 = trackedStream()
+    const next = trackedStream()
+    let firstSignal: AbortSignal | undefined
+    let secondSignal: AbortSignal | undefined
+    const spy = vi.spyOn(api, 'reviewStream')
+      .mockImplementationOnce((_a, _f, sig) => { firstSignal = sig; return hung1.stream() as never })
+      .mockImplementationOnce((_a, _f, sig) => { secondSignal = sig; return hung2.stream() as never })
+      .mockImplementationOnce(() => next.stream() as never)
     const onDone = vi.fn()
 
-    const p = startReviewGeneration(D0, '', onDone)
-    hung.push({ type: 'delta', content: '挂起前正文' })
+    const p1 = startReviewGeneration(D0, '', onDone)
+    hung1.push({ type: 'delta', content: '挂起前正文' })
     await tick()
     expect(getReviewState().phase).toBe('streaming')
 
-    // 主动中止：仅调用 abortCtrl.abort()，挂起的 for-await 未醒，finally 未执行
+    // abortReviewGeneration：即使底层挂起流尚未醒来，也立即释放生成锁并允许 SSE 接管
     abortReviewGeneration()
-    await tick()
-    expect(isReviewGenerating()).toBe(true) // 期望 false（已中止却仍占生成锁）
-    feedReviewEvent({ type: 'meta', as_of: D1 })
-    expect(getReviewState().phase).toBe('streaming')
-
-    // 即使点取消按钮把面板重置回 idle，generatingSource 仍为 'manual'，SSE 定时流仍被吞
-    cancelReviewGeneration()
-    expect(getReviewState().phase).toBe('idle')
+    expect(firstSignal?.aborted).toBe(true)
     expect(isReviewGenerating()).toBe(false)
     feedReviewEvent({ type: 'meta', as_of: D1 })
-    expect(getReviewState().phase).toBe('idle') // 期望 streaming（idle 下 SSE 被旧 manual 标记阻断）
+    expect(getReviewState().phase).toBe('streaming')
+    feedReviewEvent({ type: 'done' })
+    expect(getReviewState().phase).toBe('done')
 
-    // 在挂起未结束前，手动也无法重新启动（generatingSource 未清且 abort 后 isReviewGenerating 残留时更直接）
-    expect(spy).toHaveBeenCalledTimes(1)
-    expect(onDone).not.toHaveBeenCalled()
-
-    // 清理：底层流最终结束才释放全部锁，此后 SSE 才恢复
-    hung.end()
-    await p
+    // 重置后再启动挂起手动流，点取消按钮：立即回 idle 且 SSE 不再被 manual 标记吞掉
+    resetReview()
+    const p2 = startReviewGeneration(D0, '', onDone)
     await tick()
+    cancelReviewGeneration()
+    expect(secondSignal?.aborted).toBe(true)
+    expect(getReviewState()).toMatchObject({ phase: 'idle', content: '' })
+    expect(isReviewGenerating()).toBe(false)
+    feedReviewEvent({ type: 'meta', as_of: D1 })
+    expect(getReviewState().phase).toBe('streaming')
+    feedReviewEvent({ type: 'done' })
+    resetReview()
+
+    // 旧挂起流未结束前即可手动重启新一代
+    const p3 = startReviewGeneration(D1, '重启', onDone)
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect(isReviewGenerating()).toBe(true)
+
+    hung1.end()
+    hung2.end()
+    await Promise.all([p1, p2])
+    next.push({ type: 'delta', content: '第三代正文' })
+    next.end()
+    await p3
+    await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'done', content: '第三代正文' })
+    expect(onDone).toHaveBeenCalledTimes(1)
+    expect(onDone).toHaveBeenCalledWith('第三代正文', null)
+  })
+
+  it('A2 回归契约：跨代 finally 不误清新流 abortCtrl，取消第2轮后晚到 delta/done 不复活正文且绝不触发归档', async () => {
+    const s1 = trackedStream()
+    const s2 = trackedStream()
+    const onDone1 = vi.fn()
+    const onDone2 = vi.fn()
+    let s2Signal: AbortSignal | undefined
+    vi.spyOn(api, 'reviewStream')
+      .mockImplementationOnce(() => s1.stream() as never)
+      .mockImplementationOnce((_a, _f, sig) => { s2Signal = sig; return s2.stream() as never })
+
+    const p1 = startReviewGeneration(D0, '', onDone1)
+    s1.push({ type: 'delta', content: 'R1正文' })
+    await tick()
+    expect(getReviewState().content).toBe('R1正文')
+
+    cancelReviewGeneration()
+    const p2 = startReviewGeneration(D0, '', onDone2)
+    s2.push({ type: 'delta', content: 'R2正文' })
+    await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'streaming', content: 'R2正文' })
+
+    // 第 1 轮晚到事件与底层结束（触发旧流 finally）：均不得污染或解开第 2 轮句柄
+    s1.push({ type: 'delta', content: 'R1迟到幽灵段' })
+    s1.push({ type: 'done' })
+    s1.end()
+    await p1
+    await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'streaming', content: 'R2正文' })
+
+    cancelReviewGeneration()
+    expect(s2Signal?.aborted).toBe(true) // 第 2 轮句柄未被旧 finally 抹掉，真实断网
+    expect(getReviewState()).toMatchObject({ phase: 'idle', content: '' })
+
+    s2.push({ type: 'delta', content: '+取消后迟到段' })
+    s2.push({ type: 'done' })
+    await tick()
+    s2.end()
+    await p2
+    await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'idle', content: '' })
+    expect(onDone1).not.toHaveBeenCalled()
+    expect(onDone2).not.toHaveBeenCalled()
+
+    // 取消后 generatingSource 已释放，SSE 可正常进入
     feedReviewEvent({ type: 'meta', as_of: D1 })
     expect(getReviewState().phase).toBe('streaming')
     feedReviewEvent({ type: 'done' })
     resetReview()
   })
 
-  it('KNOWN_PRODUCT_GAP_A2_旧流finally清空新流abortCtrl_取消后正文复活且用户取消的复盘仍被自动归档', async () => {
+  it('A2 回归契约：双代竞态晚到 error/断流 reject 不污染新一代 error 态，新一代正常完成仅归档本代一次', async () => {
     const s1 = trackedStream()
     const s2 = trackedStream()
     const onDone1 = vi.fn()
@@ -263,40 +339,40 @@ describe('Item 164 A2 reviewStore 离线状态机契约', () => {
       .mockImplementationOnce(() => s1.stream() as never)
       .mockImplementationOnce(() => s2.stream() as never)
 
-    // 第 1 轮：流出 1 段后挂起
     const p1 = startReviewGeneration(D0, '', onDone1)
-    s1.push({ type: 'delta', content: 'R1正文' })
+    s1.push({ type: 'delta', content: '旧代草稿' })
     await tick()
-    expect(getReviewState().content).toBe('R1正文')
-
-    // 用户取消第 1 轮并立即发起第 2 轮（isReviewGenerating 已因 cancel 重置为 false）
     cancelReviewGeneration()
-    const p2 = startReviewGeneration(D0, '', onDone2)
-    s2.push({ type: 'delta', content: 'R2正文' })
-    await tick()
-    expect(getReviewState()).toMatchObject({ phase: 'streaming', content: 'R2正文' })
 
-    // 第 1 轮底层连接此刻才真正结束：旧流 finally 无条件 abortCtrl=null / generatingSource=null，抹掉第 2 轮句柄
+    const p2 = startReviewGeneration(D1, '新代', onDone2)
+    s2.push({ type: 'meta', as_of: D1 })
+    s2.push({ type: 'delta', content: '新代正文' })
+    await tick()
+
+    // 旧流以 error 事件收尾（先进入终态/异常分支再 finally）
+    s1.push({ type: 'error', message: '旧流迟到错误' })
     s1.end()
     await p1
     await tick()
-    expect(getReviewState()).toMatchObject({ phase: 'streaming', content: 'R2正文' })
+    expect(getReviewState()).toMatchObject({ phase: 'streaming', content: '新代正文', error: '' })
 
-    // 用户点击取消第 2 轮：模块 abortCtrl 已被旧流置 null -> 第 2 轮 signal 未被 abort
-    cancelReviewGeneration()
-    expect(getReviewState().phase).toBe('idle')
-
-    // 第 2 轮后续 delta 到达：signal.aborted 仍为 false -> 已取消正文复活
-    s2.push({ type: 'delta', content: '+取消后迟到段' })
-    await tick()
-    expect(getReviewState().phase).toBe('streaming') // 期望 idle
-    expect(getReviewState().content).toBe('R2正文+取消后迟到段') // 期望空串
-
-    // 更严重后果：这条「已被用户取消」的流结束后仍触发 onDone 自动归档
     s2.end()
     await p2
     await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'done', content: '新代正文', error: '' })
     expect(onDone1).not.toHaveBeenCalled()
-    expect(onDone2).toHaveBeenCalledWith('R2正文+取消后迟到段', null) // 期望 onDone2 0 次调用
+    expect(onDone2).toHaveBeenCalledTimes(1)
+    expect(onDone2).toHaveBeenCalledWith('新代正文', expect.objectContaining({ as_of: D1 }))
+
+    // 旧流 reject 路径（abort 后断流 reject）同样不污染 idle
+    const s3 = trackedStream()
+    vi.spyOn(api, 'reviewStream').mockImplementationOnce(() => s3.stream() as never)
+    const p3 = startReviewGeneration(D0, '', vi.fn())
+    await tick()
+    cancelReviewGeneration()
+    s3.fail(new Error('旧流取消后网络 reject'))
+    await p3
+    await tick()
+    expect(getReviewState()).toMatchObject({ phase: 'idle', error: '' })
   })
 })

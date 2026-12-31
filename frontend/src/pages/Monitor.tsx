@@ -20,6 +20,7 @@ import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
 import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
 import { useEvidenceCardFlag } from '@/lib/evidenceCardFlag'
+import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { EvidenceFlagStoreContext } from '@/components/evidence/EvidenceCardDrawer'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
@@ -251,6 +252,7 @@ export function Monitor() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
       setConfirmClearRules(false)
     },
   })
@@ -994,7 +996,8 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
 }
 
 // ── 监控规则列表 ──────────────────────────────────────
-function RulesList({ rulesQuery, onEdit }: {
+/** 仅额外导出供单元测试直接驱动启停/删除写路径（与 Monitor 内私有渲染共用同一实现，无对外业务契约变更）。 */
+export function RulesList({ rulesQuery, onEdit }: {
   rulesQuery: ReturnType<typeof useQuery>
   onEdit: (rule: MonitorRule) => void
 }) {
@@ -1057,13 +1060,17 @@ function RulesList({ rulesQuery, onEdit }: {
 
   const del = useMutation({
     mutationFn: api.monitorRuleDelete,
-    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
+    },
   })
   const toggleEnabled = (rule: MonitorRule) => {
     const { runtime_warning: _runtimeWarning, ...persistedRule } = rule
-    api.monitorRuleSave({ ...persistedRule, enabled: !rule.enabled }).then(() =>
-      qc.invalidateQueries({ queryKey: QK.monitorRules }),
-    )
+    api.monitorRuleSave({ ...persistedRule, enabled: !rule.enabled }).then(() => {
+      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      invalidateEvidenceCardCaches(qc)
+    })
   }
 
   // 点击删除: 第一次进入确认态, 第二次真删, 3 秒后自动复位
