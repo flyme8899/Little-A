@@ -12,7 +12,8 @@
      实测 5551/5551, 含停牌股 — 戳是快照定版时刻, 非最后成交时刻);
      交易日集合竞价阶段 (9:15-9:30) 戳是否已翻新未实测 → 开盘缓冲窗内
      戳过期不作数, 保守视为未知。
-  3. 均不可用 → None: 调用方按周几近似继续。
+  3. 官方离线交易日历 (2026–2027): 前两者未知时兜底，2027 元旦等节假日可离线判 False。
+  4. 仍不可用 (含覆盖窗外) → None: 调用方按周几近似继续。
 
 安全约束:
   - 周末直接返回 False (周几判断零成本, 不打任何请求)。
@@ -27,9 +28,11 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, time as dt_time
+from datetime import datetime
+from datetime import time as dt_time
 
 from app.market_time import CN_TZ, cn_now
+from app.services.cn_trading_calendar import is_cn_trading_day_offline
 
 # tickflow 戳探针的开盘缓冲窗: 此时刻之前戳仍是上一交易日属正常 (集合竞价),
 # 不据此判休市。周一实测竞价戳翻新时机后可收紧。仅上午首个窗口需要。
@@ -73,7 +76,14 @@ def _probe_fuyao(now: datetime) -> bool | None:
             return None
         provider = custom_sources.get_provider("fuyao")
         days = provider.trading_days()
-        return now.date() in days if days else None
+        if not days:
+            return None
+        target = now.date()
+        # fuyao 固定窗口 [今日-1年, 今日]；今日休市时 max(days) < 今日，上界须含今日。
+        upper = max(max(days), cn_now().date())
+        if target < min(days) or target > upper:
+            return None
+        return target in days
     except Exception:  # noqa: BLE001 — 探针失败按未知处理, 不上抛
         return None
 
@@ -105,29 +115,43 @@ def _probe_tickflow(now: datetime) -> bool | None:
 def is_trading_day(now: datetime | None = None) -> bool | None:
     """今天是否 A 股交易日。True=交易日, False=确定休市, None=未知 (维持周几近似)。
 
-    周末零成本直判; 工作日走探测链 (fuyao 日历 → tickflow 时间戳),
-    结论按 TTL 缓存。线程安全: 实时行情与分钟增量两个线程共用。
+    周末零成本直判; 工作日走探测链 (fuyao 日历 → tickflow 时间戳 → 官方离线表),
+    结论按 TTL 缓存。非今日日期走纯日期日历 (离线表/富尧)，不读写今日缓存、不碰 tickflow 快照。
+    线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
-    if now.weekday() >= 5:
+    local_now = now.astimezone(CN_TZ) if now.tzinfo is not None else now
+    query_date = local_now.date()
+    if query_date.weekday() >= 5:
         return False
+
+    today_now = cn_now()
+    today = today_now.astimezone(CN_TZ).date() if today_now.tzinfo is not None else today_now.date()
+    if query_date != today:
+        # 非今日查询走纯日期日历：不读写今日探针缓存，也不拿当前 tickflow 快照戳推断非今日。
+        offline = is_cn_trading_day_offline(query_date)
+        if offline is not None:
+            return offline
+        return _probe_fuyao(local_now)
 
     with _CACHE_LOCK:
         # 「未知」(None) 也是一个结论, 同样按 TTL 缓存 —— 它正是 _TTL_UNKNOWN_S 要
         # 挡住的场景 (未配 fuyao 且 tickflow 不可用时, 轮询每拍都会重打一次探测)。
         # _CACHE.day 只在探测写回时设置, 因此「当天已探过」用它判定即可。
         if (
-            _CACHE.day == now.date()
+            _CACHE.day == query_date
             and (time.monotonic() - _CACHE.probed_at) < _ttl_of(_CACHE.verdict)
         ):
             return _CACHE.verdict
 
-    verdict = _probe_fuyao(now)
+    verdict = _probe_fuyao(local_now)
     if verdict is None:
-        verdict = _probe_tickflow(now)
+        verdict = _probe_tickflow(local_now)
+    if verdict is None:
+        verdict = is_cn_trading_day_offline(query_date)
 
     with _CACHE_LOCK:
-        _CACHE.day = now.date()
+        _CACHE.day = query_date
         _CACHE.verdict = verdict
         _CACHE.probed_at = time.monotonic()
     return verdict

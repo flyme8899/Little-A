@@ -1277,8 +1277,11 @@ def test_weekend_probe_does_not_ask_calendar(monkeypatch):
     monkeypatch.setattr("app.news.etf_flow._fuyao_contains", lambda day: calls.append(day) or None)
     assert day_was_trading(date(2026, 10, 10)) is False
     assert calls == []
-    assert day_was_trading(date(2026, 10, 9)) is None
+    # 工作日仍问富尧；富尧返回 None 时按 P2-1 回退官方离线表（10-09 为开市日），覆盖窗外仍为 None
+    assert day_was_trading(date(2026, 10, 9)) is True
     assert calls == [date(2026, 10, 9)]
+    assert day_was_trading(date(2028, 1, 3)) is None
+    assert calls == [date(2026, 10, 9), date(2028, 1, 3)]
 
 
 def test_sogou_budget_caps_a_day_and_resets(tmp_path):

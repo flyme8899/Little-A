@@ -32,6 +32,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import CN_TZ
+from app.services.cn_trading_calendar import is_cn_trading_day_offline
 
 logger = logging.getLogger(__name__)
 
@@ -254,7 +255,7 @@ def _candidate_days(today: date, lookback_days: int) -> list[date]:
 
     fuyao 交易日历可用时按真实日历过滤 (休市日不进候选, 消除节假日误报 —
     2026 中秋 09-25 休市日曾被当缺失日, realtime_gate 409 死锁);
-    从未取到日历时回退工作日近似 (历史行为)。
+    从未取到日历时用官方离线休市表剔除已知节假日, 仅在离线表覆盖窗外回退工作日近似。
     """
     calendar = _trading_calendar()
     days: list[date] = []
@@ -263,7 +264,7 @@ def _candidate_days(today: date, lookback_days: int) -> list[date]:
         if calendar is not None:
             if d in calendar:
                 days.append(d)
-        elif d.weekday() < 5:
+        elif d.weekday() < 5 and is_cn_trading_day_offline(d) is not False:
             days.append(d)
     return sorted(days)
 
