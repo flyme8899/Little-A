@@ -443,8 +443,12 @@ def etf_wait_seconds(now: datetime, *, pending: bool) -> int:
 
 
 def day_was_trading(day: date) -> bool | None:
-    """周末直接否。工作日只问富尧日历，不问行情探针，避免改写「今天是否开市」的缓存。"""
+    """周末与官方离线休市日直接否。其余工作日问富尧日历，不问行情探针，避免改写探针缓存。"""
+    from app.services.cn_trading_calendar import is_cn_trading_day_offline
+
     if day.weekday() >= 5:
+        return False
+    if is_cn_trading_day_offline(day) is False:
         return False
     return _fuyao_contains(day)
 
@@ -511,6 +515,8 @@ def _fuyao_contains(day: date) -> bool | None:
         provider = custom_sources.get_provider("fuyao")
         days = provider.trading_days()
         if not days:
+            return None
+        if day < min(days) or day > max(days):
             return None
         return day in days
     except Exception:  # noqa: BLE001 — 日历失败按未知，不挡住别的资讯源

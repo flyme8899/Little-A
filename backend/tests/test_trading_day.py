@@ -19,7 +19,9 @@ CN = timezone(timedelta(hours=8))
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache():
+def _clean_cache(monkeypatch):
+    # 本文件用例固定以 2026-09-07 (周一) 作为「今天」验证探针链与 TTL 缓存。
+    monkeypatch.setattr(trading_day, "cn_now", lambda: datetime(2026, 9, 7, 10, 0, tzinfo=CN))
     reset_cache()
     yield
     reset_cache()
@@ -62,7 +64,9 @@ def test_chain_falls_through_to_tickflow_when_fuyao_unknown(monkeypatch):
 
 
 def test_all_probes_unknown_returns_none(monkeypatch):
-    monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    # 覆盖窗外且无在线探针结论时才返回 None；窗内离线表已能给出确定结论。
+    monday = datetime(2028, 1, 3, 10, 0, tzinfo=CN)
+    monkeypatch.setattr(trading_day, "cn_now", lambda: monday)
     monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: None)
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: None)
     assert is_trading_day(monday) is None
@@ -153,7 +157,9 @@ def test_verdict_cached_within_ttl(monkeypatch):
 
 
 def test_unknown_verdict_retries_after_short_ttl(monkeypatch):
-    monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    # 离线表覆盖窗外的日期在双探针均未知时仍产出 None，验证未知结论 TTL。
+    monday = datetime(2028, 1, 3, 10, 0, tzinfo=CN)
+    monkeypatch.setattr(trading_day, "cn_now", lambda: monday)
     calls = {"n": 0}
 
     def _counting_probe(now):
@@ -258,7 +264,8 @@ def test_fuyao_provider_trading_days_conversion(monkeypatch):
 
 def test_unknown_verdict_is_cached_within_short_ttl(monkeypatch):
     """未知结论也要按 _TTL_UNKNOWN_S 缓存: 轮询每拍重探会重复打 tickflow 请求。"""
-    monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    monday = datetime(2028, 1, 3, 10, 0, tzinfo=CN)
+    monkeypatch.setattr(trading_day, "cn_now", lambda: monday)
     calls = {"fuyao": 0, "tickflow": 0}
 
     def _fuyao(now):

@@ -722,13 +722,18 @@ def test_candidate_days_excludes_market_holiday(monkeypatch):
 
 
 def test_candidate_days_falls_back_to_weekday_without_calendar(monkeypatch):
-    """从未取到日历 (fuyao 未配置/失败) → 回退周几近似 (历史行为)。"""
+    """无 fuyao 时覆盖窗内用官方离线休市表剔除节假日，窗外才回退周几近似。"""
     fake = SimpleNamespace(is_custom_provider=lambda name: False)
     monkeypatch.setattr(app.data_providers, "custom", fake)
     got = _candidate_days(date(2026, 9, 28), 7)
     assert got == [
         date(2026, 9, 21), date(2026, 9, 22), date(2026, 9, 23),
-        date(2026, 9, 24), date(2026, 9, 25),
+        date(2026, 9, 24),
+    ]
+    outside = _candidate_days(date(2028, 9, 28), 7)
+    assert outside == [
+        date(2028, 9, 21), date(2028, 9, 22), date(2028, 9, 25),
+        date(2028, 9, 26), date(2028, 9, 27),
     ]
 
 
