@@ -96,11 +96,13 @@ function writeChartSessionPreview(value: string): boolean {
   }
 }
 
-function removeChartSessionPreview(): void {
+function removeChartSessionPreview(): boolean {
   try {
     window.sessionStorage.removeItem(CHART_V9_SESSION_PREVIEW_KEY)
+    return true
   } catch {
-    // sessionStorage 不可用时静默降级
+    // sessionStorage 不可用时静默降级，返回 false 供调用方屏蔽残留预览
+    return false
   }
 }
 
@@ -120,6 +122,8 @@ interface ChartV9StoreState {
   readFailed: boolean
   writeFailed: boolean
   storageUnavailable: boolean
+  /** 本地偏好写入成功后若旧 session 预览未能删除，则在内存中屏蔽该残留预览，避免反向覆盖本地写入 */
+  sessionPreviewSuppressed: boolean
   subscribers: Set<() => void>
   storageListener: ((e: StorageEvent) => void) | null
 }
@@ -135,6 +139,7 @@ function createChartV9StoreState(): ChartV9StoreState {
     readFailed: false,
     writeFailed: false,
     storageUnavailable: false,
+    sessionPreviewSuppressed: false,
     subscribers: new Set(),
     storageListener: null,
   }
@@ -195,34 +200,40 @@ function makeChartV9SnapshotGetter(
   state: ChartV9StoreState,
   getSearch: () => string,
 ) {
-  // 缓存上次返回对象，避免 useSyncExternalStore 在值未变时无限循环
+  // 缓存上次返回对象，避免 useSyncExternalStore 在值未变时无限循环；
+  // 比较完整解析状态（version/search/localPref/sessionPreview/memoryFallback/unavailable）
   let cached: {
     version: number
     search: string
+    localPref: string | null
     sessionPreview: string | null
+    memoryFallback: boolean | null
     unavailable: boolean
     snap: ChartV9Snapshot
   } | null = null
   return (): ChartV9Snapshot => {
     const search = getSearch()
     const localPref = readChartLocalPrefForState(store, state)
-    const sessionPreview = readChartSessionPreview()
+    const sessionPreview = state.sessionPreviewSuppressed ? null : readChartSessionPreview()
     let enabled = resolveChartV9Enabled(search, localPref, sessionPreview)
-    if (readChartV9UrlParam(search) === null && state.memoryFallback !== null) {
-      enabled = state.memoryFallback
+    const memoryFallback = state.memoryFallback
+    if (readChartV9UrlParam(search) === null && memoryFallback !== null) {
+      enabled = memoryFallback
     }
     const unavailable = state.storageUnavailable
     if (
       cached
       && cached.version === state.version
       && cached.search === search
+      && cached.localPref === localPref
       && cached.sessionPreview === sessionPreview
+      && cached.memoryFallback === memoryFallback
       && cached.unavailable === unavailable
     ) {
       return cached.snap
     }
     const snap: ChartV9Snapshot = { enabled, localStorageUnavailable: unavailable }
-    cached = { version: state.version, search, sessionPreview, unavailable, snap }
+    cached = { version: state.version, search, localPref, sessionPreview, memoryFallback, unavailable, snap }
     return snap
   }
 }
@@ -260,8 +271,9 @@ export function useChartV9Flag(localStore: KVStoreLike | null): ChartV9FlagState
       const onStorage = (e: StorageEvent) => {
         if (e.key === null || e.key === CHART_V9_LOCAL_STORAGE_KEY) {
           state.memoryFallback = null
-          // 跨标签同步时清掉本标签历史 session 预览，避免遮挡 localStorage 新值
-          removeChartSessionPreview()
+          // 跨标签同步时清掉本标签历史 session 预览，避免遮挡 localStorage 新值；
+          // 若删除失败则内存屏蔽残留预览，让新的 localStorage 偏好立即生效
+          state.sessionPreviewSuppressed = !removeChartSessionPreview()
           bumpChartV9StoreVersion(state)
         }
       }
@@ -281,6 +293,7 @@ export function useChartV9Flag(localStore: KVStoreLike | null): ChartV9FlagState
           state.readFailed = false
           state.writeFailed = false
           state.storageUnavailable = false
+          state.sessionPreviewSuppressed = false
           nullChartV9StoreState = null
         }
       }
@@ -293,7 +306,9 @@ export function useChartV9Flag(localStore: KVStoreLike | null): ChartV9FlagState
   useEffect(() => {
     const urlVal = readChartV9UrlParam(location.search)
     if (urlVal !== null) {
-      state.memoryFallback = writeChartSessionPreview(urlVal ? '1' : '0') ? null : urlVal
+      const written = writeChartSessionPreview(urlVal ? '1' : '0')
+      if (written) state.sessionPreviewSuppressed = false
+      state.memoryFallback = written ? null : urlVal
     }
   }, [location.search, state])
 
@@ -306,8 +321,15 @@ export function useChartV9Flag(localStore: KVStoreLike | null): ChartV9FlagState
     }
     // 显式写 localStorage 成功时清掉 session 预览，让 localStorage 成为跨标签真源；
     // 仅在写失败或无 localStore 时写 sessionStorage 兜底。
-    if (localOk) removeChartSessionPreview()
-    const sessionOk = localOk ? true : writeChartSessionPreview('1')
+    let sessionOk: boolean
+    if (localOk) {
+      // 删除失败时在内存中屏蔽残留 session 预览，确保本地写入立即生效不被旧预览覆盖
+      state.sessionPreviewSuppressed = !removeChartSessionPreview()
+      sessionOk = true
+    } else {
+      sessionOk = writeChartSessionPreview('1')
+      if (sessionOk) state.sessionPreviewSuppressed = false
+    }
     state.writeFailed = !localOk
     if (localOk) state.readFailed = false
     state.storageUnavailable = state.readFailed || state.writeFailed
@@ -329,8 +351,14 @@ export function useChartV9Flag(localStore: KVStoreLike | null): ChartV9FlagState
     } catch {
       localOk = false
     }
-    if (localOk) removeChartSessionPreview()
-    const sessionOk = localOk ? true : writeChartSessionPreview('0')
+    let sessionOk: boolean
+    if (localOk) {
+      state.sessionPreviewSuppressed = !removeChartSessionPreview()
+      sessionOk = true
+    } else {
+      sessionOk = writeChartSessionPreview('0')
+      if (sessionOk) state.sessionPreviewSuppressed = false
+    }
     state.writeFailed = !localOk
     if (localOk) state.readFailed = false
     state.storageUnavailable = state.readFailed || state.writeFailed

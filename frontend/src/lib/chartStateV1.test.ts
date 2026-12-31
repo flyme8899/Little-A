@@ -113,18 +113,40 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
     expect(expectOk(validInput({ share_asof_mode: 'strict_pit' })).share_asof_mode).toBe('strict_pit')
   })
 
-  it('adjustment 缺省 none、仅显式 forward 才为 forward；latest_bar_time 接受有限数字/非空字符串/null', () => {
+  it('adjustment 缺省 none、仅显式 forward 才为 forward', () => {
     const omitted = validInput()
     delete omitted.adjustment
     expect(expectOk(omitted).adjustment).toBe('none')
     expect(expectOk(validInput({ adjustment: 'none' })).adjustment).toBe('none')
     expect(expectOk(validInput({ adjustment: 'forward' })).adjustment).toBe('forward')
+  })
 
-    expect(expectOk(validInput({ latest_bar_time: 0 })).latest_bar_time).toBe(0)
-    expect(expectOk(validInput({ latest_bar_time: 1767171600 })).latest_bar_time).toBe(1767171600)
-    expect(expectOk(validInput({ latest_bar_time: '2026-12-31T15:00:00+08:00' })).latest_bar_time)
-      .toBe('2026-12-31T15:00:00+08:00')
+  it('latest_bar_time 合法格式：有限安全非负整数；YYYY-MM-DD / 空格日期时间 / ISO T 日期时间(含 .sss 与时区)', () => {
+    const validValues: Array<string | number> = [
+      0,
+      1767171600,
+      Number.MAX_SAFE_INTEGER,
+      '2026-12-31',
+      '2024-02-29',
+      '2026-12-31 09:30',
+      '2026-12-31 09:30:59',
+      '2026-12-31T09:30',
+      '2026-12-31T09:30:59',
+      '2026-12-31T09:30:59.123',
+      '2026-12-31T09:30:59Z',
+      '2026-12-31T09:30:59.123Z',
+      '2026-12-31T09:30:59+08:00',
+      '2026-12-31T09:30-05:30',
+      '2026-12-31T23:59:59+23:59',
+      '2026-12-31T00:00:00-00:00',
+    ]
+    for (const latest_bar_time of validValues) {
+      expect(expectOk(validInput({ latest_bar_time })).latest_bar_time).toBe(latest_bar_time)
+    }
     expect(expectOk(validInput({ latest_bar_time: null })).latest_bar_time).toBeNull()
+    const omitted = validInput()
+    delete omitted.latest_bar_time
+    expect(expectOk(omitted).latest_bar_time).toBeNull()
   })
 
   it('source_snapshot_hash 原串透传（不 trim/不改写），并允许合法闰年日历日期', () => {
@@ -205,7 +227,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       adjustment: 'forward',
       source_snapshot_hash: 'hash-1',
       source_page: 'monitor',
-      latest_bar_time: '1767171600',
+      latest_bar_time: '2026-12-31T15:00:00+08:00',
       unrelated_ui_param: 'should-be-ignored',
     })
     const value = expectOk(params)
@@ -219,7 +241,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       adjustment: 'forward',
       source_snapshot_hash: 'hash-1',
       source_page: 'monitor',
-      latest_bar_time: '1767171600',
+      latest_bar_time: '2026-12-31T15:00:00+08:00',
     })
 
     const minimal = expectOk(new URLSearchParams({
@@ -321,15 +343,46 @@ describe('chart_state_v1 负向显式错误态（绝不静默降级）', () => {
     expect(expectOk(validInput({ source_page: null })).source_page).toBeNull()
   })
 
-  it('latest_bar_time 非法值报错：NaN/Infinity/bool/空串/对象数组', () => {
-    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, true, false, '', '   ', {}, [], undefined]) {
-      if (bad === undefined) continue
-      expectError(validInput({ latest_bar_time: bad }), 'latest_bar_time', 'invalid_latest_bar_time')
+  it('latest_bar_time 非法格式/日历/时刻/时区/数字一律显式报错，绝不降级', () => {
+    const badStrings = [
+      '',
+      ' ',
+      'not-a-time',
+      '2026-02-30 25:99:99',
+      '2026-02-29T10:00:00Z',
+      '2026-13-01',
+      '2026-12-31T24:00:00Z',
+      '2026-12-31T23:60:00Z',
+      '2026-12-31T23:59:60Z',
+      '2026-12-31T23:59:59+24:00',
+      '2026-12-31T23:59:59+08:60',
+      '2026-12-31T23:59:59+0800',
+      '2026-12-31T23:59:59z',
+      '2026-12-31 15:00:00Z',
+      '2026-12-31T15:00:00.12Z',
+      '1767171600',
+      ' 2026-12-31',
+      '2026-12-31 ',
+      '2026-2-3',
+      '20260101',
+    ]
+    for (const latest_bar_time of badStrings) {
+      expectError(validInput({ latest_bar_time }), 'latest_bar_time', 'invalid_latest_bar_time')
     }
-    // undefined 视为缺省 null
-    const omitted = validInput()
-    delete omitted.latest_bar_time
-    expect(expectOk(omitted).latest_bar_time).toBeNull()
+    const badNumbers = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]
+    for (const latest_bar_time of badNumbers) {
+      expectError(validInput({ latest_bar_time }), 'latest_bar_time', 'invalid_latest_bar_time')
+    }
+    for (const latest_bar_time of [true, false, {}, []]) {
+      expectError(validInput({ latest_bar_time }), 'latest_bar_time', 'invalid_latest_bar_time')
+    }
   })
 
   it('visible_range 字段（object 与 URLSearchParams）显式报 forbidden_field', () => {

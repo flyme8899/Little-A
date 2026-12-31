@@ -24,10 +24,11 @@ import {
   CHART_V9_SESSION_PREVIEW_KEY,
   resolveChartV9Enabled,
 } from './chartV9Flag'
+import { createNetworkDenyGuard } from '@/test/item153SyntheticTestKit'
 
 const state = vi.hoisted(() => ({
   apiCalls: [] as Array<{ method: string; args: unknown[] }>,
-  mounts: { candlestick: 0, intraday: 0, analysisK: 0, stockIntraday: 0 },
+  mounts: { candlestick: 0, intraday: 0, analysisK: 0 },
 }))
 
 const SYMBOL = '600000.SH'
@@ -53,7 +54,16 @@ vi.mock('@/lib/api', () => {
       },
       klineMinute: async (...args: unknown[]) => {
         record('klineMinute', args)
-        return { symbol: String(args[0]), date: args[1] ?? '2026-12-31', rows: [], source: 'live' }
+        const symbol = String(args[0])
+        const date = String(args[1] ?? '2026-12-31')
+        return {
+          symbol,
+          date,
+          rows: [{ datetime: `${date}T09:35:00`, close: 11, volume: 1 }],
+          source: 'live',
+          prev_close: 10,
+          asset_type: 'stock',
+        }
       },
       klineMinuteRange: async (...args: unknown[]) => {
         record('klineMinuteRange', args)
@@ -155,13 +165,6 @@ vi.mock('@/components/stock-analysis/AnalysisKChart', () => ({
   },
 }))
 
-vi.mock('@/components/StockIntradayChart', () => ({
-  StockIntradayChart: () => {
-    useEffect(() => { state.mounts.stockIntraday += 1 }, [])
-    return <div data-testid="mock-stock-intraday" />
-  },
-}))
-
 vi.mock('@/components/trade-marks/TradeMarksPanel', () => ({
   TradeMarksOverlay: ({ children }: { children: (overlay: Record<string, unknown>) => unknown }) =>
     children({
@@ -183,22 +186,24 @@ vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => nu
 vi.mock('@/components/stock-analysis/PriceAlertDialog', () => ({ PriceAlertDialog: () => null }))
 
 import { StockPanel } from '@/components/StockPanel'
+import { StockIntradayChart } from '@/components/StockIntradayChart'
 import { Indices } from '@/pages/Indices'
 import { StockAnalysis } from '@/pages/StockAnalysis'
 
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
-let storageGetCalls: string[] = []
+let storageGetCalls: Array<{ area: 'local' | 'session'; key: string }> = []
+let guard: ReturnType<typeof createNetworkDenyGuard>
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  guard = createNetworkDenyGuard()
   window.sessionStorage.clear()
   state.apiCalls.length = 0
   state.mounts.candlestick = 0
   state.mounts.intraday = 0
   state.mounts.analysisK = 0
-  state.mounts.stockIntraday = 0
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -208,7 +213,7 @@ beforeEach(() => {
   storageGetCalls = []
   const nativeGetItem = Storage.prototype.getItem
   vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
-    storageGetCalls.push(key)
+    storageGetCalls.push({ area: this === window.sessionStorage ? 'session' : 'local', key })
     return nativeGetItem.call(this, key)
   })
 })
@@ -218,6 +223,7 @@ afterEach(async () => {
   client.clear()
   host.remove()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   window.sessionStorage.clear()
 })
 
@@ -244,11 +250,14 @@ function apiMethods(method: string) {
 
 function assertDefaultOffNoWorkspace() {
   expect(resolveChartV9Enabled('', null, null)).toBe(false)
-  expect(window.sessionStorage.getItem(CHART_V9_SESSION_PREVIEW_KEY)).toBeNull()
-  // 默认 OFF 入口不读取 chart 开关本地偏好（不接入任何额外开关消费者）
-  const chartKeyReads = storageGetCalls.filter(key => key === CHART_V9_LOCAL_STORAGE_KEY)
-  expect(chartKeyReads).toHaveLength(0)
+  const chartKeys = new Set([CHART_V9_LOCAL_STORAGE_KEY, CHART_V9_SESSION_PREVIEW_KEY])
+  // 默认 OFF 入口不读取 chart 开关本地偏好或本标签预览键（localStorage 与 sessionStorage 均监控）
+  expect(storageGetCalls.filter(call => call.area === 'local' && chartKeys.has(call.key))).toHaveLength(0)
+  expect(storageGetCalls.filter(call => call.area === 'session' && chartKeys.has(call.key))).toHaveLength(0)
+  expect(window.sessionStorage.length).toBe(0)
   expect(host.querySelector('[data-chart-workspace], [data-chart-state-v1]')).toBeNull()
+  // 全局捕获未预期 HTTP/WebSocket/XHR/EventSource 外联：默认 OFF 入口必须零外联
+  expect(guard.blocked).toEqual([])
 }
 
 function allQueryKeys(): Array<readonly unknown[]> {
@@ -273,7 +282,7 @@ describe('三处入口默认 tf-ui-v9-chart-workspace = false 零额外挂载/�
     expect(apiMethods('klineMinute')).toHaveLength(0)
     expect(apiMethods('klineMinuteRange')).toHaveLength(0)
     expect(state.mounts.candlestick).toBe(1)
-    expect(state.mounts.stockIntraday).toBe(0)
+    expect(state.mounts.intraday).toBe(0)
     assertDefaultOffNoWorkspace()
   })
 
@@ -294,7 +303,6 @@ describe('三处入口默认 tf-ui-v9-chart-workspace = false 零额外挂载/�
     expect(apiMethods('klineMinute')).toHaveLength(0)
     expect(state.mounts.candlestick).toBe(1)
     expect(state.mounts.intraday).toBe(1)
-    expect(state.mounts.stockIntraday).toBe(0)
     assertDefaultOffNoWorkspace()
   })
 
@@ -314,7 +322,23 @@ describe('三处入口默认 tf-ui-v9-chart-workspace = false 零额外挂载/�
     expect(apiMethods('klineMinuteRange')).toHaveLength(0)
     expect(state.mounts.analysisK).toBe(1)
     expect(state.mounts.candlestick).toBe(0)
-    expect(state.mounts.stockIntraday).toBe(0)
+    expect(state.mounts.intraday).toBe(0)
+    assertDefaultOffNoWorkspace()
+  })
+
+  it('StockIntradayChart 真实内部分时查询（默认 OFF）：仅既有 1 次 klineMinute，无额外请求', async () => {
+    await renderEntry('/watchlist', <StockIntradayChart symbol={SYMBOL} date="2026-12-31" />)
+
+    const minuteCalls = apiMethods('klineMinute')
+    expect(minuteCalls).toHaveLength(1)
+    expect(minuteCalls[0].args.slice(0, 2)).toEqual([SYMBOL, '2026-12-31'])
+    expect(apiMethods('klineDaily')).toHaveLength(0)
+    expect(apiMethods('klineMinuteRange')).toHaveLength(0)
+
+    const minuteKeys = allQueryKeys().filter(key => key[0] === 'kline-minute')
+    expect(minuteKeys).toHaveLength(1)
+    expect(minuteKeys[0][3]).toBe('')
+    expect(state.mounts.intraday).toBe(1)
     assertDefaultOffNoWorkspace()
   })
 })

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react'
+import { act, createElement, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -267,6 +267,54 @@ describe('useChartV9Flag hook 行为', () => {
     expect(state.enabled).toBe(false)
     expect(store.data[CHART_V9_LOCAL_STORAGE_KEY]).toBe('0')
     expect(new URLSearchParams(state.search).get('chart_ws')).toBeNull()
+  })
+
+  it('localPref 变化时快照按完整解析状态更新（缓存比较 localPref，不返回陈旧值）', async () => {
+    store = makeMemStore({ [CHART_V9_LOCAL_STORAGE_KEY]: '0' })
+    function RerenderProbe() {
+      const { enabled } = useChartV9Flag(store.api)
+      const [tick, setTick] = useState(0)
+      return createElement(
+        'div',
+        null,
+        createElement('output', { id: 'cache-enabled' }, String(enabled)),
+        createElement('button', {
+          id: 'cache-rerender',
+          type: 'button',
+          onClick: () => setTick(t => t + 1),
+        }, String(tick)),
+      )
+    }
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/chart'] }, createElement(RerenderProbe)))
+    })
+    expect(host.querySelector('#cache-enabled')!.textContent).toBe('false')
+
+    // 直接改写 store 的 localPref，不触发 storage 事件 / version bump，仅靠组件重渲染触发 getSnapshot
+    store.data[CHART_V9_LOCAL_STORAGE_KEY] = '1'
+    await act(async () => { host.querySelector<HTMLButtonElement>('#cache-rerender')!.click() })
+    expect(host.querySelector('#cache-enabled')!.textContent).toBe('true')
+  })
+
+  it('写 localStorage 成功但 sessionStorage.removeItem 抛 SecurityError：新本地写入立即生效，不被残留 session 预览覆盖', async () => {
+    store = makeMemStore({ [CHART_V9_LOCAL_STORAGE_KEY]: '0' })
+    window.sessionStorage.setItem(CHART_V9_SESSION_PREVIEW_KEY, '1')
+    const nativeRemove = Object.getOwnPropertyDescriptor(Storage.prototype, 'removeItem')!.value
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, k: string) {
+      if (k === CHART_V9_SESSION_PREVIEW_KEY) throw new DOMException('denied', 'SecurityError')
+      nativeRemove.call(this, k)
+    })
+
+    await renderAt('/chart')
+    // 初始：残留 session '1' 优先于 local '0'
+    expect(readState().enabled).toBe(true)
+
+    await click('chart-disable')
+    const state = readState()
+    // 本地写入 '0' 成功，虽 removeItem 失败残留旧 session '1'，仍须立即以本地写入为准
+    expect(state.enabled).toBe(false)
+    expect(store.data[CHART_V9_LOCAL_STORAGE_KEY]).toBe('0')
+    expect(window.sessionStorage.getItem(CHART_V9_SESSION_PREVIEW_KEY)).toBe('1')
   })
 
   it('同标签双实例共享 store 即时同步；storage 事件跨标签同步并清除遮挡的过期 session 预览', async () => {

@@ -142,6 +142,44 @@ export function isStrictCalendarDate(value: string): boolean {
   return day <= daysInMonth
 }
 
+function isValidLatestBarClock(hh: string, mm: string, ss?: string): boolean {
+  const hour = Number(hh)
+  const minute = Number(mm)
+  const second = ss === undefined ? 0 : Number(ss)
+  return hour >= 0 && hour <= 23
+    && minute >= 0 && minute <= 59
+    && second >= 0 && second <= 59
+}
+
+/**
+ * latest_bar_time 字符串严格格式：
+ * - `YYYY-MM-DD`
+ * - `YYYY-MM-DD HH:MM(:SS)?`
+ * - `YYYY-MM-DDTHH:MM(:SS(.sss)?)?(Z|[+-]HH:MM)?`
+ * 同时校验真实公历日期、合法时分秒（00–23 / 00–59 / 00–59）与合法时区偏移（±HH 00–23、MM 00–59）。
+ */
+function isValidLatestBarTimeString(value: string): boolean {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return isStrictCalendarDate(value)
+
+  const spaced = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value)
+  if (spaced) {
+    return isStrictCalendarDate(spaced[1]!)
+      && isValidLatestBarClock(spaced[2]!, spaced[3]!, spaced[4])
+  }
+
+  const iso = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{3}))?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value)
+  if (!iso) return false
+  if (!isStrictCalendarDate(iso[1]!) || !isValidLatestBarClock(iso[2]!, iso[3]!, iso[4])) return false
+  const timezone = iso[6]
+  if (timezone && timezone !== 'Z') {
+    const [tzHourText, tzMinuteText] = timezone.slice(1).split(':')
+    const tzHour = Number(tzHourText)
+    const tzMinute = Number(tzMinuteText)
+    if (tzHour > 23 || tzMinute > 59) return false
+  }
+  return true
+}
+
 function parseNullableDate(
   raw: unknown,
   field: 'trade_date' | 'as_of',
@@ -305,29 +343,30 @@ function parseRawFields(
     })
   }
 
-  // 10) latest_bar_time：只读回执 string | number | null；数字须有限，字符串须非空
+  // 10) latest_bar_time：只读回执 string | number | null；
+  //     数字须有限安全非负整数；字符串须规范日期/日期时间且真实日历、时刻、时区合法
   let latestBarTime: ChartStateLatestBarTime | null = null
   const latestRaw = raw.latest_bar_time
   if (latestRaw === undefined || latestRaw === null) {
     latestBarTime = null
   } else if (typeof latestRaw === 'number') {
-    if (Number.isFinite(latestRaw)) {
+    if (Number.isFinite(latestRaw) && Number.isSafeInteger(latestRaw) && latestRaw >= 0) {
       latestBarTime = latestRaw
     } else {
       errors.push({
         field: 'latest_bar_time',
         code: 'invalid_latest_bar_time',
-        message: `latest_bar_time 数字必须为有限数（非 NaN/Infinity），收到 ${formatValue(latestRaw)}`,
+        message: `latest_bar_time 数字必须为有限安全非负整数（拒绝 NaN/Infinity/负数/小数/非安全整数），收到 ${formatValue(latestRaw)}`,
       })
     }
   } else if (typeof latestRaw === 'string') {
-    if (latestRaw.trim().length > 0) {
+    if (isValidLatestBarTimeString(latestRaw)) {
       latestBarTime = latestRaw
     } else {
       errors.push({
         field: 'latest_bar_time',
         code: 'invalid_latest_bar_time',
-        message: 'latest_bar_time 字符串须非空',
+        message: `latest_bar_time 字符串必须为规范日期或日期时间（YYYY-MM-DD / YYYY-MM-DD HH:MM(:SS)? / YYYY-MM-DDTHH:MM(:SS(.sss)?)?(Z|[+-]HH:MM)?），且真实日历/时刻/时区合法，收到 ${formatValue(latestRaw)}`,
       })
     }
   } else {
