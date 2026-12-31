@@ -1,20 +1,23 @@
 """事件解释副基座纯只读 HTTP 路由（前缀 /api/event-attribution，仅 GET，默认 OFF）。
 
 安全边界：
-- 受 settings.event_attribution_v1_enabled（严格 bool，默认 False）门控；
-- OFF 时全部非 health 端点返回 404，health 返回 disabled，且 0 次 sqlite3.connect、0 次磁盘读取；
-- ON 时校验配置路径为无 '..' 段、非符号链接的常规文件，且每次请求先过 verify_integrity
-  库外锚点校验；任何配置/路径/锚点/链完整性失败统一 503（detail 固定英文常量，0 路径泄露）。
+- OFF 前置门由自定义 APIRoute.get_route_handler 在 FastAPI solve_dependencies/Query 校验之前执行，
+  保证 OFF 态即使缺参或参数非法也先返回 404（/health 返回 disabled）且 0 开库、0 读盘。
+- ON 态查询参数强类型化为 boolean / integer(1..500) / string，OpenAPI 同步生成精确 schema；
+  每次 ON 请求必过库外 5 锚点 verify_integrity，失败统一 503 固定 detail（0 路径泄露）。
 """
 from __future__ import annotations
 
-import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict
 
 from app.config import settings
 from app.services.event_attribution import (
@@ -27,13 +30,69 @@ from app.services.event_attribution import (
     parse_iso8601_tz,
     query_budget_audits_verified,
     query_exclusions_verified,
+    validate_safe_regular_file,
 )
 
-router = APIRouter(prefix="/api/event-attribution", tags=["event-attribution"])
-
 _INTEGRITY_DETAIL = "event_attribution_integrity_unavailable"
-_SEG_SPLIT_RE = re.compile(r"[\\/]+")
-_UINT_RE = re.compile(r"^[0-9]+$")
+
+
+class EventAttributionHealthResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    status: str
+    schema_version: str | None = None
+    integrity_verified: bool | None = None
+    latest_chain_sequence: int | None = None
+
+
+class EventAttributionEventsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    items: list[dict[str, Any]]
+    count: int
+
+
+class EventAttributionExclusionsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    items: list[dict[str, Any]]
+    count: int
+
+
+class EventAttributionAuditResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    items: list[dict[str, Any]]
+    count: int
+
+
+class _OffGateFirstAPIRoute(APIRoute):
+    """在 solve_dependencies（Query 参数解析校验与 Depends）之前先跑 OFF 门，确保 OFF 优先 404。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        inner = super().get_route_handler()
+        is_health = self.path.endswith("/health")
+
+        async def guarded_handler(request: Request) -> Response:
+            if not _enabled():
+                if is_health:
+                    return JSONResponse({"enabled": False, "status": "disabled"})
+                raise HTTPException(status_code=404, detail="Not Found")
+            resp: Response = await inner(request)
+            return resp
+
+        return guarded_handler
+
+
+router = APIRouter(
+    prefix="/api/event-attribution",
+    tags=["event-attribution"],
+    route_class=_OffGateFirstAPIRoute,
+)
 
 
 def _enabled() -> bool:
@@ -41,45 +100,9 @@ def _enabled() -> bool:
     return type(val) is bool and val is True
 
 
-def _require_enabled_or_404() -> None:
-    if not _enabled():
-        raise HTTPException(status_code=404, detail="Not Found")
-
-
-def _parse_bool_param(raw: str, field: str) -> bool:
-    if not isinstance(raw, str):
-        raise ValueError(f"{field} must be bool string")
-    s = raw.strip().lower()
-    if s in ("true", "1"):
-        return True
-    if s in ("false", "0"):
-        return False
-    raise ValueError(f"invalid {field}")
-
-
-def _parse_limit_param(raw: str, *, default_max: int = 500) -> int:
-    if not isinstance(raw, str) or not _UINT_RE.fullmatch(raw.strip()):
-        raise ValueError("invalid limit")
-    n = int(raw.strip())
-    if not 1 <= n <= default_max:
-        raise ValueError("limit out of range")
-    return n
-
-
-def _checked_regular_file(raw_cfg) -> Path:
-    if not isinstance(raw_cfg, str) or not raw_cfg.strip() or raw_cfg != raw_cfg.strip():
-        raise EventIntegrityError("CONFIGURED_PATH_INVALID")
-    if any(seg == ".." for seg in _SEG_SPLIT_RE.split(raw_cfg)):
-        raise EventIntegrityError("CONFIGURED_PATH_TRAVERSAL_FORBIDDEN")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_cfg):
-        raise EventIntegrityError("CONFIGURED_PATH_CONTROL_CHAR")
-    p = Path(raw_cfg)
-    try:
-        if p.is_symlink() or not p.is_file():
-            raise EventIntegrityError("CONFIGURED_PATH_NOT_REGULAR_FILE")
-    except OSError as exc:
-        raise EventIntegrityError("CONFIGURED_PATH_STAT_FAILED") from exc
-    return p
+def _checked_regular_file(raw_cfg: str | Path) -> Path:
+    """共享常规文件与逐级父目录符号链接校验（抛 EventIntegrityError 由路由映射 503）。"""
+    return validate_safe_regular_file(raw_cfg)
 
 
 def _configured_paths() -> tuple[Path, Path]:
@@ -88,13 +111,11 @@ def _configured_paths() -> tuple[Path, Path]:
     return db_p, anc_p
 
 
-def _optional_iso(value: str | None, *, required: bool) -> str | None:
+def _checked_cutoff(value: str | None, *, required: bool) -> str | None:
     if value is None or value == "":
         if required:
             raise ValueError("decision_cutoff required")
         return None
-    if not isinstance(value, str):
-        raise ValueError("decision_cutoff must be str")
     return canonical_iso(parse_iso8601_tz(value, "decision_cutoff"))
 
 
@@ -110,39 +131,37 @@ def _map_service_errors() -> Iterator[None]:
         raise HTTPException(status_code=503, detail=_INTEGRITY_DETAIL) from None
 
 
-@router.get("/health")
-def health() -> dict:
+@router.get("/health", response_model=EventAttributionHealthResponse, response_model_exclude_none=True)
+def health() -> EventAttributionHealthResponse:
+    # OFF 通常已被 _OffGateFirstAPIRoute 前置短路；此处保留防御性门控
     if not _enabled():
-        return {"enabled": False, "status": "disabled"}
+        return EventAttributionHealthResponse(enabled=False, status="disabled")
     with _map_service_errors():
         db_p, anc_p = _configured_paths()
         with open_verified_readonly_db(db_p, anc_p) as conn:
             head = conn.execute("SELECT chain_sequence FROM event_records ORDER BY chain_sequence DESC LIMIT 1").fetchone()
             seq = int(head[0]) if head else 0
-        return {
-            "enabled": True,
-            "status": "ok",
-            "schema_version": SCHEMA_VERSION,
-            "integrity_verified": True,
-            "latest_chain_sequence": seq,
-        }
+        return EventAttributionHealthResponse(
+            enabled=True,
+            status="ok",
+            schema_version=SCHEMA_VERSION,
+            integrity_verified=True,
+            latest_chain_sequence=seq,
+        )
 
 
-@router.get("/events")
+@router.get("/events", response_model=EventAttributionEventsResponse, response_model_exclude_none=True)
 def list_events(
-    decision_cutoff: str | None = None,
+    decision_cutoff: Annotated[str, Query(min_length=1)],
     as_of: str | None = None,
     entity_id: str | None = None,
     symbol: str | None = None,
     adapter: str = "news_hub",
-    include_ambiguous: str = "false",
-    limit: str = "50",
-) -> dict:
-    _require_enabled_or_404()
+    include_ambiguous: bool = False,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> EventAttributionEventsResponse:
     with _map_service_errors():
-        cutoff_iso = _optional_iso(decision_cutoff, required=True)
-        inc_amb = _parse_bool_param(include_ambiguous, "include_ambiguous")
-        lim = _parse_limit_param(limit)
+        cutoff_iso = _checked_cutoff(decision_cutoff, required=True)
         if adapter not in ADAPTER_BY_NAME:
             raise ValueError("invalid adapter")
         if symbol is not None and (len(symbol) != 6 or not symbol.isdigit()):
@@ -151,29 +170,26 @@ def list_events(
         adapter_obj = ADAPTER_BY_NAME[adapter](db_p, anc_p)
         items = adapter_obj.query(
             decision_cutoff=cutoff_iso,
-            include_ambiguous=inc_amb,
+            include_ambiguous=include_ambiguous,
             as_of=as_of,
             canonical_entity_id=entity_id,
             symbol=symbol,
-            limit=lim,
+            limit=limit,
         )
-        return {"enabled": True, "items": items, "count": len(items)}
+        return EventAttributionEventsResponse(enabled=True, items=items, count=len(items))
 
 
-@router.get("/exclusions")
+@router.get("/exclusions", response_model=EventAttributionExclusionsResponse, response_model_exclude_none=True)
 def list_exclusions(
-    decision_cutoff: str | None = None,
+    decision_cutoff: Annotated[str, Query(min_length=1)],
     as_of: str | None = None,
     subject_entity_id: str | None = None,
     reason_group: str | None = None,
-    include_revoked: str = "false",
-    limit: str = "200",
-) -> dict:
-    _require_enabled_or_404()
+    include_revoked: bool = False,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> EventAttributionExclusionsResponse:
     with _map_service_errors():
-        cutoff_iso = _optional_iso(decision_cutoff, required=True)
-        inc_rev = _parse_bool_param(include_revoked, "include_revoked")
-        lim = _parse_limit_param(limit)
+        cutoff_iso = _checked_cutoff(decision_cutoff, required=True)
         if reason_group is not None and reason_group not in REASON_GROUPS:
             raise ValueError("invalid reason_group")
         db_p, anc_p = _configured_paths()
@@ -184,24 +200,22 @@ def list_exclusions(
             as_of=as_of,
             subject_entity_id=subject_entity_id,
             reason_group=reason_group,
-            include_revoked=inc_rev,
-            limit=lim,
+            include_revoked=include_revoked,
+            limit=limit,
         )
-        return {"enabled": True, "items": items, "count": len(items)}
+        return EventAttributionExclusionsResponse(enabled=True, items=items, count=len(items))
 
 
-@router.get("/audit")
+@router.get("/audit", response_model=EventAttributionAuditResponse, response_model_exclude_none=True)
 def list_audit(
     decision_cutoff: str | None = None,
-    limit: str = "100",
-) -> dict:
-    _require_enabled_or_404()
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> EventAttributionAuditResponse:
     with _map_service_errors():
-        cutoff_iso = _optional_iso(decision_cutoff, required=False)
-        lim = _parse_limit_param(limit, default_max=1000)
+        cutoff_iso = _checked_cutoff(decision_cutoff, required=False)
         db_p, anc_p = _configured_paths()
-        items = query_budget_audits_verified(db_p, anc_p, decision_cutoff=cutoff_iso, limit=lim)
+        items = query_budget_audits_verified(db_p, anc_p, decision_cutoff=cutoff_iso, limit=limit)
         for it in items:
             if it["tier0_holdings_included"] is not False:
                 raise EventIntegrityError("TIER0_ASSERT_FAILED")
-        return {"enabled": True, "items": items, "count": len(items)}
+        return EventAttributionAuditResponse(enabled=True, items=items, count=len(items))

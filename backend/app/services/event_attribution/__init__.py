@@ -15,6 +15,7 @@ from .adapters import (
     open_verified_readonly_db,
     query_budget_audits_verified,
     query_exclusions_verified,
+    validate_safe_regular_file,
 )
 from .schema import (
     BUDGET_BASE_FIELDS,
@@ -34,6 +35,7 @@ from .store import (
     EventAttributionStore,
     EventValidationError,
     build_budget_audit,
+    compute_audit_row_hash,
     compute_chain_hash,
     compute_external_anchors,
     compute_raw_hash,
@@ -58,6 +60,7 @@ __all__ = [
     "ProLiteEventAdapter",
     "build_budget_audit",
     "canonical_iso",
+    "compute_audit_row_hash",
     "compute_chain_hash",
     "compute_external_anchors",
     "compute_raw_hash",
@@ -69,6 +72,7 @@ __all__ = [
     "parse_iso8601_tz",
     "query_budget_audits_verified",
     "query_exclusions_verified",
+    "validate_safe_regular_file",
     "verify_integrity",
     "write_external_anchors_file",
 ]

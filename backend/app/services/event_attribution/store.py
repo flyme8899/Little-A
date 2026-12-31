@@ -80,7 +80,42 @@ ANCHOR_KEYS = (
     "latest_chain_hash",
     "event_entity_links_canonical_sha256",
     "event_exclusions_canonical_sha256",
+    "run_budget_audit_canonical_sha256",
 )
+
+
+def validate_safe_regular_file(raw_path: str | Path) -> Path:
+    """统一常规文件校验：拒空值/首尾空白/控制字符/'..' 段/非普通文件，并逐级拒绝自身与全部父目录符号链接。
+
+    不调用 resolve() 掩盖链接（仅 absolute() 拼接 cwd 规范化相对段），逐级 cur.is_symlink() 直到根。
+    任何失败抛不含原始路径的 EventIntegrityError。
+    """
+    if not isinstance(raw_path, (str, Path)):
+        raise EventIntegrityError("PATH_TYPE_INVALID")
+    s = str(raw_path)
+    if not s or (isinstance(raw_path, str) and s != s.strip()):
+        raise EventIntegrityError("PATH_EMPTY_OR_WHITESPACE")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        raise EventIntegrityError("PATH_CONTROL_CHAR_FORBIDDEN")
+    if any(seg == ".." for seg in re.split(r"[\\/]+", s)):
+        raise EventIntegrityError("PATH_PARENT_SEGMENT_FORBIDDEN")
+    p = Path(s).absolute()
+    try:
+        cur = p
+        while True:
+            if cur.is_symlink():
+                raise EventIntegrityError("PATH_ANCESTOR_SYMLINK_FORBIDDEN")
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        if not p.is_file():
+            raise EventIntegrityError("PATH_NOT_REGULAR_FILE")
+    except EventIntegrityError:
+        raise
+    except OSError as exc:
+        raise EventIntegrityError("PATH_STAT_FAILED") from exc
+    return p
 
 
 class EventValidationError(ValueError):
@@ -163,11 +198,13 @@ def compute_external_anchors(conn: sqlite3.Connection) -> dict:
     head = conn.execute("SELECT chain_sequence, chain_hash FROM event_records ORDER BY chain_sequence DESC LIMIT 1").fetchone()
     links = [dict(r) for r in conn.execute("SELECT * FROM event_entity_links ORDER BY event_id ASC, link_id ASC").fetchall()]
     excls = [dict(r) for r in conn.execute("SELECT * FROM event_exclusions ORDER BY created_at ASC, exclusion_id ASC").fetchall()]
+    audits = [dict(r) for r in conn.execute("SELECT * FROM run_budget_audit ORDER BY run_id ASC").fetchall()]
     return {
         "latest_chain_sequence": int(head[0]) if head else 0,
         "latest_chain_hash": head[1] if head else GENESIS_HASH,
         "event_entity_links_canonical_sha256": hashlib.sha256(canonical_json_bytes(links)).hexdigest(),
         "event_exclusions_canonical_sha256": hashlib.sha256(canonical_json_bytes(excls)).hexdigest(),
+        "run_budget_audit_canonical_sha256": hashlib.sha256(canonical_json_bytes(audits)).hexdigest(),
     }
 
 
@@ -180,6 +217,7 @@ def _validate_anchor_payload(anchors: Mapping) -> dict:
         "latest_chain_hash": ("chain_hash",),
         "event_entity_links_canonical_sha256": ("links_sha", "links_sha256"),
         "event_exclusions_canonical_sha256": ("exclusions_sha", "exclusions_sha256"),
+        "run_budget_audit_canonical_sha256": ("audit_sha", "audit_sha256", "run_budget_audit_sha256"),
     }
     for canon, alts in aliases.items():
         if canon not in norm:
@@ -207,10 +245,8 @@ def load_external_anchors(anchors_path) -> dict:
     """强制读取库外锚点文件；任何路径/类型/JSON/键值问题均抛 EventIntegrityError。"""
     if not isinstance(anchors_path, (str, Path)) or (isinstance(anchors_path, str) and not anchors_path):
         raise EventIntegrityError("ANCHORS_NOT_CONFIGURED")
-    p = Path(anchors_path)
     try:
-        if p.is_symlink() or not p.is_file():
-            raise EventIntegrityError("ANCHORS_FILE_NOT_REGULAR_OR_MISSING")
+        p = validate_safe_regular_file(anchors_path)
         raw = p.read_bytes()
         data = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
     except EventIntegrityError:
@@ -255,8 +291,16 @@ def _verify_audit_conn(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def verify_integrity(conn: sqlite3.Connection, external_anchors: Mapping) -> bool:
-    """库外锚点最终验真守卫：成功返回 True，任何失败一律抛 EventIntegrityError（绝不返回裸读放行）。"""
+def verify_integrity(
+    conn: sqlite3.Connection,
+    external_anchors: Mapping,
+    *,
+    raise_on_error: bool = True,
+) -> bool:
+    """库外锚点（5 键）最终验真守卫：成功返回 True。
+
+    失败时默认抛 EventIntegrityError（适配器与 HTTP 直接 fail-closed）；传 raise_on_error=False 则返回 False。
+    """
     try:
         norm = _validate_anchor_payload(external_anchors)
         if not _verify_chain_conn(conn):
@@ -267,9 +311,11 @@ def verify_integrity(conn: sqlite3.Connection, external_anchors: Mapping) -> boo
         if cur != norm:
             raise EventIntegrityError("EXTERNAL_ANCHORS_MISMATCH")
         return True
-    except EventIntegrityError:
-        raise
-    except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
+    except (EventIntegrityError, sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
+        if not raise_on_error:
+            return False
+        if isinstance(exc, EventIntegrityError):
+            raise
         raise EventIntegrityError("INTEGRITY_CHECK_EXECUTION_FAILED") from exc
 
 
@@ -773,11 +819,17 @@ class EventAttributionStore:
     def external_anchors(self) -> dict:
         return compute_external_anchors(self.conn)
 
-    def verify_integrity(self, external_anchors: Mapping | None = None, anchors_path=None) -> bool:
+    def verify_integrity(
+        self,
+        external_anchors: Mapping | None = None,
+        anchors_path: str | Path | None = None,
+        *,
+        raise_on_error: bool = True,
+    ) -> bool:
         anc = external_anchors
         if anc is None:
             anc = load_external_anchors(anchors_path if anchors_path is not None else self.anchors_path)
-        return verify_integrity(self.conn, anc)
+        return verify_integrity(self.conn, anc, raise_on_error=raise_on_error)
 
     def stats(self) -> dict:
         q = self.conn

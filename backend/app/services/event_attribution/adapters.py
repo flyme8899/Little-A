@@ -1,9 +1,9 @@
 """三类分离只读适配器（Pro-Lite / NewsHub / MonitorEvidence）与只读查询函数。
 
 安全边界（最终信任锚）：每次读取前强制读取库外锚点文件并对数据库执行
-verify_integrity(conn, external_anchors)。锚点未配置/缺失/损坏/哈希不符（含原生 SQL
-写坏 chain_hash 或追加 link_revision+1 洗白 ambiguous 导致 links 摘要变化）一律抛
-EventIntegrityError 拒读，绝不降级裸读。SQLite 触发器是第一道防线，本前置校验是最终锚。
+verify_integrity(conn, external_anchors)（5 个外部锚点含 run_budget_audit 规范哈希）。
+锚点未配置/缺失/损坏/哈希不符一律抛 EventIntegrityError 拒读，绝不降级裸读。
+路径统一经 validate_safe_regular_file 校验（含逐级父目录符号链接拒绝）。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from .schema import (
     REASON_GROUPS,
@@ -20,32 +21,34 @@ from .schema import (
     parse_iso8601_tz,
     parse_ymd,
 )
-from .store import load_external_anchors, verify_integrity
+from .store import load_external_anchors, validate_safe_regular_file, verify_integrity
+
+__all__ = [
+    "ADAPTER_BY_NAME",
+    "MonitorEvidenceAdapter",
+    "NewsHubEventAdapter",
+    "ProLiteEventAdapter",
+    "open_verified_readonly_db",
+    "query_budget_audits_verified",
+    "query_exclusions_verified",
+    "validate_safe_regular_file",
+]
 
 
-def _validated_cutoff_iso(decision_cutoff) -> str:
+def _validated_cutoff_iso(decision_cutoff: Any) -> str:
     return canonical_iso(parse_iso8601_tz(decision_cutoff, "decision_cutoff"))
 
 
-def _check_regular_nonlink_file(path_value, kind: str) -> Path:
-    if not isinstance(path_value, (str, Path)) or not str(path_value).strip():
-        raise EventIntegrityError(f"{kind}_PATH_NOT_CONFIGURED")
-    p = Path(path_value)
-    try:
-        if p.is_symlink() or not p.is_file():
-            raise EventIntegrityError(f"{kind}_NOT_REGULAR_FILE")
-    except OSError as exc:
-        raise EventIntegrityError(f"{kind}_STAT_FAILED") from exc
-    return p
-
-
 @contextmanager
-def open_verified_readonly_db(db_path, anchors_path) -> Iterator[sqlite3.Connection]:
-    """前置锚点与完整性门：verify_integrity 通过前绝不执行任何业务查询。"""
-    anchors = load_external_anchors(anchors_path)
-    p = _check_regular_nonlink_file(db_path, "EVENT_DB")
+def open_verified_readonly_db(db_path: str | Path, anchors_path: str | Path | None) -> Iterator[sqlite3.Connection]:
+    """前置路径+锚点+完整性门：verify_integrity 通过前绝不执行任何业务查询。"""
+    if anchors_path is None:
+        raise EventIntegrityError("ANCHORS_NOT_CONFIGURED")
+    p_db = validate_safe_regular_file(db_path)
+    p_anc = validate_safe_regular_file(anchors_path)
+    anchors = load_external_anchors(p_anc)
     try:
-        conn = connect_db(p, readonly=True)
+        conn = connect_db(p_db, readonly=True)
     except (sqlite3.Error, OSError) as exc:
         raise EventIntegrityError("DB_READONLY_OPEN_FAILED") from exc
     try:
@@ -64,25 +67,25 @@ def open_verified_readonly_db(db_path, anchors_path) -> Iterator[sqlite3.Connect
 
 
 class _BaseReadOnlyEventAdapter:
-    consumer_name = "base"
+    consumer_name: str = "base"
 
-    def __init__(self, db_path, anchors_path=None):
+    def __init__(self, db_path: str | Path, anchors_path: str | Path | None = None) -> None:
         self.db_path = db_path
         self.anchors_path = anchors_path
 
     def query(
         self,
         *,
-        decision_cutoff=None,
-        include_ambiguous=False,
-        as_of=None,
-        canonical_entity_id=None,
-        entity_id=None,
-        symbol=None,
-        root_event_id=None,
-        source_id=None,
-        limit=None,
-    ) -> list[dict]:
+        decision_cutoff: Any = None,
+        include_ambiguous: Any = False,
+        as_of: str | None = None,
+        canonical_entity_id: str | None = None,
+        entity_id: str | None = None,
+        symbol: str | None = None,
+        root_event_id: str | None = None,
+        source_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         # 参数校验全部在打开任何磁盘文件之前完成（非法参数 -> ValueError -> HTTP 422）
         cutoff_iso = _validated_cutoff_iso(decision_cutoff)
         cutoff_dt = parse_iso8601_tz(cutoff_iso, "decision_cutoff")
@@ -101,7 +104,7 @@ class _BaseReadOnlyEventAdapter:
 
         with open_verified_readonly_db(self.db_path, self.anchors_path) as conn:
             sql = "SELECT * FROM event_records WHERE published_at <= ? AND captured_at <= ?"
-            params: list = [cutoff_iso, cutoff_iso]
+            params: list[Any] = [cutoff_iso, cutoff_iso]
             if as_of is not None:
                 sql += " AND as_of = ?"
                 params.append(as_of)
@@ -114,7 +117,7 @@ class _BaseReadOnlyEventAdapter:
             sql += " ORDER BY root_event_id ASC, revision ASC, chain_sequence ASC"
             try:
                 rows = [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
-                latest_by_root: dict[str, dict] = {}
+                latest_by_root: dict[str, dict[str, Any]] = {}
                 for r in rows:
                     pub_dt = parse_iso8601_tz(r["published_at"], "published_at")
                     cap_dt = parse_iso8601_tz(r["captured_at"], "captured_at")
@@ -148,17 +151,17 @@ class _BaseReadOnlyEventAdapter:
             except (sqlite3.Error, ValueError) as exc:
                 raise EventIntegrityError("VERIFIED_QUERY_EXECUTION_FAILED") from exc
 
-            latest_links: dict[tuple, dict] = {}
+            latest_links: dict[tuple[str, str, str, str], dict[str, Any]] = {}
             for lr in link_rows:
                 key = (lr["event_id"], lr["canonical_entity_id"], lr["relation_kind"], lr["taxonomy_version"])
                 if key not in latest_links:
                     latest_links[key] = lr
 
-            links_by_event: dict[str, list[dict]] = {eid: [] for eid in event_ids}
+            links_by_event: dict[str, list[dict[str, Any]]] = {eid: [] for eid in event_ids}
             for lr in sorted(latest_links.values(), key=lambda x: (x["event_id"], x["link_id"])):
                 links_by_event[lr["event_id"]].append(lr)
 
-            out: list[dict] = []
+            out: list[dict[str, Any]] = []
             for r in valid_events:
                 ev_links = links_by_event.get(r["event_id"], [])
                 selected = ev_links if include_ambiguous else [lk for lk in ev_links if lk["disambiguation_status"] == "resolved"]
@@ -180,18 +183,18 @@ class _BaseReadOnlyEventAdapter:
 
 
 class ProLiteEventAdapter(_BaseReadOnlyEventAdapter):
-    consumer_name = "pro_lite"
+    consumer_name: str = "pro_lite"
 
 
 class NewsHubEventAdapter(_BaseReadOnlyEventAdapter):
-    consumer_name = "news_hub"
+    consumer_name: str = "news_hub"
 
 
 class MonitorEvidenceAdapter(_BaseReadOnlyEventAdapter):
-    consumer_name = "monitor"
+    consumer_name: str = "monitor"
 
 
-ADAPTER_BY_NAME = {
+ADAPTER_BY_NAME: dict[str, type[_BaseReadOnlyEventAdapter]] = {
     "pro_lite": ProLiteEventAdapter,
     "news_hub": NewsHubEventAdapter,
     "monitor": MonitorEvidenceAdapter,
@@ -199,16 +202,16 @@ ADAPTER_BY_NAME = {
 
 
 def query_exclusions_verified(
-    db_path,
-    anchors_path,
+    db_path: str | Path,
+    anchors_path: str | Path | None,
     *,
-    decision_cutoff=None,
-    as_of=None,
-    subject_entity_id=None,
-    reason_group=None,
-    include_revoked=False,
-    limit=None,
-) -> list[dict]:
+    decision_cutoff: Any = None,
+    as_of: str | None = None,
+    subject_entity_id: str | None = None,
+    reason_group: str | None = None,
+    include_revoked: Any = False,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
     cutoff_iso = _validated_cutoff_iso(decision_cutoff)
     if type(include_revoked) is not bool:
         raise ValueError("include_revoked must be bool")
@@ -233,13 +236,13 @@ def query_exclusions_verified(
             raise EventIntegrityError("VERIFIED_EXCLUSIONS_QUERY_FAILED") from exc
 
     if not include_revoked:
-        latest_by_key: dict[tuple, dict] = {}
+        latest_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for r in rows:
             key = (r["as_of"], r["subject_entity_id"], r["excluded_from_topic"], r["reason_code"])
             latest_by_key[key] = r
         rows = [r for r in latest_by_key.values() if r["exclusion_status"] == "active"]
 
-    out = []
+    out: list[dict[str, Any]] = []
     for r in rows:
         if as_of is not None and r["as_of"] != as_of:
             continue
@@ -254,7 +257,13 @@ def query_exclusions_verified(
     return out
 
 
-def query_budget_audits_verified(db_path, anchors_path, *, decision_cutoff=None, limit: int = 100) -> list[dict]:
+def query_budget_audits_verified(
+    db_path: str | Path,
+    anchors_path: str | Path | None,
+    *,
+    decision_cutoff: Any = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
     cutoff_iso = _validated_cutoff_iso(decision_cutoff) if decision_cutoff is not None else None
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("limit must be int in 1..1000")
@@ -264,7 +273,7 @@ def query_budget_audits_verified(db_path, anchors_path, *, decision_cutoff=None,
         except sqlite3.Error as exc:
             raise EventIntegrityError("VERIFIED_AUDIT_QUERY_FAILED") from exc
 
-    out = []
+    out: list[dict[str, Any]] = []
     for r in rows:
         if cutoff_iso is not None and r["decision_cutoff"] > cutoff_iso:
             continue

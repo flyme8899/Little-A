@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -28,14 +29,21 @@ from app.services.event_attribution import (
     NewsHubEventAdapter,
     ProLiteEventAdapter,
     build_budget_audit,
+    compute_audit_row_hash,
     compute_chain_hash,
     compute_raw_hash,
     connect_db,
     load_external_anchors,
     query_budget_audits_verified,
     query_exclusions_verified,
+    validate_safe_regular_file,
     verify_integrity,
     write_external_anchors_file,
+)
+from app.services.event_attribution.schema import (
+    BUDGET_JSON_DICT_FIELDS,
+    BUDGET_JSON_LIST_FIELDS,
+    canonical_json_bytes,
 )
 
 CUTOFF_28 = "2026-12-28T18:00:00+08:00"
@@ -475,20 +483,34 @@ def test_anchors_missing_corrupt_or_each_key_tampered_blocks_all_adapters(tmp_pa
         ProLiteEventAdapter(db, broken).query(decision_cutoff=CUTOFF_31)
 
     base_doc = json.loads(anc.read_text(encoding="utf-8"))
-    # 逐一篡改 4 个核心键 + 别名 links_sha / exclusions_sha
+    assert "run_budget_audit_canonical_sha256" in base_doc
+    all_anchor_keys = (
+        "latest_chain_sequence",
+        "latest_chain_hash",
+        "event_entity_links_canonical_sha256",
+        "event_exclusions_canonical_sha256",
+        "run_budget_audit_canonical_sha256",
+    )
     tamper_variants = []
-    for key in ("latest_chain_sequence", "latest_chain_hash", "event_entity_links_canonical_sha256", "event_exclusions_canonical_sha256"):
+    for key in all_anchor_keys:
         d = dict(base_doc)
         d[key] = (int(d[key]) + 1) if key == "latest_chain_sequence" else "0" * 64
         tamper_variants.append(d)
-    d_links = dict(base_doc, links_sha="2" * 64)
-    d_ex = dict(base_doc, exclusions_sha="3" * 64)
-    tamper_variants.extend([d_links, d_ex])
-    # 缺每个必填键（4 种）
-    for key in ("latest_chain_sequence", "latest_chain_hash", "event_entity_links_canonical_sha256", "event_exclusions_canonical_sha256"):
+    tamper_variants.extend([
+        dict(base_doc, links_sha="2" * 64),
+        dict(base_doc, exclusions_sha="3" * 64),
+        dict(base_doc, audit_sha="4" * 64),
+    ])
+    for key in all_anchor_keys:
         d = dict(base_doc)
         d.pop(key)
         tamper_variants.append(d)
+    # 别名单独提供且值正确时合法（验证兼容合理别名，仅冲突同现拒收）
+    d_alias = dict(base_doc)
+    d_alias["audit_sha"] = d_alias.pop("run_budget_audit_canonical_sha256")
+    alias_p = tmp_path / "alias_ok.json"
+    alias_p.write_text(json.dumps(d_alias), encoding="utf-8")
+    assert ProLiteEventAdapter(db, alias_p).query(decision_cutoff=CUTOFF_31)
 
     for i, doc in enumerate(tamper_variants):
         p = tmp_path / f"tamper_{i}.json"
@@ -638,6 +660,7 @@ def test_api_main_app_registration_get_only(monkeypatch):
     }
     for r in routes:
         assert set(r.methods) == {"GET"}
+        assert isinstance(r, ea_api._OffGateFirstAPIRoute)
     src = Path(ea_api.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
     http_decorator_methods = {
@@ -743,7 +766,7 @@ def test_api_on_path_traversal_missing_symlink_and_503_integrity(monkeypatch, tm
         assert r.status_code == 503
         _assert_no_leak(r)
 
-    # 符号链接逃逸拒收（monkeypatch is_symlink 跨平台稳定模拟，避免 Windows 符号链接权限依赖）
+    # 文件自身符号链接逃逸拒收（monkeypatch is_symlink 跨平台稳定模拟）
     real_is_symlink = Path.is_symlink
     monkeypatch.setattr(Path, "is_symlink", lambda self: self == anc or real_is_symlink(self))
     c_link = _client(monkeypatch, enabled=True, db=db, anc=anc)
@@ -829,47 +852,340 @@ def test_no_local_abs_path_literals_and_no_d_drive_strings_in_new_code():
         assert ("/" + "home" + "/") not in txt
 
 
-def test_quant_zero_pollution_ast_isolation_guard():
-    quant_tokens = ("backtest", "screener", "factor", "strategy", "matrix.py", "pipeline.py", "engine.py")
+# ===== R2 可复用量化零污染 AST 守卫与 P2-1 / P3-1 / P3-2 专项回归 =====
+
+def _static_str_text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_str_text(node.left)
+        right = _static_str_text(node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                inner = _static_str_text(v.value)
+                parts.append(inner if inner is not None else "")
+        return "".join(parts)
+    return None
+
+
+def scan_source_for_event_attribution_violations(source: str, rel_path: str) -> list[str]:
+    """纯 AST 扫描对 event_attribution 副基座的导入/动态导入/字符串与 f-string 引用（返回违规清单）。"""
+    tree = ast.parse(source)
+    hits: set[str] = set()
+
+    def add(node: ast.AST, kind: str) -> None:
+        hits.add(f"{rel_path}:{getattr(node, 'lineno', 0)}:{kind}")
+
+    def is_dyn_import_call(node: ast.Call) -> bool:
+        f = node.func
+        if isinstance(f, ast.Name) and f.id in ("__import__", "import_module"):
+            return True
+        return isinstance(f, ast.Attribute) and f.attr in ("__import__", "import_module")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if "event_attribution" in alias.name:
+                    add(node, f"import:{alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                joined = f"{mod}.{alias.name}"
+                if "event_attribution" in mod or "event_attribution" in alias.name or "event_attribution" in joined:
+                    add(node, f"importfrom(level={node.level}):{joined}")
+        elif isinstance(node, ast.Call) and is_dyn_import_call(node):
+            for arg in [*node.args, *[kw.value for kw in node.keywords]]:
+                txt = _static_str_text(arg)
+                if txt is not None and "event_attribution" in txt:
+                    add(node, f"dyn_import:{txt}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "event_attribution" in node.value or "_attribution.sqlite" in node.value:
+                add(node, "str_constant")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            txt = _static_str_text(node)
+            if txt is not None and ("event_attribution" in txt or "_attribution.sqlite" in txt):
+                add(node, "str_binop_concat")
+        elif isinstance(node, ast.JoinedStr):
+            joined = _static_str_text(node) or ""
+            raw_seg = "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+            if any(
+                ("event_attribution" in s or "_attribution.sqlite" in s)
+                for s in (joined, raw_seg)
+            ):
+                add(node, "joined_str")
+    return sorted(hits)
+
+
+_BACKEN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _scan_repo_trees_for_violations() -> int:
+    app_dir = _BACKEN_ROOT / "app"
+    scripts_dir = _BACKEN_ROOT / "scripts"
+    assert app_dir.is_dir() and scripts_dir.is_dir()
     scanned = 0
-    for p in APP_ROOT.rglob("*.py"):
-        rel = p.relative_to(APP_ROOT)
-        parts = rel.parts
-        if parts[0] == "services" and len(parts) > 1 and parts[1] == "event_attribution":
-            continue
-        if rel.as_posix() == "api/event_attribution.py":
-            continue
-        is_quant = any(tok in p.name for tok in quant_tokens) or any(
-            t in parts[:-1] for t in ("backtest", "strategy", "factors", "screener")
+    for base in (app_dir, scripts_dir):
+        for p in sorted(base.rglob("*.py")):
+            rel = p.relative_to(_BACKEN_ROOT).as_posix()
+            if (
+                rel.startswith("app/services/event_attribution/")
+                or rel in ("app/api/event_attribution.py", "app/main.py", "app/config.py")
+            ):
+                continue
+            v = scan_source_for_event_attribution_violations(p.read_text(encoding="utf-8"), rel)
+            assert v == [], f"非白名单模块命中副基座引用: {v[:3]}"
+            scanned += 1
+    return scanned
+
+
+def test_quant_zero_pollution_ast_isolation_guard():
+    scanned = _scan_repo_trees_for_violations()
+    assert scanned >= 400  # 防止扫描范围意外为空导致假绿
+
+
+def test_quant_zero_pollution_ast_guard_catches_all_bypass_patterns():
+    # Grok 列出的全部 8 种绕过写法 + 额外纯字符串拼接与 _attribution.sqlite 变体
+    bypass_sources = [
+        "from app.services import event_attribution\n",
+        "from app.services import event_attribution as quiet\n",
+        "from ..services import event_attribution\n",
+        "import importlib\nimportlib.import_module('app.services.event_attribution')\n",
+        "import importlib\nimportlib.import_module('app.services.' + 'event_' + 'attribution')\n",
+        "__import__('app.services.event_attribution')\n",
+        "s = f\"{root}/event_attribution/data\"\n",
+        "s = f\"{prefix}_attribution.sqlite\"\n",
+        "s = 'event_' + 'attribution'\n",
+        "import app.services.event_attribution as m\n",
+        "from app.services.event_attribution import store\n",
+        "s = 'data/_attribution.sqlite'\n",
+    ]
+    for i, src in enumerate(bypass_sources):
+        out = scan_source_for_event_attribution_violations(src, f"quant/module_{i}.py")
+        assert out, f"第 {i} 种绕过写法未被检出: {src.strip()}"
+    # 负对照：正常无关代码不误伤（blast-radius 行为测试原则）
+    clean = "import math\nfrom app.services import market_recap\nname = 'ordinary_module'\n"
+    assert scan_source_for_event_attribution_violations(clean, "quant/clean.py") == []
+
+
+def _raw_audit_row_values(row: dict) -> dict:
+    vals = dict(row)
+    for k in BUDGET_JSON_LIST_FIELDS + BUDGET_JSON_DICT_FIELDS:
+        vals[k] = canonical_json_bytes(row[k]).decode("utf-8")
+    for k in ("fallback_to_v22a", "tier0_holdings_included"):
+        vals[k] = int(row[k])
+    vals["audit_row_hash"] = compute_audit_row_hash(row)
+    return vals
+
+
+def _assert_audit_integrity_broken_everywhere(db: Path, anc: Path, tmp_path: Path) -> None:
+    with connect_db(db, readonly=True) as conn:
+        anchors_doc = load_external_anchors(anc)
+        assert verify_integrity(conn, anchors_doc, raise_on_error=False) is False
+        with pytest.raises(EventIntegrityError):
+            verify_integrity(conn, anchors_doc)
+
+    for cls in (ProLiteEventAdapter, NewsHubEventAdapter, MonitorEvidenceAdapter):
+        with pytest.raises(EventIntegrityError):
+            cls(db, anc).query(decision_cutoff=CUTOFF_31)
+        with pytest.raises(EventIntegrityError):
+            query_exclusions_verified(db, anc, decision_cutoff=CUTOFF_31)
+        with pytest.raises(EventIntegrityError):
+            query_budget_audits_verified(db, anc)
+
+    # HTTP 4 端点全 503
+    from app.config import settings
+
+    old_vals = (
+        settings.event_attribution_v1_enabled,
+        settings.event_attribution_db_path,
+        settings.event_attribution_anchors_path,
+    )
+    try:
+        settings.event_attribution_v1_enabled = True
+        settings.event_attribution_db_path = str(db)
+        settings.event_attribution_anchors_path = str(anc)
+        app = FastAPI()
+        app.include_router(ea_api.router)
+        client = TestClient(app)
+        for url, params in (
+            ("/api/event-attribution/health", {}),
+            ("/api/event-attribution/events", {"decision_cutoff": CUTOFF_31}),
+            ("/api/event-attribution/exclusions", {"decision_cutoff": CUTOFF_31}),
+            ("/api/event-attribution/audit", {}),
+        ):
+            r = client.get(url, params=params)
+            assert r.status_code == 503, (url, r.status_code, r.text)
+            assert r.json() == {"detail": "event_attribution_integrity_unavailable"}
+            _assert_no_leak(r)
+    finally:
+        (
+            settings.event_attribution_v1_enabled,
+            settings.event_attribution_db_path,
+            settings.event_attribution_anchors_path,
+        ) = old_vals
+
+
+def test_p2_1_forged_budget_audit_insert_rejected_by_5th_anchor(tmp_path):
+    db, anc = build_bundle_db(tmp_path, "forge.sqlite")
+    forged = build_budget_audit(run_id="run-forged", wall_time_ms=123)
+    vals = _raw_audit_row_values(forged)
+    cols = list(vals.keys())
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            f"INSERT INTO run_budget_audit ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            tuple(vals[c] for c in cols),
         )
-        if not is_quant:
-            continue
-        scanned += 1
-        tree = ast.parse(p.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all("event_attribution" not in alias.name for alias in node.names), str(p)
-            elif isinstance(node, ast.ImportFrom):
-                assert not (node.module and "event_attribution" in node.module), str(p)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert "event_attribution.sqlite" not in node.value, str(p)
-    assert scanned >= 10  # 防止扫描范围意外为空导致假绿
+        conn.commit()
+    finally:
+        conn.close()
+    # 原始插入已落库（2 行），但库外第 5 锚点未同步 -> 必须全链路拦截
+    ro = sqlite3.connect(db)
+    try:
+        assert ro.execute("SELECT COUNT(*) FROM run_budget_audit WHERE run_id='run-forged'").fetchone()[0] == 1
+    finally:
+        ro.close()
+    _assert_audit_integrity_broken_everywhere(db, anc, tmp_path)
 
 
-def test_quant_modules_import_0_event_attribution_repo_wide_except_allowlist():
-    # 更严格：除服务包/API/config/main/本测试外，全 backend/app 0 处 import event_attribution 模块
-    allow_rel = {
-        "main.py",
-        "config.py",
-        "api/event_attribution.py",
+def test_p2_1_deleted_budget_audit_rows_rejected_by_5th_anchor(tmp_path):
+    db, anc = build_bundle_db(tmp_path, "wipe_audit.sqlite")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DROP TRIGGER trg_run_budget_audit_no_delete")
+        conn.execute("DELETE FROM run_budget_audit")
+        conn.commit()
+    finally:
+        conn.close()
+    # 事件链本身仍完好（prove 仅靠事件链验不出审计表清空，必须第 5 锚点拦截）
+    with EventAttributionStore(db, readonly=True) as s:
+        assert s.verify_chain() is True
+        assert s.conn.execute("SELECT COUNT(*) FROM run_budget_audit").fetchone()[0] == 0
+    _assert_audit_integrity_broken_everywhere(db, anc, tmp_path)
+
+
+def test_p3_1_parent_directory_symlink_escape_rejected_by_service_and_http(monkeypatch, tmp_path):
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    db_real, anc_real = build_bundle_db(real_dir, "inside.sqlite")
+    link_dir = tmp_path / "linkdir"
+
+    used_real_link = True
+    try:
+        os.symlink(str(real_dir), str(link_dir), target_is_directory=True)
+    except OSError:
+        used_real_link = False
+
+    if not used_real_link:
+        real_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self == link_dir or link_dir in self.parents:
+                return True
+            return real_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+    db_via = link_dir / db_real.name
+    anc_via = link_dir / anc_real.name
+
+    for bad_p in (db_via, anc_via):
+        with pytest.raises(EventIntegrityError):
+            validate_safe_regular_file(bad_p)
+    # 正常父目录非符号链接的真实路径不误杀
+    assert validate_safe_regular_file(db_real).is_file()
+
+    for cls in (ProLiteEventAdapter, NewsHubEventAdapter, MonitorEvidenceAdapter):
+        with pytest.raises(EventIntegrityError):
+            cls(db_via, anc_real).query(decision_cutoff=CUTOFF_31)
+        with pytest.raises(EventIntegrityError):
+            cls(db_real, anc_via).query(decision_cutoff=CUTOFF_31)
+
+    # HTTP 两端父目录符号链接分别注入 db_path / anchors_path 均 503 0 路径泄露
+    for cfg_db, cfg_anc in ((db_via, anc_real), (db_real, anc_via)):
+        client = _client(monkeypatch, enabled=True, db=cfg_db, anc=cfg_anc)
+        for url, params in (
+            ("/api/event-attribution/health", {}),
+            ("/api/event-attribution/events", {"decision_cutoff": CUTOFF_31}),
+            ("/api/event-attribution/exclusions", {"decision_cutoff": CUTOFF_31}),
+            ("/api/event-attribution/audit", {}),
+        ):
+            r = client.get(url, params=params)
+            assert r.status_code == 503, (url, r.status_code)
+            assert r.json() == {"detail": "event_attribution_integrity_unavailable"}
+            _assert_no_leak(r)
+
+
+def test_p3_2_openapi_schema_frozen_and_full_type_annotations_and_off_on_behavior(monkeypatch, tmp_path):
+    app = FastAPI()
+    app.include_router(ea_api.router)
+    spec = app.openapi()
+
+    model_names = {
+        "/api/event-attribution/health": "EventAttributionHealthResponse",
+        "/api/event-attribution/events": "EventAttributionEventsResponse",
+        "/api/event-attribution/exclusions": "EventAttributionExclusionsResponse",
+        "/api/event-attribution/audit": "EventAttributionAuditResponse",
     }
-    for p in APP_ROOT.rglob("*.py"):
-        rel = p.relative_to(APP_ROOT).as_posix()
-        if rel in allow_rel or rel.startswith("services/event_attribution/"):
-            continue
-        tree = ast.parse(p.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all("event_attribution" not in a.name for a in node.names), rel
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert "event_attribution" not in node.module, rel
+    for path, mname in model_names.items():
+        item = spec["paths"][path]
+        assert list(item.keys()) == ["get"]
+        ref = item["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        assert ref == f"#/components/schemas/{mname}"
+        assert mname in spec["components"]["schemas"]
+
+    def pschema(path: str, name: str) -> dict:
+        params = spec["paths"][path]["get"].get("parameters", [])
+        return next(p["schema"] for p in params if p["name"] == name)
+
+    for path in ("/api/event-attribution/events", "/api/event-attribution/exclusions"):
+        assert pschema(path, "decision_cutoff")["type"] == "string"
+        lim = pschema(path, "limit")
+        assert lim["type"] == "integer" and lim["minimum"] == 1 and lim["maximum"] == 500
+    assert pschema("/api/event-attribution/events", "include_ambiguous")["type"] == "boolean"
+    assert pschema("/api/event-attribution/exclusions", "include_revoked")["type"] == "boolean"
+    lim_a = pschema("/api/event-attribution/audit", "limit")
+    assert lim_a["type"] == "integer" and lim_a["minimum"] == 1 and lim_a["maximum"] == 500
+
+    # 实测：OFF 态即使缺 decision_cutoff / limit 非整数 / bool 非法也严格 404；ON 态同参数严格 422
+    off_c = _client(monkeypatch, enabled=False)
+    assert off_c.get("/api/event-attribution/events").status_code == 404
+    assert off_c.get("/api/event-attribution/events", params={"limit": "abc", "include_ambiguous": "bad"}).status_code == 404
+
+    db, anc = build_bundle_db(tmp_path, "p32.sqlite")
+    on_c = _client(monkeypatch, enabled=True, db=db, anc=anc)
+    for params in (
+        {},
+        {"decision_cutoff": CUTOFF_31, "limit": "abc"},
+        {"decision_cutoff": CUTOFF_31, "limit": "0"},
+        {"decision_cutoff": CUTOFF_31, "limit": "501"},
+        {"decision_cutoff": CUTOFF_31, "include_ambiguous": "bad"},
+        {"decision_cutoff": "no-timezone"},
+    ):
+        assert on_c.get("/api/event-attribution/events", params=params).status_code == 422, params
+    ok = on_c.get("/api/event-attribution/events", params={"decision_cutoff": CUTOFF_31, "limit": "5"})
+    assert ok.status_code == 200 and ok.json()["count"] <= 5
+
+    # 全量类型标注 AST 核验：api 与 adapters 所有函数（含嵌套函数）参数与返回值均有注解
+    for src_file in (Path(ea_api.__file__), APP_ROOT / "services" / "event_attribution" / "adapters.py"):
+        tree = ast.parse(src_file.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert fn.returns is not None, f"{src_file.name}:{fn.name} 缺返回类型注解"
+                all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+                for a in all_args:
+                    if a.arg not in ("self", "cls"):
+                        assert a.annotation is not None, f"{src_file.name}:{fn.name} 参数 {a.arg} 缺类型注解"
+
+
+def test_no_unrelated_files_added_in_pr_package_scope():
+    svc_dir = APP_ROOT / "services" / "event_attribution"
+    names = sorted(p.name for p in svc_dir.iterdir() if p.is_file())
+    assert names == ["__init__.py", "adapters.py", "schema.py", "store.py"]
