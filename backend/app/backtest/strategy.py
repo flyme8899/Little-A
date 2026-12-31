@@ -684,6 +684,11 @@ class StrategyBacktestConfig:
     commission_pct: float | None = 0.00025
     stamp_tax_pct: float | None = 0.0005
     slippage_bps: float = 5.0
+    # 滑点模型: 默认 percent = 既有口径 (slippage_bps 折入成本率, 0 漂移);
+    # 可选 bps / ticks / rounded, 按不利方向改写执行价。
+    slippage_model: Literal["percent", "bps", "ticks", "rounded"] = "percent"
+    slippage_ticks: float = 0.0
+    tick_size: float | None = None
     max_positions: int = 10
     max_exposure_pct: float = 1.0
     initial_capital: float = 1_000_000.0
@@ -1530,6 +1535,9 @@ class StrategyBacktestService:
             commission_pct=config.commission_pct,
             stamp_tax_pct=config.stamp_tax_pct,
             slippage_bps=config.slippage_bps,
+            slippage_model=config.slippage_model,
+            slippage_ticks=config.slippage_ticks,
+            tick_size=config.tick_size,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
             trailing_stop_pct=trailing_stop,
@@ -2174,6 +2182,9 @@ class StrategyBacktestService:
             commission_pct=config.commission_pct,
             stamp_tax_pct=config.stamp_tax_pct,
             slippage_bps=config.slippage_bps,
+            slippage_model=config.slippage_model,
+            slippage_ticks=config.slippage_ticks,
+            tick_size=config.tick_size,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
             trailing_stop_pct=trailing_stop,
@@ -2900,6 +2911,9 @@ class StrategyBacktestService:
             "commission_pct": c.commission_pct,
             "stamp_tax_pct": c.stamp_tax_pct,
             "slippage_bps": c.slippage_bps,
+            "slippage_model": c.slippage_model,
+            "slippage_ticks": c.slippage_ticks,
+            "tick_size": c.tick_size,
             "max_positions": c.max_positions,
             "max_exposure_pct": c.max_exposure_pct,
             "initial_capital": c.initial_capital,
