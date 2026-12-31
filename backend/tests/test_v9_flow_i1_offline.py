@@ -1,16 +1,11 @@
-"""V9 I-1 离线合成闭环与故障注入测试（默认 OFF、跨日版本、五元关联链、四分失效态、日历幂等）。
+"""V9 I-1 R2 离线合成闭环：六组最小对照 + 反例 + 并发探针（零外网依赖）。
 
-预期独立于被测实现，直接从任务书契约推导：
-- OFF 时全部 /api/v9-flow/* 返回 enabled=false/status=disabled 且 0 建库；
-- 同一合成名单 000001.SZ / 600519.SH 跨 D0=2026-09-10 → D1=2026-09-11 → D2=2026-09-14；
-- 同股多计划冲突、改版后旧事件迟到、7天/5000条裁剪四分态、交易日历幂等沿用；
-- 告警裁剪/改版绝不冒用新证据，回读冻结摘要仍可读。
+预期独立于被测实现，直接从 33 契约核定意见与 Grok R1 清单推导。
 """
 from __future__ import annotations
 
 import json
 import math
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -23,27 +18,27 @@ from fastapi.testclient import TestClient
 from app.api import v9_flow
 from app.config import settings
 from app.market_time import CN_TZ
-from app.services import alert_store
-from app.services.v9_flow_evidence import resolve_evidence_ref
-from app.services.v9_watch_plan_store import ConflictError, WatchPlanStore, db_path
-from app.strategy.evidence_snapshot import EVIDENCE_SCHEMA_VERSION
+from app.services import alert_store, market_recap_reports
+from app.services import v9_watch_plan_store as wp
+from app.services.v9_watch_plan_store import RESOLUTION_STATUSES, db_path
+from app.strategy.evidence_snapshot import EVIDENCE_SCHEMA_VERSION, rule_version
 
 
-def _previous_weekdays(base: date, count: int) -> list[date]:
-    days: list[date] = []
-    cur = base
-    while len(days) < count:
-        cur -= timedelta(days=1)
-        if cur.weekday() < 5:
-            days.append(cur)
-    return sorted(days)
+def _weekday_after(d: date, direction: int = 1) -> date:
+    cur = d + timedelta(days=direction)
+    while cur.weekday() >= 5:
+        cur += timedelta(days=direction)
+    return cur
 
 
-# 合成交易日按“当前日期前 3/2/1 个工作日”动态锚定，保证落在 7 天告警保留窗口内
-_BASE_DATES = _previous_weekdays(datetime.now(CN_TZ).date(), 3)
-D0, D1, D2 = _BASE_DATES[0].isoformat(), _BASE_DATES[1].isoformat(), _BASE_DATES[2].isoformat()
+TODAY = datetime.now(CN_TZ).date()
+D1 = TODAY.isoformat()
+D0 = _weekday_after(TODAY, -1).isoformat()
+D2 = _weekday_after(TODAY, 1).isoformat()
+OLD_DAY = (TODAY - timedelta(days=10)).isoformat()
+
 SYMBOLS = [
-    {"symbol": "000001.SZ", "read_only_note": "只读观察", "frozen_context": {"as_of": "2026-09-10T09:30:00+08:00"}},
+    {"symbol": "000001.SZ", "read_only_note": "只读观察", "frozen_context": {"as_of": D0}},
     {"symbol": "600519.SH", "read_only_note": "同股多计划可并存", "frozen_context": {"strategy": "synthetic"}},
 ]
 RULE_V1 = {
@@ -59,6 +54,27 @@ RULE_V1 = {
 }
 RULE_V2 = {**RULE_V1, "cooldown_seconds": 600}
 
+_CLOCK: dict[str, int] = {"ms": 0}
+
+
+def _at(date_str: str, hour: int, minute: int = 0) -> int:
+    return int(datetime.fromisoformat(f"{date_str}T{hour:02d}:{minute:02d}:00+08:00").timestamp() * 1000)
+
+
+def _clock(ms: int) -> None:
+    _CLOCK["ms"] = int(ms)
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime():
+    wp.set_clock_ms(lambda: _CLOCK["ms"])
+    v9_flow.close_runtime()
+    v9_flow.set_trading_calendar()
+    yield
+    wp.set_clock_ms(None)
+    v9_flow.close_runtime()
+    v9_flow.set_trading_calendar()
+
 
 def _client(tmp_path: Path) -> TestClient:
     v9_flow.close_runtime()
@@ -68,23 +84,21 @@ def _client(tmp_path: Path) -> TestClient:
     return TestClient(app)
 
 
-def _enabled(monkeypatch, value: bool = True) -> None:
-    monkeypatch.setattr(settings, "v9_watch_plan_enabled", value)
-    v9_flow.close_runtime()
-    v9_flow.set_trading_calendar()
+def _enable(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "v9_watch_plan_enabled", True)
 
 
 def _plan_body(date_str: str, plan_id: str = "plan_A", **kwargs) -> dict:
     return {
         "plan_id": plan_id,
         "effective_trade_date": date_str,
-        "source_as_of": "2026-09-10T09:30:00+08:00",
-        "source_page": "stock_picker",
+        "source_as_of": D0,
+        "source_page": "stock-picker",
         "source_strategy": "synthetic_strategy",
-        "source_snapshot_hash": "sha256:synthetic",
-        "share_asof_mode": "as_of",
+        "source_snapshot_hash": "sig_339",
+        "share_asof_mode": None,
         "symbols": SYMBOLS,
-        "frozen_context": {"as_of": "2026-09-10T09:30:00+08:00", "signature": "sig_1"},
+        "frozen_context": {"as_of": D0, "signature": "sig_1"},
         **kwargs,
     }
 
@@ -109,23 +123,17 @@ def _alert(uid: str, ts: int, rv: str, *, rule_id: str = "rule_v9_i1", symbol: s
     }
 
 
-def _ref(alert: dict, frozen_summary: dict | None = None, **kwargs) -> dict:
-    return {
-        "uid": alert["uid"],
+def _ref(alert: dict, **kwargs) -> dict:
+    base = {
+        "uid": alert.get("uid"),
         "event_time": alert["ts"],
-        "rule_version": alert["rule_version"],
-        "rule_id": alert["rule_id"],
-        "symbol": alert["symbol"],
+        "rule_version": alert.get("rule_version") or "unknown",
+        "rule_id": alert.get("rule_id"),
+        "symbol": alert.get("symbol"),
         "link_origin": "manual_reference",
-        "frozen_summary": frozen_summary or {
-            "symbol": alert["symbol"],
-            "event_time": alert["ts"],
-            "rule_version": alert["rule_version"],
-            "message": alert["message"],
-            "validation_status": alert["validation_status"],
-        },
-        **kwargs,
     }
+    base.update(kwargs)
+    return base
 
 
 def _write_alerts(tmp_path: Path, alerts: list[dict]) -> None:
@@ -151,371 +159,524 @@ def _assert_json_finite(obj) -> None:
     walk(obj)
 
 
-def _ts_for(date_str: str, hour: int = 10) -> int:
-    return int(datetime.fromisoformat(f"{date_str}T{hour:02d}:30:00+08:00").timestamp() * 1000)
+def _persist_reports(monkeypatch, tmp_path: Path, ids: list[str], report_date: str) -> None:
+    """在主仓复盘报告持久化存储中真实写入报告（只读校验路径同款）。"""
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    for rid in ids:
+        market_recap_reports.save_report(
+            {"id": rid, "as_of": report_date, "content": f"# 合成复盘 {rid}", "summary": "synthetic"}
+        )
 
 
-def test_off_default_zero_side_effect(tmp_path: Path, monkeypatch):
-    _enabled(monkeypatch, False)
+# ── 组 1：选股上下文与 share_asof_mode 白名单 / 同签名不同标的不可互换 ────────
+
+def test_group1_picker_context_whitelist_and_same_signature_isolation(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    client = _client(tmp_path)
+    _clock(_at(D1, 8))
+
+    # 同一 source_snapshot_hash（签名），不同标的集合 → 各自独立保存、互不覆盖
+    sym_a = [{"symbol": "000001.SZ", "read_only_note": "A", "frozen_context": {"as_of": D0}}]
+    sym_b = [{"symbol": "600519.SH", "read_only_note": "B", "frozen_context": {"as_of": D0}}]
+    r1 = client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_A", symbols=sym_a))
+    r2 = client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_B", symbols=sym_b))
+    assert r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text)
+    pa, pb = r1.json()["plan"], r2.json()["plan"]
+    assert pa["source_snapshot_hash"] == pb["source_snapshot_hash"] == "sig_339"
+    assert pa["symbols"] != pb["symbols"]
+    assert [s["symbol"] for s in pa["symbols"]] == ["000001.SZ"]
+    assert [s["symbol"] for s in pb["symbols"]] == ["600519.SH"]
+    assert pa["share_asof_mode"] is None and pb["share_asof_mode"] is None, "空值必须存 null"
+
+    # 同一签名下的标的不可互换：plan_A 不含 600519.SH
+    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
+    alert_b = _alert("uid_sym_interchange", _at(D1, 9), rule_version(RULE_V1), symbol="600519.SH")
+    _write_alerts(tmp_path, [alert_b])
+    crossed = client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(alert_b, plan_id="plan_A", plan_version=1),
+    ).json()["resolution"]
+    assert crossed["link_status"] == "UNVERIFIED_LINK", crossed
+    assert crossed["link_reason"] == "bound_plan_version_not_effective_for_event"
+    assert crossed["resolution_status"] == "RESOLVED"
+
+    # share_asof_mode 白名单：null / display_compat / strict_pit 合法；as_of 等非法 422
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_M", share_asof_mode="display_compat")
+    ).json()["plan"]["share_asof_mode"] == "display_compat"
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_N", share_asof_mode="strict_pit")
+    ).json()["plan"]["share_asof_mode"] == "strict_pit"
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_X", share_asof_mode="as_of")
+    ).status_code == 422
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_Y", share_asof_mode="auto")
+    ).status_code == 422
+    # 旧别名 stock_picker -> stock-picker
+    alias = client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_Z", source_page="stock_picker")
+    )
+    assert alias.status_code == 200 and alias.json()["plan"]["source_page"] == "stock-picker"
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_W", source_page="other_page")
+    ).status_code == 422
+    _assert_json_finite(alias.json())
+
+
+# ── 组 2：作用域生效 + 日内改版精确边界（切换前/边界/切换后/迟到） ───────────
+
+def test_group2_scope_and_same_day_boundary(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    client = _client(tmp_path)
+    rv1 = rule_version(RULE_V1)
+    t10, t11 = _at(D1, 10), _at(D1, 11)
+
+    # plan_A D1 v1 在 10:00 确认
+    _clock(t10)
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_A")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
+    # plan_A D1 v2 在 11:00 确认（同日改版 → v1 superseded 且持久化 superseded_at_cst）
+    _clock(t11)
+    assert client.post(
+        "/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_A", source_snapshot_hash="sig_v2")
+    ).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_A/versions/2/confirm").status_code == 200
+    # 提前确认 D2 v3：绝不得失效 D1 的 v2
+    _clock(_at(D2, 9))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D2, plan_id="plan_A")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_A/versions/3/confirm").status_code == 200
+
+    versions = {v["plan_version"]: v for v in client.get("/api/v9-flow/plans/plan_A").json()["versions"]}
+    assert versions[1]["status"] == "superseded" and versions[1]["superseded_at_cst"]
+    assert versions[1]["superseded_at_ms"] == t11
+    assert versions[2]["status"] == "confirmed"
+    assert versions[3]["status"] == "confirmed"
+    assert {p["plan_version"] for p in client.get("/api/v9-flow/active", params={"trade_date": D1}).json()["active_plans"]} == {2}
+    assert {p["plan_version"] for p in client.get("/api/v9-flow/active", params={"trade_date": D2}).json()["active_plans"]} == {3}
+
+    # 四种事件时刻：切换前 09:30 / 边界精确 10:00 / 切换时刻 11:00 / 切换后 13:00
+    e_before = _alert("uid_before", _at(D1, 9, 30), rv1)
+    e_boundary = _alert("uid_boundary", t10, rv1)
+    e_switch = _alert("uid_switch", t11, rv1)
+    e_after = _alert("uid_after", _at(D1, 13), rv1)
+    _write_alerts(tmp_path, [e_before, e_boundary, e_switch, e_after])
+
+    def resolve(alert, **kw):
+        return client.post("/api/v9-flow/evidence/resolve", json=_ref(alert, **kw)).json()["resolution"]
+
+    # 切换前：两版都未生效 → UNVERIFIED（不是静默归因，也不冒充生效）
+    before = resolve(e_before, plan_id="plan_A", plan_version=1)
+    assert before["link_status"] == "UNVERIFIED_LINK" and before["resolution_status"] == "RESOLVED"
+
+    # 边界精确时刻 10:00：v1 生效（confirmed_at <= t）
+    b1 = resolve(e_boundary, plan_id="plan_A", plan_version=1)
+    assert b1["link_status"] == "VERIFIED_LINK" and b1["resolution_status"] == "RESOLVED"
+    assert b1["candidate_plans"][0]["plan_version"] == 1
+    b2 = resolve(e_boundary, plan_id="plan_A", plan_version=2)
+    assert b2["link_status"] == "UNVERIFIED_LINK"
+
+    # 切换时刻 11:00：v2 生效、v1 已过 superseded_at → v1 不再有效
+    s1 = resolve(e_switch, plan_id="plan_A", plan_version=1)
+    assert s1["link_status"] == "UNVERIFIED_LINK"
+    s2 = resolve(e_switch, plan_id="plan_A", plan_version=2)
+    assert s2["link_status"] == "VERIFIED_LINK"
+    assert [c["plan_version"] for c in s2["candidate_plans"]] == [2]
+
+    # 切换后 13:00：仍归属 v2；迟到事件 09:30 不归因当前最新 v2/v3
+    after = resolve(e_after, plan_id="plan_A", plan_version=2)
+    assert after["link_status"] == "VERIFIED_LINK"
+    late_bad = resolve(e_before, plan_id="plan_A", plan_version=2)
+    assert late_bad["link_status"] == "UNVERIFIED_LINK"
+    # 事后确认禁止作为先前事件触发源：v1 确认于 10:00，09:30 事件绑定 v1 不 VERIFIED（见 before）
+    assert before["link_status"] == "UNVERIFIED_LINK"
+
+    # 同股双计划：plan_B D1 13:30 确认；14:00 事件无绑定 → UNVERIFIED 且列候选
+    _clock(_at(D1, 13, 30))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_B")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_B/versions/1/confirm").status_code == 200
+    e_two = _alert("uid_two_plans", _at(D1, 14), rv1)
+    _write_alerts(tmp_path, [e_two])
+    unbound = resolve(e_two)
+    assert unbound["resolution_status"] == "RESOLVED"
+    assert unbound["link_status"] == "UNVERIFIED_LINK"
+    assert unbound["link_reason"] == "ambiguous_plan_candidates"
+    assert {c["plan_id"] for c in unbound["candidate_plans"]} == {"plan_A", "plan_B"}
+    bound = resolve(e_two, plan_id="plan_B", plan_version=1)
+    assert bound["link_status"] == "VERIFIED_LINK"
+
+    # 拒绝前端伪造 auto_triggered_verified 422
+    assert client.post(
+        "/api/v9-flow/evidence/resolve",
+        json=_ref(e_two, plan_id="plan_B", plan_version=1, link_origin="auto_triggered_verified"),
+    ).status_code == 422
+
+
+def test_group2_reverse_confirm_and_duplicate_confirm(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    client = _client(tmp_path)
+    _clock(_at(D1, 10))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_R")).status_code == 200
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_R")).status_code == 200
+    # 先确认 v2，再试图确认 v1 → 409（拒绝旧版本反向覆盖同日更高已确认版）
+    assert client.post("/api/v9-flow/plans/plan_R/versions/2/confirm").status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_R/versions/1/confirm").status_code == 409
+    # 重复确认 → 409
+    assert client.post("/api/v9-flow/plans/plan_R/versions/2/confirm").status_code == 409
+    # 草稿不影响已确认版本
+    assert {p["plan_version"] for p in client.get("/api/v9-flow/active", params={"trade_date": D1}).json()["active_plans"]} == {2}
+
+
+# ── 组 3：同日两报告 × 多计划引用 × 跨日补录 × 伪造拒绝 × 幂等/冲突 ─────────
+
+def test_group3_multi_reports_and_review_binding(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    _persist_reports(monkeypatch, tmp_path, ["mkr_1", "mkr_2"], D1)
+    _persist_reports(monkeypatch, tmp_path, ["mkr_3"], D2)
+    client = _client(tmp_path)
+    rv = rule_version(RULE_V1)
+    _clock(_at(D1, 8))
+    for pid in ("plan_A", "plan_B"):
+        assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id=pid)).status_code == 200
+        assert client.post(f"/api/v9-flow/plans/{pid}/versions/1/confirm").status_code == 200
+    a1 = _alert("uid_A1", _at(D1, 9), rv, symbol="000001.SZ")
+    b1 = _alert("uid_B1", _at(D1, 10), rv, symbol="600519.SH")
+    _write_alerts(tmp_path, [a1, b1])
+    ref_a = _ref(a1, plan_id="plan_A", plan_version=1)
+    ref_b = _ref(b1, plan_id="plan_B", plan_version=1)
+
+    r1 = {"review_report_id": "mkr_1", "review_report_date": D1, "evidence_refs": [ref_a, ref_b]}
+    r2 = {"review_report_id": "mkr_2", "review_report_date": D1, "evidence_refs": [ref_b]}
+    s1 = client.post("/api/v9-flow/reviews", json=r1)
+    s2 = client.post("/api/v9-flow/reviews", json=r2)
+    assert s1.status_code == 200 and s2.status_code == 200, (s1.text, s2.text)
+    rev1 = s1.json()["review"]
+    assert rev1["resolution_counts"]["RESOLVED"] == 2
+    assert len(rev1["manual_references"]) == 2 and rev1["auto_triggered_verified"] == []
+    for item in rev1["evidence_refs"]:
+        assert item["link_status"] == "VERIFIED_LINK"
+        assert item["was_ever_verified"] is True
+        assert item["frozen_summary"]["message"] == "server_verified_summary"
+        assert item["frozen_summary"]["frozen_resolution_status"] == "RESOLVED"
+        assert item["frozen_summary"]["plan_effective_trade_date"] == D1
+        assert item["frozen_summary"]["review_report_date"] == D1
+
+    # 报 2 只引用 B
+    rev2 = s2.json()["review"]
+    assert len(rev2["evidence_refs"]) == 1 and rev2["evidence_refs"][0]["uid"] == "uid_B1"
+
+    # 相同请求重试幂等，不重算冻结摘要
+    retry = client.post("/api/v9-flow/reviews", json=r1)
+    assert retry.status_code == 200 and retry.json()["idempotent"] is True
+    assert retry.json()["review"]["evidence_refs"] == rev1["evidence_refs"]
+    # 内容变更冲突 409
+    assert client.post("/api/v9-flow/reviews", json={**r1, "evidence_refs": [ref_a]}).status_code == 409
+    # 伪造报告 404（未保存/找不到）
+    assert client.post(
+        "/api/v9-flow/reviews",
+        json={"review_report_id": "mkr_ghost", "review_report_date": D1, "evidence_refs": []},
+    ).status_code == 404
+    # 失败后重试：先 422（无效计划版本）不落库，再正确提交成功
+    bad = {"review_report_id": "mkr_2", "review_report_date": D1, "evidence_refs": [
+        _ref(a1, plan_id="plan_A", plan_version=99)
+    ]}
+    assert client.post("/api/v9-flow/reviews", json=bad).status_code == 409  # 已存在不可变 → 409
+    bad_new = {"review_report_id": "mkr_2b", "review_report_date": D1, "evidence_refs": [
+        _ref(a1, plan_id="plan_A", plan_version=99)
+    ]}
+    assert client.post("/api/v9-flow/reviews", json=bad_new).status_code == 404  # 报告不存在优先拒绝
+
+    # 按日列表返回两份报告（绝不静默选最新）
+    day_list = client.get("/api/v9-flow/reviews", params={"review_date": D1}).json()["reviews"]
+    assert {r["review_report_id"] for r in day_list} == {"mkr_1", "mkr_2"}
+    # 精确回读
+    assert client.get("/api/v9-flow/reviews/mkr_1").json()["review"]["review_report_id"] == "mkr_1"
+    assert client.get("/api/v9-flow/reviews/mkr_2").json()["review"]["review_report_id"] == "mkr_2"
+    assert client.get("/api/v9-flow/reviews/mkr_ghost").status_code == 404
+
+    # 跨日补录（报告日期 D2，引用 D1 计划/事件）→ 两个日期均保留并显式可辨
+    r3 = {"review_report_id": "mkr_3", "review_report_date": D2, "evidence_refs": [ref_a]}
+    s3 = client.post("/api/v9-flow/reviews", json=r3)
+    assert s3.status_code == 200, s3.text
+    cross = s3.json()["review"]["evidence_refs"][0]
+    assert cross["frozen_summary"]["review_report_date"] == D2
+    assert cross["frozen_summary"]["plan_effective_trade_date"] == D1
+    assert cross["review_report_date"] == D2
+
+    # 回读隔离：裁剪 A 事件后，mkr_1 中 A 变 NOT_FOUND/EXPIRED 而 B 仍 RESOLVED，冻结摘要不变
+    _write_alerts(tmp_path, [b1])
+    back1 = client.get("/api/v9-flow/reviews/mkr_1").json()["review"]
+    by_uid = {item["uid"]: item for item in back1["evidence_refs"]}
+    assert by_uid["uid_A1"]["resolution_status"] == "NOT_FOUND_UNKNOWN"
+    assert by_uid["uid_B1"]["resolution_status"] == "RESOLVED"
+    assert by_uid["uid_A1"]["frozen_summary"]["uid"] == "uid_A1"
+    assert by_uid["uid_A1"]["frozen_resolution_status"] == "RESOLVED"
+    back2 = client.get("/api/v9-flow/reviews/mkr_2").json()["review"]
+    assert back2["resolution_counts"]["RESOLVED"] == 1
+    _assert_json_finite(back1)
+
+
+# ── 组 4：六态反例 + 冻结摘要与实时状态分列 ─────────────────────────────────
+
+def test_group4_six_resolution_states(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    _persist_reports(monkeypatch, tmp_path, ["mkr_state"], D1)
+    client = _client(tmp_path)
+    rv = rule_version(RULE_V1)
+    assert {
+        "RESOLVED",
+        "EXPIRED_PRUNED",
+        "RULE_VERSION_MISMATCH",
+        "NOT_FOUND_UNKNOWN",
+        "STORAGE_READ_ERROR",
+        "UNAVAILABLE",
+    } == RESOLUTION_STATUSES
+    _clock(_at(D1, 8))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_S")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_S/versions/1/confirm").status_code == 200
+
+    live = _alert("uid_live", _at(D1, 9), rv)
+    _write_alerts(tmp_path, [live])
+    ok = client.post(
+        "/api/v9-flow/evidence/resolve", json=_ref(live, plan_id="plan_S", plan_version=1)
+    ).json()["resolution"]
+    assert ok["resolution_status"] == "RESOLVED"
+    assert ok["evidence_card"]["schema_version"] == "evidence_card_v1"
+    assert ok["link_status"] == "VERIFIED_LINK"
+
+    # ① 虚构旧 uid（未曾验证）→ NOT_FOUND_UNKNOWN，绝不报 EXPIRED_PRUNED
+    fake_old = _alert("uid_fake_old", _at(OLD_DAY, 9), rv)
+    fake = client.post("/api/v9-flow/evidence/resolve", json=_ref(fake_old)).json()["resolution"]
+    assert fake["resolution_status"] == "NOT_FOUND_UNKNOWN", fake
+
+    # ② 超龄（>7 天）但仍在库可读 → 仍 RESOLVED
+    aged = _alert("uid_aged", _at(OLD_DAY, 10), rv)
+    _write_alerts(tmp_path, [aged])
+    aged_res = client.post("/api/v9-flow/evidence/resolve", json=_ref(aged)).json()["resolution"]
+    assert aged_res["resolution_status"] == "RESOLVED", aged_res
+
+    # ③ 手工删除（已冻结 was_ever_verified，但无裁剪边界）→ NOT_FOUND_UNKNOWN
+    _write_alerts(tmp_path, [live])
+    frozen = client.post(
+        "/api/v9-flow/reviews",
+        json={"review_report_id": "mkr_state", "review_report_date": D1,
+              "evidence_refs": [_ref(live, plan_id="plan_S", plan_version=1)]},
+    ).json()["review"]
+    assert frozen["resolution_counts"]["RESOLVED"] == 1
+    frozen_item = frozen["evidence_refs"][0]
+    assert frozen_item["was_ever_verified"] is True
+    _write_alerts(tmp_path, [])
+    deleted = client.get("/api/v9-flow/reviews/mkr_state").json()["review"]["evidence_refs"][0]
+    assert deleted["resolution_status"] == "NOT_FOUND_UNKNOWN", deleted
+    assert deleted["resolution_reason"] == "deleted_or_unproven_missing"
+    assert deleted["frozen_resolution_status"] == "RESOLVED"
+
+    # ④ 已证实裁剪：同一冻结引用，时钟推到 8 天后（event_time 早于 7 天下界）→ EXPIRED_PRUNED
+    _clock(_at(D1, 9) + 8 * 86400 * 1000)
+    pruned = client.get("/api/v9-flow/reviews/mkr_state").json()["review"]["evidence_refs"][0]
+    assert pruned["resolution_status"] == "EXPIRED_PRUNED", pruned
+    assert pruned["resolution_reason"] == "older_than_7_day_retention_window"
+    assert pruned["frozen_resolution_status"] == "RESOLVED"
+    assert pruned["evidence_card"] is None
+
+    # ④b 5000 条上限裁剪：5000 条更新告警留存，冻结事件早于最早留存 → EXPIRED_PRUNED
+    _clock(_at(D1, 10))
+    base_ts = _at(D1, 9, 30)
+    fillers = [_alert(f"uid_fill_{i}", base_ts + 1000 + i, rv) for i in range(alert_store.MAX_RECORDS)]
+    _write_alerts(tmp_path, fillers)
+    capped = client.get("/api/v9-flow/reviews/mkr_state").json()["review"]["evidence_refs"][0]
+    assert capped["resolution_status"] == "EXPIRED_PRUNED", capped
+    assert capped["resolution_reason"] == "older_than_5000_record_retention_floor"
+
+    # ⑤ 损坏读失败 → STORAGE_READ_ERROR（不伪装成裁剪或不存在）
+    _write_alerts(tmp_path, [live])
+    p = alert_store._path(tmp_path)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write("{broken-json\n")
+    broken = client.post("/api/v9-flow/evidence/resolve", json=_ref(live)).json()["resolution"]
+    assert broken["resolution_status"] == "STORAGE_READ_ERROR"
+    assert broken["error_code"] == "ALERT_STORAGE_READ_FAILED"
+
+    # ⑥ 老数据缺 uid / 未知版本 → UNAVAILABLE
+    legacy = {"ts": _at(D1, 11), "rule_id": "rule_v9_i1", "source": "monitor", "message": "老数据"}
+    _write_alerts(tmp_path, [legacy])
+    legacy_ref = {
+        "uid": None, "event_time": legacy["ts"], "rule_version": rv,
+        "rule_id": "rule_v9_i1", "symbol": "000001.SZ", "link_origin": "manual_reference",
+    }
+    unavail = client.post("/api/v9-flow/evidence/resolve", json=legacy_ref).json()["resolution"]
+    assert unavail["resolution_status"] == "UNAVAILABLE", unavail
+    assert "uid" in unavail["missing_fields"]
+    unknown_ver = _alert("uid_nover", _at(D1, 12), "unknown")
+    unknown_ver.pop("rule_version")
+    unknown_ver.pop("evidence_schema_version")
+    _write_alerts(tmp_path, [unknown_ver])
+    unavail2 = client.post("/api/v9-flow/evidence/resolve", json=_ref(unknown_ver)).json()["resolution"]
+    assert unavail2["resolution_status"] == "UNAVAILABLE", unavail2
+
+    # ⑦ 规则改版 / 删除 → RULE_VERSION_MISMATCH（保留原版本，不继承新规则证据）
+    _write_alerts(tmp_path, [live])
+    client.app.state.monitor_engine = SimpleNamespace(_rules={"rule_v9_i1": RULE_V2})
+    changed = client.post(
+        "/api/v9-flow/evidence/resolve", json=_ref(live, plan_id="plan_S", plan_version=1)
+    ).json()["resolution"]
+    assert changed["resolution_status"] == "RULE_VERSION_MISMATCH"
+    assert changed["reason"] == "rule_version_changed"
+    client.app.state.monitor_engine = SimpleNamespace(_rules={"other_rule": RULE_V1})
+    removed = client.post(
+        "/api/v9-flow/evidence/resolve", json=_ref(live, plan_id="plan_S", plan_version=1)
+    ).json()["resolution"]
+    assert removed["resolution_status"] == "RULE_VERSION_MISMATCH"
+    assert removed["reason"] == "rule_deleted"
+    _assert_json_finite(changed)
+
+
+# ── 组 5：交易日历（连休跳日 / 缺日历拒推 / 过期补录）+ 8 线程并发┬幂等 ─────
+
+def test_group5_calendar_and_concurrency(tmp_path: Path, monkeypatch):
+    _enable(monkeypatch)
+    client = _client(tmp_path)
+    _clock(_at(D1, 8))
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_C")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_C/versions/1/confirm").status_code == 200
+
+    # 连休跳日：注入日历中 D1 后连续休市，首个开放日为 D3
+    d_next = TODAY + timedelta(days=1)
+    d_gap = TODAY + timedelta(days=3)
+    cal = {D1, d_gap.isoformat()}
+    v9_flow.set_trading_calendar(trading_days=cal)
+    # 周末/连休日显式 target → 422
+    assert client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_C", "source_plan_version": 1,
+              "target_trade_date": d_next.isoformat()},
+    ).status_code == 422
+    # 目标日解析：跳过 D2/连休，得到首个开放日 d_gap
+    co = client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_C", "source_plan_version": 1},
+    )
+    assert co.status_code == 200, co.text
+    assert co.json()["plan"]["effective_trade_date"] == d_gap.isoformat()
+    assert co.json()["idempotent"] is False
+    assert co.json()["plan"]["status"] == "draft"
+    assert client.get("/api/v9-flow/active", params={"trade_date": d_gap.isoformat()}).json()["active_plans"] == []
+
+    # 8 线程并发同一来源+目标+幂等键：仅 1 份草稿，7 次幂等命中
+    v9_flow.set_trading_calendar(trading_days={D1, d_gap.isoformat(), (d_gap + timedelta(days=1)).isoformat()})
+    target2 = (d_gap + timedelta(days=1)).isoformat()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        replies = list(pool.map(
+            lambda _: client.post(
+                "/api/v9-flow/carry-over",
+                json={"source_plan_id": "plan_C", "source_plan_version": 1,
+                      "target_trade_date": target2, "idempotency_key": "carry-once"},
+            ),
+            range(8),
+        ))
+    assert all(r.status_code == 200 for r in replies), [r.text for r in replies]
+    bodies = [r.json() for r in replies]
+    assert len({b["plan"]["plan_version"] for b in bodies}) == 1
+    assert sum(1 for b in bodies if not b["idempotent"]) == 1
+    assert sum(1 for b in bodies if b["idempotent"]) == 7
+    assert client.get("/api/v9-flow/active", params={"trade_date": target2}).json()["active_plans"] == []
+    # 同一幂等键换来源 → 409
+    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id="plan_C2")).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_C2/versions/1/confirm").status_code == 200
+    swapped = client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_C2", "source_plan_version": 1,
+              "target_trade_date": target2, "idempotency_key": "carry-once"},
+    )
+    assert swapped.status_code == 409, swapped.text
+
+    # 已确认后重试绝不降回草稿 → 409
+    draft_v = bodies[0]["plan"]["plan_version"]
+    assert client.post(f"/api/v9-flow/plans/plan_C/versions/{draft_v}/confirm").status_code == 200
+    retry = client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_C", "source_plan_version": 1, "target_trade_date": target2},
+    )
+    assert retry.status_code == 409, retry.text
+
+    # 过期补录：早期交易日来源 + base_trade_date 落在过去交易日 → 依日历核定首后续交易日
+    v9_flow.set_trading_calendar(trading_days={"2026-01-05", "2026-01-06", "2026-01-07"})
+    old_plan = _plan_body("2026-01-05", plan_id="plan_old")
+    assert client.post("/api/v9-flow/plans", json=old_plan).status_code == 200
+    assert client.post("/api/v9-flow/plans/plan_old/versions/1/confirm").status_code == 200
+    backfill = client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_old", "source_plan_version": 1, "base_trade_date": "2026-01-06"},
+    )
+    assert backfill.status_code == 200, backfill.text
+    assert backfill.json()["plan"]["effective_trade_date"] == "2026-01-07"
+
+    # 缺日历：无注入且主仓探针未知 → 拒绝推断 422
+    v9_flow.set_trading_calendar()
+    monkeypatch.setattr("app.services.trading_day.is_trading_day", lambda *a, **k: None)
+    no_cal = client.post(
+        "/api/v9-flow/carry-over",
+        json={"source_plan_id": "plan_old", "source_plan_version": 1, "base_trade_date": "2026-01-06"},
+    )
+    assert no_cal.status_code == 422, no_cal.text
+    assert "交易日历未知" in no_cal.text or "交易日" in no_cal.text
+    _assert_json_finite(backfill.json())
+
+
+# ── 组 6：OFF 零副作用 / 旧报告无引用 / NaN 与敏感字段 / 只读不改盘 ──────────
+
+def test_group6_off_validation_and_readonly(tmp_path: Path, monkeypatch):
     client = _client(tmp_path)
     calls = [
         ("GET", "/api/v9-flow/health", None),
         ("POST", "/api/v9-flow/plans", _plan_body(D1)),
-        ("GET", "/api/v9-flow/plans", None),
-        ("GET", "/api/v9-flow/plans/plan_A", None),
         ("POST", "/api/v9-flow/plans/plan_A/versions/1/confirm", None),
         ("GET", "/api/v9-flow/active", None),
-        ("POST", "/api/v9-flow/carry-over", {"source_plan_id": "plan_A", "source_plan_version": 1, "next_trade_date": D2}),
-        ("POST", "/api/v9-flow/evidence/resolve", _ref(_alert("u1", 1000, "rv1:abc"))),
-        ("POST", "/api/v9-flow/reviews", {"review_date": D1, "plan_id": "plan_A", "plan_version": 1, "evidence_refs": []}),
-        ("GET", f"/api/v9-flow/reviews/{D1}", None),
+        ("POST", "/api/v9-flow/carry-over", {"source_plan_id": "plan_A", "source_plan_version": 1}),
+        ("POST", "/api/v9-flow/evidence/resolve",
+         {"uid": "u", "event_time": 1, "rule_version": "rv", "symbol": "000001.SZ"}),
+        ("POST", "/api/v9-flow/reviews",
+         {"review_report_id": "mkr_1", "review_report_date": D1, "evidence_refs": []}),
+        ("GET", "/api/v9-flow/reviews", None),
+        ("GET", "/api/v9-flow/reviews/mkr_1", None),
     ]
     for method, path, body in calls:
         resp = client.request(method, path, json=body)
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["enabled"] is False and data["status"] == "disabled", data
-        assert data["no_push"] is True and data["readonly"] is True
         _assert_json_finite(data)
-    assert not db_path(tmp_path).exists(), "OFF 时不得创建 v9_watch_plan.sqlite"
+    assert not db_path(tmp_path).exists()
+    assert not (tmp_path / "user_data").exists() or not list((tmp_path / "user_data").glob("*.sqlite"))
 
-
-def test_full_cross_day_happy_path(tmp_path: Path, monkeypatch):
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    from app.strategy.evidence_snapshot import rule_version
-
-    rv1 = rule_version(RULE_V1)
-    ts = _ts_for(D1, 10)
-    alert = _alert("uid_D1_1", ts, rv1)
-
-    # D0 冻结名单创建 draft v1 → 确认生成 confirmed v1（effective_trade_date=D1）
-    r = client.post("/api/v9-flow/plans", json=_plan_body(D1))
-    assert r.status_code == 200, r.text
-    p1 = r.json()["plan"]
-    assert p1["plan_version"] == 1 and p1["status"] == "draft"
-    c1 = client.post("/api/v9-flow/plans/plan_A/versions/1/confirm")
-    assert c1.status_code == 200 and c1.json()["plan"]["status"] == "confirmed", c1.text
-    assert c1.json()["plan"]["confirmed_at_cst"]
-
-    # 同计划再建 draft v2 未确认；D1 active 仅返回 confirmed v1
-    r = client.post("/api/v9-flow/plans", json=_plan_body(D1, source_snapshot_hash="sha256:v2"))
-    assert r.status_code == 200 and r.json()["plan"]["plan_version"] == 2
-    active = client.get("/api/v9-flow/active", params={"trade_date": D1}).json()["active_plans"]
-    assert [p["plan_version"] for p in active] == [1]
-    assert all(p["status"] == "confirmed" for p in active)
-
-    # 确认 v2 → v1 自动 superseded → active 仅返回 v2
-    assert client.post("/api/v9-flow/plans/plan_A/versions/2/confirm").status_code == 200
-    versions = client.get("/api/v9-flow/plans/plan_A").json()["versions"]
-    assert {v["plan_version"]: v["status"] for v in versions} == {1: "superseded", 2: "confirmed"}
-    active = client.get("/api/v9-flow/active", params={"trade_date": D1}).json()["active_plans"]
-    assert [p["plan_version"] for p in active] == [2]
-
-    # D1 告警产生后按复合键 + 五元绑定解析 RESOLVED（显式绑定 v1，历史版仍可核验）
-    _write_alerts(tmp_path, [alert])
-    ref = _ref(alert, plan_id="plan_A", plan_version=1, review_date=D1, link_origin="auto_triggered_verified")
-    res = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
-    assert res["resolution_status"] == "RESOLVED", res
-    assert res["link_status"] == "VERIFIED_LINK"
-    assert res["link_origin"] == "auto_triggered_verified"
-    assert res["evidence_card"]["schema_version"] == "evidence_card_v1"
-
-    # 复盘 D1 保存引用并回读全部 RESOLVED；人工/自动分栏
-    review_body = {"review_date": D1, "plan_id": "plan_A", "plan_version": 2, "evidence_refs": [ref]}
-    saved = client.post("/api/v9-flow/reviews", json=review_body)
-    assert saved.status_code == 200 and saved.json()["review"]["resolution_counts"]["RESOLVED"] == 1, saved.text
-    assert len(saved.json()["review"]["auto_triggered_verified"]) == 1
-    assert saved.json()["review"]["manual_references"] == []
-    reread = client.get(f"/api/v9-flow/reviews/{D1}").json()["review"]
-    assert reread["resolution_counts"]["RESOLVED"] == 1
-    assert reread["evidence_refs"][0]["frozen_summary"]["message"] == "合成告警"
-
-    # 幂等重复保存同一清单
-    assert client.post("/api/v9-flow/reviews", json=review_body).status_code == 200
-
-    # 显式沿用生成 D2 draft 草稿；active?trade_date=D2 为空
-    co = client.post(
-        "/api/v9-flow/carry-over",
-        json={"source_plan_id": "plan_A", "source_plan_version": 2, "target_trade_date": D2},
-    )
-    assert co.status_code == 200, co.text
-    draft = co.json()["plan"]
-    assert draft["status"] == "draft" and draft["effective_trade_date"] == D2
-    assert draft["carried_from_plan_id"] == "plan_A" and draft["carried_from_version"] == 2
-    assert client.get("/api/v9-flow/active", params={"trade_date": D2}).json()["active_plans"] == []
-    # 同一 D2 重复沿用幂等，不重复建草稿
-    co2 = client.post(
-        "/api/v9-flow/carry-over",
-        json={"source_plan_id": "plan_A", "source_plan_version": 2, "target_trade_date": D2},
-    ).json()
-    assert co2["idempotent"] is True and co2["plan"]["plan_version"] == draft["plan_version"]
-    assert len(client.get("/api/v9-flow/plans/plan_A").json()["versions"]) == 3
-    _assert_json_finite(draft)
-
-
-def test_counterexample_same_symbol_multiple_plans_no_silent_attribution(tmp_path: Path, monkeypatch):
-    """反例 ①：同股双计划同日生效，无唯一绑定凭证必须 UNVERIFIED_LINK 并列候选。"""
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    from app.strategy.evidence_snapshot import rule_version
-
-    rv = rule_version(RULE_V1)
-    for plan_id in ("plan_A", "plan_B"):
-        assert client.post("/api/v9-flow/plans", json=_plan_body(D1, plan_id=plan_id)).status_code == 200
-        assert client.post(f"/api/v9-flow/plans/{plan_id}/versions/1/confirm").status_code == 200
-
-    alert = _alert("uid_ambiguous", _ts_for(D1, 11), rv)
-    _write_alerts(tmp_path, [alert])
-    # 仅按 symbol + trade_date，无 plan_id/plan_version 绑定
-    ref = _ref(alert, link_origin="manual_reference")
-    res = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
-    assert res["resolution_status"] == "UNVERIFIED_LINK", res
-    assert res["link_status"] == "UNVERIFIED_LINK"
-    assert res["reason"] == "ambiguous_plan_candidates"
-    assert {c["plan_id"] for c in res["candidate_plans"]} == {"plan_A", "plan_B"}
-    assert res["evidence_card"] is None
-    _assert_json_finite(res)
-
-    # 显式唯一绑定 plan_A v1 才 VERIFIED_LINK / RESOLVED
-    bound = _ref(alert, plan_id="plan_A", plan_version=1, review_date=D1, link_origin="auto_triggered_verified")
-    ok = client.post("/api/v9-flow/evidence/resolve", json=bound).json()["resolution"]
-    assert ok["resolution_status"] == "RESOLVED" and ok["link_status"] == "VERIFIED_LINK"
-    assert ok["ref"]["plan_id"] == "plan_A" and ok["ref"]["plan_version"] == 1
-
-    # 人工引用与自动触发分栏，绝不冒充
-    review = {"review_date": D1, "plan_id": "plan_A", "plan_version": 1, "evidence_refs": [ref, bound]}
-    saved = client.post("/api/v9-flow/reviews", json=review).json()["review"]
-    assert len(saved["manual_references"]) == 1
-    assert len(saved["auto_triggered_verified"]) == 1
-    assert saved["manual_references"][0]["link_origin"] == "manual_reference"
-    assert saved["auto_triggered_verified"][0]["link_origin"] == "auto_triggered_verified"
-
-
-def test_counterexample_late_old_event_after_plan_upgrade(tmp_path: Path, monkeypatch):
-    """反例 ②：D1 v1 生效期事件在 v2 确认后迟到，必须归属 v1，禁止归因 v2。"""
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    from app.strategy.evidence_snapshot import rule_version
-
-    rv = rule_version(RULE_V1)
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1)).status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
-    old_alert = _alert("uid_v1_event", _ts_for(D1, 9), rv)
-
-    # 升版 v2 并确认（v1 superseded）
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, source_snapshot_hash="sha256:v2")).status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/2/confirm").status_code == 200
-    _write_alerts(tmp_path, [old_alert])
-
-    # 迟到事件按 event_time 历史生效版 v1 精确核验；显式绑定 v1
-    bound_v1 = _ref(old_alert, plan_id="plan_A", plan_version=1, review_date=D1, link_origin="manual_reference")
-    ok = client.post("/api/v9-flow/evidence/resolve", json=bound_v1).json()["resolution"]
-    assert ok["resolution_status"] == "RESOLVED", ok
-    assert ok["link_status"] == "VERIFIED_LINK"
-    assert ok["ref"]["plan_version"] == 1
-
-    # 若试图归因当前最新版 v2 → 必须拒绝（UNVERIFIED_LINK），禁止静默归因到 v2
-    wrong_v2 = _ref(old_alert, plan_id="plan_A", plan_version=2, review_date=D1)
-    bad = client.post("/api/v9-flow/evidence/resolve", json=wrong_v2).json()["resolution"]
-    assert bad["resolution_status"] == "UNVERIFIED_LINK", bad
-    assert bad["link_status"] == "UNVERIFIED_LINK"
-    assert bad["link_reason"] == "bound_plan_version_not_effective_for_event"
-
-    # 时间落在无生效计划版本的时刻（7 天保留窗口内）→ UNVERIFIED_LINK
-    orphan = _alert("uid_orphan", _ts_for(D0, 9), rv)
-    _write_alerts(tmp_path, [orphan])
-    orphan_res = resolve_evidence_ref(tmp_path, _ref(orphan, review_date=D0), store=WatchPlanStore(tmp_path))
-    assert orphan_res["resolution_status"] == "UNVERIFIED_LINK"
-    assert orphan_res["link_reason"] == "no_effective_plan_version_for_event"
-
-
-def test_pruned_and_rule_version_mismatch_no_substitution(tmp_path: Path, monkeypatch):
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    from app.strategy.evidence_snapshot import rule_version
-
-    rv1, rv2 = rule_version(RULE_V1), rule_version(RULE_V2)
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1)).status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
-    old_alert = _alert("uid_old", _ts_for(D1, 10), rv1)
-    new_alert = _alert("uid_new_later", int(time.time() * 1000), rv1)
-    ref = _ref(
-        old_alert,
-        frozen_summary={"symbol": "000001.SZ", "message": "原告警冻结摘要", "rule_version": rv1},
-        plan_id="plan_A",
-        plan_version=1,
-        review_date=D1,
-    )
-
-    _write_alerts(tmp_path, [old_alert])
-    review_body = {"review_date": D1, "plan_id": "plan_A", "plan_version": 1, "evidence_refs": [ref]}
-    assert client.post("/api/v9-flow/reviews", json=review_body).json()["review"]["resolution_counts"]["RESOLVED"] == 1
-
-    # 原告警消失，同标的/同规则更晚新告警出现
-    _write_alerts(tmp_path, [new_alert])
-    res = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
-    assert res["resolution_status"] == "NOT_FOUND_UNKNOWN", res
-    assert res["frozen_summary"]["message"] == "原告警冻结摘要"
-    assert res["evidence_card"] is None
-    reread = client.get(f"/api/v9-flow/reviews/{D1}").json()["review"]
-    assert reread["resolution_counts"]["NOT_FOUND_UNKNOWN"] == 1
-    assert reread["resolved_refs"][0]["frozen_summary"]["message"] == "原告警冻结摘要"
-
-    # 规则修改版本号 → RULE_VERSION_MISMATCH，绝不继承新规则证据
-    _write_alerts(tmp_path, [old_alert])
-    client.app.state.monitor_engine = SimpleNamespace(_rules={"rule_v9_i1": RULE_V2})
-    mismatch = client.post("/api/v9-flow/evidence/resolve", json=ref).json()["resolution"]
-    assert mismatch["resolution_status"] == "RULE_VERSION_MISMATCH", mismatch
-    assert mismatch["current_rule_version"] == rv2
-    assert mismatch["evidence_card"] is None
-    assert mismatch["frozen_summary"]["message"] == "原告警冻结摘要"
-    _assert_json_finite(mismatch)
-
-
-def test_strict_four_state_failure_matrix(tmp_path: Path, monkeypatch):
-    """7 天/5000 条可证明裁剪、未知缺失、读失败、规则不符严格四分。"""
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    from app.services.v9_watch_plan_store import RESOLUTION_STATUSES
-    from app.strategy.evidence_snapshot import rule_version
-
-    assert {
-        "RESOLVED", "EXPIRED_PRUNED", "RULE_VERSION_MISMATCH",
-        "NOT_FOUND_UNKNOWN", "STORAGE_READ_ERROR", "UNVERIFIED_LINK",
-    } == RESOLUTION_STATUSES
-    rv = rule_version(RULE_V1)
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1)).status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
-
-    # ① 可证明 7 天裁剪：event_time 早于 7 天窗口下界
-    old_ts = int((time.time() - 8 * 86400) * 1000)
-    old_alert = _alert("uid_7d", old_ts, rv)
-    ref_7d = _ref(old_alert)
-    res_7d = client.post("/api/v9-flow/evidence/resolve", json=ref_7d).json()["resolution"]
-    assert res_7d["resolution_status"] == "EXPIRED_PRUNED"
-    assert res_7d["reason"] == "older_than_7_day_retention_window"
-
-    # ② 可证明 5000 条上限裁剪：告警数达 5000 且 event_time 早于留存最早一条
-    now = int(time.time() * 1000)
-    old_cap = _alert("uid_cap_old", now - 120_000, rv)
-    ref_cap = _ref(old_cap)
-    filler = [_alert(f"uid_f{i}", now - 100_000 + i, rv) for i in range(alert_store.MAX_RECORDS)]
-    _write_alerts(tmp_path, [old_cap, *filler])
-    res_cap = resolve_evidence_ref(tmp_path, ref_cap)
-    assert res_cap["resolution_status"] == "EXPIRED_PRUNED", res_cap
-    assert res_cap["reason"] == "older_than_5000_record_retention_floor"
-
-    # ③ 未知缺失（不达裁剪条件且无存储错误）
-    absent = _alert("uid_absent", now - 10_000, rv)
-    res_absent = client.post("/api/v9-flow/evidence/resolve", json=_ref(absent)).json()["resolution"]
-    assert res_absent["resolution_status"] == "NOT_FOUND_UNKNOWN"
-    assert res_absent["reason"] == "alert_absent_without_proven_pruning"
-
-    # ④ 底层告警存储读取失败（坏行/IO）
-    p = alert_store._path(tmp_path)
-    with p.open("a", encoding="utf-8") as fh:
-        fh.write("{broken-json-line\n")
-    res_err = client.post("/api/v9-flow/evidence/resolve", json=_ref(absent)).json()["resolution"]
-    assert res_err["resolution_status"] == "STORAGE_READ_ERROR", res_err
-    assert "alert_storage_read_failed" in res_err["reason"]
-
-
-def test_trading_calendar_and_idempotent_carry_over(tmp_path: Path, monkeypatch):
-    """交易日历拒绝非交易日 + 注入日历解析下一交易日 + 并发重复沿用幂等防重。"""
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    weekend_candidate = (date.fromisoformat(D1) + timedelta(days=1))
-    while weekend_candidate.weekday() < 5:
-        weekend_candidate += timedelta(days=1)
-    weekend = weekend_candidate.isoformat()
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1)).status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
-
-    # 周末拒绝
-    assert client.post(
-        "/api/v9-flow/carry-over",
-        json={"source_plan_id": "plan_A", "source_plan_version": 1, "target_trade_date": weekend},
-    ).status_code == 422
-    # <= effective_trade_date 拒绝
-    assert client.post(
-        "/api/v9-flow/carry-over",
-        json={"source_plan_id": "plan_A", "source_plan_version": 1, "target_trade_date": D1},
-    ).status_code == 422
-
-    # 注入确定性交易日历（D1 后下一交易日为 D2，跳过周末）
-    v9_flow.set_trading_calendar(trading_days={D1, D2})
-    co = client.post("/api/v9-flow/carry-over", json={"source_plan_id": "plan_A", "source_plan_version": 1})
-    assert co.status_code == 200, co.text
-    assert co.json()["plan"]["effective_trade_date"] == D2
-    assert co.json()["idempotent"] is False
-
-    # 显式 idempotency_key + 并发重放 6 次：仅 1 份草稿，全部幂等命中
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        replies = list(pool.map(
-            lambda _: client.post(
-                "/api/v9-flow/carry-over",
-                json={
-                    "source_plan_id": "plan_A",
-                    "source_plan_version": 1,
-                    "target_trade_date": D2,
-                    "idempotency_key": "carry-D1-D2-once",
-                },
-            ).json(),
-            range(6),
-        ))
-    assert all(r["plan"]["plan_version"] == co.json()["plan"]["plan_version"] for r in replies)
-    assert all(r["idempotent"] is True for r in replies)
-    assert len(client.get("/api/v9-flow/plans/plan_A").json()["versions"]) == 2
-
-
-def test_duplicate_confirm_concurrency_and_invalid_params(tmp_path: Path, monkeypatch):
-    _enabled(monkeypatch, True)
-    client = _client(tmp_path)
-    st = WatchPlanStore(tmp_path)
-
-    st.create_draft(_plan_body(D1))
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 200
-    assert client.post("/api/v9-flow/plans/plan_A/versions/1/confirm").status_code == 409
-
-    # 并发确认同一 draft v2：仅一个成功，另一个 409
-    st.create_draft(_plan_body(D1, source_snapshot_hash="v2"))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda _: client.post("/api/v9-flow/plans/plan_A/versions/2/confirm").status_code, range(4)))
-    assert results.count(200) == 1 and results.count(409) == 3, results
-
-    # 并发创建同 plan_id 版本：版本号唯一且连续
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        codes = list(pool.map(lambda _: client.post("/api/v9-flow/plans", json=_plan_body(D1)).status_code, range(4)))
-    assert codes == [200] * 4
-    versions = sorted(p["plan_version"] for p in st.get_plan("plan_A"))
-    assert versions == [1, 2, 3, 4, 5, 6]
-
-    # 非法日期 / 空标的 / NaN 载荷 / 禁止交易字段
-    assert client.post("/api/v9-flow/plans", json=_plan_body("2026-02-30")).status_code == 422
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, symbols=[])).status_code == 422
-    assert client.post("/api/v9-flow/plans", json=_plan_body(D1, symbols=[{"symbol": "000001.SZ", "frozen_context": {"qty": 100}}])).status_code == 422
-    assert client.post("/api/v9-flow/plans", content='{"plan_id":"x","effective_trade_date":"2026-09-11","symbols":[],"frozen_context":{"p":NaN}}', headers={"content-type": "application/json"}).status_code == 422
+    _enable(monkeypatch)
+    alerts_path = alert_store._path(tmp_path)
+    alerts_path.parent.mkdir(parents=True, exist_ok=True)
+    alerts_path.write_text("", encoding="utf-8")
+    before = alerts_path.read_bytes()
+    _clock(_at(D1, 8))
+    # 旧报告无引用 → 按日列表空、精确回读 404
+    assert client.get("/api/v9-flow/reviews", params={"review_date": D1}).json()["reviews"] == []
+    assert client.get("/api/v9-flow/reviews/mkr_empty").status_code == 404
+    # 嵌套 NaN / Infinity 422
+    bad_nan = '{"plan_id":"x","effective_trade_date":"' + D1 + '","symbols":[{"symbol":"000001.SZ","frozen_context":{"deep":{"p":NaN}}}]}'
+    bad_inf = '{"plan_id":"x","effective_trade_date":"' + D1 + '","symbols":[],"frozen_context":{"p":Infinity}}'
+    for body in (bad_nan, bad_inf):
+        resp = client.post("/api/v9-flow/plans", content=body, headers={"content-type": "application/json"})
+        assert resp.status_code == 422, resp.text
+    # 敏感/交易字段规范化拒绝（limitPrice / buyQty / order-id）
+    for ctx in ({"limitPrice": 10.5}, {"buyQty": 100}, {"order-id": "o1"}):
+        assert client.post("/api/v9-flow/plans", json=_plan_body(
+            D1, symbols=[{"symbol": "000001.SZ", "frozen_context": ctx}]
+        )).status_code == 422
+    # 前端自报 frozen_summary 拒绝
+    fake_frozen = {
+        "review_report_id": "mkr_x", "review_report_date": D1,
+        "evidence_refs": [_ref(_alert("u", _at(D1, 9), "rv1:x"), frozen_summary={"fake": 1})],
+    }
+    assert client.post("/api/v9-flow/reviews", json=fake_frozen).status_code == 422
+    # 非法 active 日期
     assert client.get("/api/v9-flow/active", params={"trade_date": "bad-date"}).status_code == 422
-
-    # next_trade_date <= effective_trade_date 拒绝
-    bad_co = client.post(
-        "/api/v9-flow/carry-over",
-        json={"source_plan_id": "plan_A", "source_plan_version": 2, "next_trade_date": D1},
-    )
-    assert bad_co.status_code == 422, bad_co.text
-
-    # 复盘不可变冲突 409
-    review = {"review_date": D1, "plan_id": "plan_A", "plan_version": 2, "evidence_refs": []}
-    assert client.post("/api/v9-flow/reviews", json=review).status_code == 200
-    assert client.post("/api/v9-flow/reviews", json={**review, "plan_version": 1}).status_code == 409
-
-    # 直接单元测试：乱序版本确认与同股多计划
-    st.create_draft(_plan_body(D1, plan_id="plan_B"))
-    with pytest.raises(KeyError):
-        st.confirm("plan_B", 2)
-    assert client.post("/api/v9-flow/plans/plan_B/versions/1/confirm").status_code == 200
-    st.create_draft(_plan_body(D1, plan_id="plan_B"))
-    assert client.post("/api/v9-flow/plans/plan_B/versions/2/confirm").status_code == 200
-    with pytest.raises(ConflictError):
-        st.confirm("plan_B", 1)
+    assert client.get("/api/v9-flow/active").status_code == 422
+    # 只读访问 0 改 alerts.jsonl
+    assert alerts_path.read_bytes() == before
