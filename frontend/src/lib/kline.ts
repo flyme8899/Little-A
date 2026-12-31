@@ -36,9 +36,17 @@ export function klineDailyLatestQueryOptions(symbol: string) {
   }
 }
 
+export interface MergeLatestKlineGuard {
+  /** 本次数据绑定的单调版本/事件时间戳（如 SSE quotes_updated 的 ts） */
+  version: number
+  /** 已接受写入的最大版本/事件时间戳；同日严格小于它时拒写并返回 current 原引用 */
+  acceptedVersion?: number
+}
+
 export function mergeLatestKlineRow(
   current: KlineDailyResponse | undefined,
   latest: KlineDailyLatestResponse,
+  guard?: MergeLatestKlineGuard,
 ): KlineDailyResponse | undefined {
   if (!current || !latest.row || current.symbol !== latest.symbol) return current
 
@@ -48,6 +56,13 @@ export function mergeLatestKlineRow(
 
   const lastDate = String(last.date).slice(0, 10)
   if (latestDate < lastDate) return current
+  if (
+    latestDate === lastDate
+    && guard?.acceptedVersion !== undefined
+    && (!Number.isFinite(guard.version) || guard.version < guard.acceptedVersion)
+  ) {
+    return current
+  }
   if (latestDate === lastDate) {
     return {
       ...current,

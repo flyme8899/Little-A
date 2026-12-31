@@ -6,7 +6,7 @@ import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
 import { pushAlertToasts } from '@/components/AlertToast'
 import { feedReviewEvent } from './reviewStore'
-import type { KlineDailyResponse, StrategyAlertEvent } from './api'
+import { api, type KlineDailyLatestResponse, type KlineDailyResponse, type StrategyAlertEvent } from './api'
 
 // ===== 全局 SSE 连接状态 (模块级 store, 仿 AlertToast.tsx 模式) =====
 // 实时行情 SSE 断开时 UI 无感知 → 会漏掉策略告警。这里暴露连接状态,
@@ -45,6 +45,65 @@ function _getStatus() {
 /** React hook: 读取全局实时行情 SSE 连接状态 (供 Layout 徽标使用) */
 export function useQuoteStreamStatus(): QuoteStreamStatus {
   return useSyncExternalStore(_subscribeStatus, _getStatus, () => 'disconnected' as const)
+}
+
+// ===== 数据恢复状态 (与 SSE 连接态正交) =====
+// 连接恢复 ≠ 数据恢复：断线重连握手成功仅说明链路连通，须等严格单调推进的有效
+// quotes_updated (ts > lastAcceptedTs) 到达并派发后才进入 fresh。
+// 注意：此处仅做同源 ts 单调水线防回退，不代表也不设定连续交易新鲜度阈值 τ (τ = 待定)。
+export type QuoteStreamDataStatus = 'idle' | 'recovering' | 'fresh'
+
+let _dataStatus: QuoteStreamDataStatus = 'idle'
+const _dataStatusListeners = new Set<() => void>()
+let _lastAcceptedTs: number | null = null
+let _hadDisconnect = false
+
+// 聚焦股 latest 拉取代次/版本守卫（模块级，cleanup 复位，避免 SPA 重挂后迟到旧响应写回）
+let _focusReqGenSeq = 0
+const _focusCommitted = new Map<string, { gen: number; eventTs: number }>()
+
+function _setDataStatus(s: QuoteStreamDataStatus) {
+  if (_dataStatus === s) return
+  _dataStatus = s
+  _dataStatusListeners.forEach((fn) => fn())
+}
+
+function _subscribeDataStatus(fn: () => void) {
+  _dataStatusListeners.add(fn)
+  return () => {
+    _dataStatusListeners.delete(fn)
+  }
+}
+
+/** React hook: 获取行情数据同步状态 (idle 初始未断线 / recovering 断线后待新鲜包 / fresh 已推进) */
+export function useQuoteStreamDataStatus(): QuoteStreamDataStatus {
+  return useSyncExternalStore(_subscribeDataStatus, () => _dataStatus, () => 'idle' as const)
+}
+
+/**
+ * 解析 quotes_updated 载荷 ts：仅接受有限正数 ts（后端 intraday.py 实际发送 {ts, symbol_count}）。
+ * 缺失 data / 非合法 JSON / 非对象 / 缺 ts / 非有限数字 / <=0 一律返回 null（调用方拒收且不抛异常）。
+ * 兼容说明：正常态下无 ts 的老包也不再盲刷新，以免同日旧数据回退或恢复态误判 fresh。
+ */
+function _parseQuotesUpdatedTs(e: Event): number | null {
+  const raw = (e as MessageEvent).data
+  let payload: unknown
+  try {
+    if (typeof raw === 'string') {
+      if (!raw.trim()) return null
+      payload = JSON.parse(raw)
+    } else if (raw !== null && typeof raw === 'object') {
+      payload = raw
+    } else {
+      return null
+    }
+  } catch {
+    return null
+  }
+  if (!payload || typeof payload !== 'object') return null
+  const ts = (payload as Record<string, unknown>).ts
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null
+  return ts
 }
 
 // ===== 焦点股票注册表 (个股对话框用) =====
@@ -113,6 +172,7 @@ export function useQuoteStream(
     // 连续失败计数 (用于指数退避 + 到阈值弹一次 toast)
     let failCount = 0
     let toastFired = false
+    let disposed = false
 
     const connect = () => {
       _setStatus(failCount > 0 ? 'reconnecting' : _streamStatus)
@@ -120,18 +180,29 @@ export function useQuoteStream(
       esRef.current = es
 
       es.onopen = () => {
+        if (disposed) return
         // 连接成功: 重置退避与 toast 标记
         failCount = 0
         toastFired = false
         _setStatus('connected')
+        // 断线重连握手成功不代表行情数据已恢复；首次正常建连保持 idle 不打扰
+        if (_hadDisconnect) _setDataStatus('recovering')
       }
 
       // sse-starlette ping 心跳走 SSE comment，不会到达这里
 
-      es.addEventListener('quotes_updated', () => {
+      es.addEventListener('quotes_updated', (e) => {
+        // 旧 ES 实例回调或组件卸载后派发直接忽略
+        if (disposed || esRef.current !== es) return
         // 实时行情未开启时不处理行情刷新
         if (!enabledRef.current) return
-        // 根据用户配置过滤 invalidation
+        const eventTs = _parseQuotesUpdatedTs(e)
+        if (eventTs === null) return
+        // 同交易日/同源严格单调水线：旧包或重复包直接拒收（不失效缓存、不拉 latest、不转 fresh）
+        if (_lastAcceptedTs !== null && eventTs <= _lastAcceptedTs) return
+        _lastAcceptedTs = eventTs
+        _setDataStatus('fresh')
+        // 按用户配置过滤 invalidation
         const pages = pagesRef.current
         if (pages) {
           // 只 invalidate 开启的页面对应的 prefix
@@ -165,18 +236,39 @@ export function useQuoteStream(
         // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部。
         if (_focusSymbol) {
           const symbol = _focusSymbol
-          void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
+          // 直接发起独立请求（绕开 fetchQuery 同 key 在途去重），用单调 gen + eventTs 拒绝迟到旧响应
+          const gen = ++_focusReqGenSeq
+          void api.klineDailyLatest(symbol)
             .then((latest) => {
-              if (_focusSymbol !== symbol || !latest.row) return
+              if (disposed || _focusSymbol !== symbol || !latest.row) return
+              if (latest.symbol && latest.symbol !== symbol) return
+              const committed = _focusCommitted.get(symbol)
+              if (committed && (gen < committed.gen || eventTs < committed.eventTs)) return
+              // klineLatest 与 kline 缓存统一跨日防回退：早于任一已缓存尾日则整体拒写，不部分提交
               const latestDate = String(latest.row.date).slice(0, 10)
+              const latestKey = klineDailyLatestQueryOptions(symbol).queryKey
+              const cachedLatest = qc.getQueryData<KlineDailyLatestResponse>(latestKey)
               const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+              const candidateDates = [
+                cachedLatest?.row?.date,
+                ...queries.map(q => (q.state.data as KlineDailyResponse | undefined)?.rows.at(-1)?.date),
+              ]
+                .map(d => (d == null ? '' : String(d).slice(0, 10)))
+                .filter(Boolean)
+              const maxCachedDate = candidateDates.length > 0
+                ? candidateDates.reduce((a, b) => (b > a ? b : a))
+                : null
+              if (maxCachedDate !== null && latestDate < maxCachedDate) return
+              const acceptedVersion = committed?.eventTs
+              _focusCommitted.set(symbol, { gen, eventTs })
+              qc.setQueryData(latestKey, latest)
               for (const query of queries) {
                 const start = String(query.queryKey[2] ?? '')
                 const end = String(query.queryKey[3] ?? '')
                 if (latestDate < start || latestDate > end) continue
                 qc.setQueryData<KlineDailyResponse>(
                   query.queryKey,
-                  current => mergeLatestKlineRow(current, latest),
+                  current => mergeLatestKlineRow(current, latest, { version: eventTs, acceptedVersion }),
                 )
               }
             })
@@ -227,6 +319,9 @@ export function useQuoteStream(
       })
 
       es.onerror = () => {
+        if (disposed) return
+        _hadDisconnect = true
+        _setDataStatus('recovering')
         es.close()
         esRef.current = null
         failCount += 1
@@ -246,12 +341,18 @@ export function useQuoteStream(
     connect()
 
     return () => {
+      disposed = true
       clearTimeout(retryRef.current)
       if (esRef.current) {
         esRef.current.close()
         esRef.current = null
       }
+      _lastAcceptedTs = null
+      _hadDisconnect = false
+      _focusReqGenSeq = 0
+      _focusCommitted.clear()
       _setStatus('disconnected')
+      _setDataStatus('idle')
     }
   }, [qc, handleAlerts])
 }
