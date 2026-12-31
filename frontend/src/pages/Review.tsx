@@ -29,6 +29,7 @@ import { usePreferences } from '@/lib/useSharedQueries'
 import { useReviewState } from '@/lib/useReviewStore'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { ReviewV9FlowPanel } from '@/components/v9flow/ReviewV9FlowPanel'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
@@ -78,7 +79,8 @@ export function Review() {
   const [viewing, setViewing] = useState<AiReviewReport | null>(null)  // 查看历史报告
   const reportEndRef = useRef<HTMLDivElement>(null)
   const uiV9LocalStore = useContext(UiV9LocalStoreContext)
-  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const { enabled: v9FlowOwnEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
 
   // 看板数据(与总览页同源)
   const marketQuery = useQuery<OverviewMarket>({

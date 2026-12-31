@@ -10,6 +10,7 @@ import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom'
 import { cn } from '@/lib/cn'
 import { useContext } from 'react'
 import { UiV9LocalStoreContext, useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { addSymbolToSelection } from '@/lib/etfCenterUtils'
 import { EtfRankingTab } from '@/components/etf/EtfRankingTab'
 import { EtfActivityTab } from '@/components/etf/EtfActivityTab'
@@ -32,7 +33,10 @@ function validTab(raw: string | null): EtfTabKey {
 
 export function EtfCenterPage({ localStore }: { localStore?: KVStoreLike | null } = {}) {
   const ctxStore = useContext(UiV9LocalStoreContext)
-  const flag = useEtfCenterFlag(localStore !== undefined ? localStore : ctxStore)
+  const flagStore = localStore !== undefined ? localStore : ctxStore
+  const flagBase = useEtfCenterFlag(flagStore)
+  const etfDerivedEnabled = useUxDerivedSubFlagEnabled('etfCenter', flagBase.enabled, flagStore)
+  const flag = { ...flagBase, enabled: etfDerivedEnabled }
 
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()

@@ -37,6 +37,7 @@ import {
   type PriceAnomalyResult,
 } from '@/lib/paperPlanGuard'
 import { usePaperPlanGuardFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { PlanGuardAuditList, PlanGuardModal, type PlanGuardModalKind } from '@/components/paper/PlanGuardModal'
 
 // ===== S4 护栏上下文：默认 OFF（无 Provider 或 flag OFF 时全部走原调用路径） =====
@@ -1816,7 +1817,9 @@ export function Paper() {
     getItem: k => localStorage.getItem(k),
     setItem: (k, v) => localStorage.setItem(k, v),
   }), [])
-  const guardFlag = usePaperPlanGuardFlag(guardLocalStore)
+  const guardFlagBase = usePaperPlanGuardFlag(guardLocalStore)
+  const guardDerivedEnabled = useUxDerivedSubFlagEnabled('paperGuard', guardFlagBase.enabled, guardLocalStore)
+  const guardFlag = { ...guardFlagBase, enabled: guardDerivedEnabled }
   const [pendingGuard, setPendingGuard] = useState<(GuardConfirmRequest & { seq: number }) | null>(null)
   const [auditEntries, setAuditEntries] = useState<PaperPlanAuditEntry[]>([])
   const [auditSaveWarning, setAuditSaveWarning] = useState<string | null>(null)

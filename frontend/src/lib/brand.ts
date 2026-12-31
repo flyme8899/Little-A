@@ -7,6 +7,8 @@
  * - 预留只读自定义品牌覆盖入口（全局 window 注入或 localStorage['tf-custom-brand']，
  *   当前主仓默认不主动写入该键），若部署环境或用户显式配置则优先采用。
  */
+import { getRawStorageItem } from './storage'
+
 export interface AppBrand {
   /** 主品牌英文名 */
   name: string
@@ -66,7 +68,7 @@ function readCustomBrandOverride(): CustomBrandOverride | null {
   }
 
   try {
-    const raw = window.localStorage.getItem(CUSTOM_BRAND_STORAGE_KEY)
+    const raw = getRawStorageItem(CUSTOM_BRAND_STORAGE_KEY)
     if (!raw) return null
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed === 'string') {

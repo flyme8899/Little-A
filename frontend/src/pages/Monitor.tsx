@@ -24,6 +24,7 @@ import { invalidateEvidenceCardCaches } from '@/lib/evidenceCardCache'
 import { EvidenceFlagStoreContext } from '@/components/evidence/EvidenceCardDrawer'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { MonitorV9FlowPanel } from '@/components/v9flow/MonitorV9FlowPanel'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
 import { buildEvidenceDrawerSearch, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
@@ -174,8 +175,10 @@ export function Monitor() {
   // OFF 时 AlertsList 不渲染入口、不发起任何请求 (0 渲染 / 0 请求 / 0 回归)。
   const evidenceFlagStore = useContext(EvidenceFlagStoreContext)
   const evidenceCardFlag = useEvidenceCardFlag(evidenceFlagStore)
+  const evidenceCardEnabled = useUxDerivedSubFlagEnabled('evidenceCard', evidenceCardFlag.enabled, evidenceFlagStore)
   const uiV9LocalStore = useContext(UiV9LocalStoreContext)
-  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const { enabled: v9FlowOwnEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
   const [editorPreset, setEditorPreset] = useState<Partial<MonitorRule> | null>(null)
@@ -361,7 +364,7 @@ export function Monitor() {
               {filter === 'buy_sell' ? (
                 <BuySellHitsList query={hitsQuery} />
               ) : (
-                <AlertsList alertsQuery={alertsQuery} confirmClear={confirmClear} setConfirmClear={setConfirmClear} total={total} enterTs={enterTsRef.current} monitorExtFields={monitorExtFields} evidenceCardEnabled={evidenceCardFlag.enabled} />
+                <AlertsList alertsQuery={alertsQuery} confirmClear={confirmClear} setConfirmClear={setConfirmClear} total={total} enterTs={enterTsRef.current} monitorExtFields={monitorExtFields} evidenceCardEnabled={evidenceCardEnabled} />
               )}
             </div>
           </section>

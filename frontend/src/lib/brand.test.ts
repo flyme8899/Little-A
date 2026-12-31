@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_BRAND, formatDocumentTitle, resolveAppBrand } from './brand'
+import { getRawStorageItem, removeRawStorageItem, setRawStorageItem } from './storage'
 
 const win = window as Window & {
   __LITTLE_A_BRAND__?: unknown
@@ -10,7 +11,7 @@ const win = window as Window & {
 afterEach(() => {
   delete win.__LITTLE_A_BRAND__
   delete win.__TSP_BRAND__
-  window.localStorage.removeItem('tf-custom-brand')
+  removeRawStorageItem('tf-custom-brand')
 })
 
 describe('brand helper', () => {
@@ -21,7 +22,7 @@ describe('brand helper', () => {
     expect(brand.zhName).toBe('小A看盘')
     expect(brand.pageTitle).toBe('Little A · 小A看盘')
     expect(brand.isCustom).toBe(false)
-    expect(window.localStorage.getItem('tf-custom-brand')).toBeNull()
+    expect(getRawStorageItem('tf-custom-brand')).toBeNull()
   })
 
   it('formats route document title with Little A defaults', () => {
@@ -30,7 +31,7 @@ describe('brand helper', () => {
   })
 
   it('preserves user custom brand from localStorage JSON or plain string', () => {
-    window.localStorage.setItem(
+    setRawStorageItem(
       'tf-custom-brand',
       JSON.stringify({ name: 'My Desk', zhName: '个人看板' }),
     )
@@ -41,7 +42,7 @@ describe('brand helper', () => {
     expect(jsonBrand.pageTitle).toBe('My Desk · 个人看板')
     expect(formatDocumentTitle('/fund-flow', jsonBrand)).toBe('资金流向 · My Desk')
 
-    window.localStorage.setItem('tf-custom-brand', JSON.stringify('Alpha Studio'))
+    setRawStorageItem('tf-custom-brand', JSON.stringify('Alpha Studio'))
     const strBrand = resolveAppBrand()
     expect(strBrand.name).toBe('Alpha Studio')
     expect(strBrand.zhName).toBe('')
@@ -49,7 +50,7 @@ describe('brand helper', () => {
   })
 
   it('prefers global injected custom brand and falls back safely on malformed storage', () => {
-    window.localStorage.setItem('tf-custom-brand', '{not-json')
+    setRawStorageItem('tf-custom-brand', '{not-json')
     expect(resolveAppBrand()).toEqual(DEFAULT_BRAND)
 
     win.__LITTLE_A_BRAND__ = { name: 'Desk Pro', pageTitle: 'Desk Pro Terminal' }
