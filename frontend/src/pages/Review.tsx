@@ -6,7 +6,7 @@
  *  - 摘要数据:GET /api/overview/market
  *  - 报告流式:POST /api/market-recap/analyze
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -27,6 +27,9 @@ import { MarkdownRenderer } from '@/components/financials/MarkdownRenderer'
 import { toast } from '@/components/Toast'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { useReviewState } from '@/lib/useReviewStore'
+import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
+import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { ReviewV9FlowPanel } from '@/components/v9flow/ReviewV9FlowPanel'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
@@ -74,6 +77,8 @@ export function Review() {
   const { phase, content, error, meta } = useReviewState()
   const [viewing, setViewing] = useState<AiReviewReport | null>(null)  // 查看历史报告
   const reportEndRef = useRef<HTMLDivElement>(null)
+  const uiV9LocalStore = useContext(UiV9LocalStoreContext)
+  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
 
   // 看板数据(与总览页同源)
   const marketQuery = useQuery<OverviewMarket>({
@@ -253,12 +258,34 @@ export function Review() {
   // 这样点历史报告不会覆盖后台生成中的流。
   const displayContent = viewing?.content ?? content
 
+  // 角标稳态头部化（33 e3224）：常驻固定尺寸槽位放入既有 PageHeader 头部，
+  // 显隐与文案变化均不改变头部盒模型高度，不再在正文上方插入新行下推内容，也不强制滚动。
+  const reviewFlowReports = useMemo(
+    () => (historyQuery.data?.reports ?? []).map(r => ({ id: r.id, as_of: r.as_of })),
+    [historyQuery.data?.reports],
+  )
+  const liveSwitchBadgeSlot = viewing ? (
+    <span data-testid="review-live-switch-badge-slot" className="inline-flex h-6 w-44 shrink-0 items-center justify-end">
+      {showLiveSwitchBadge && (
+        <button
+          type="button"
+          data-testid="review-live-switch-badge"
+          onClick={() => setViewing(null)}
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent shadow-sm transition-colors hover:bg-accent/20"
+        >
+          <RefreshCw className={cn('h-3 w-3', isGenerating && 'animate-spin')} />
+          {liveSwitchLabel}
+        </button>
+      )}
+    </span>
+  ) : null
+
   return (
     <>
       <PageHeader
         title="AI 复盘"
         className={viewing ? 'flex-wrap' : undefined}
-        titleExtra={<Sparkles className="h-4 w-4 text-accent" />}
+        titleExtra={<><Sparkles className="h-4 w-4 text-accent" />{liveSwitchBadgeSlot}</>}
         subtitle={`${displayDate}${emotion ? ` · ${emotion}` : ''}`}
         right={
           <div className="flex items-center gap-1">
@@ -289,7 +316,7 @@ export function Review() {
                 'inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-all',
                 isGenerating
                   ? 'border border-accent/40 bg-accent/10 text-accent cursor-not-allowed'
-                  : 'bg-accent text-white shadow-sm shadow-accent/25 hover:bg-accent/90 hover:shadow hover:shadow-accent/30',
+                  : 'border border-transparent bg-accent text-white shadow-sm shadow-accent/25 hover:bg-accent/90 hover:shadow hover:shadow-accent/30',
               )}
             >
               {isGenerating ? (
@@ -354,21 +381,6 @@ export function Review() {
                 )}
               </div>
 
-              {/* ===== 后台流切换角标：非打断、仅显式点击后切回最新实时视图 ===== */}
-              {showLiveSwitchBadge && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    data-testid="review-live-switch-badge"
-                    onClick={() => setViewing(null)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-accent/10 px-3 py-1 text-xs font-medium text-accent shadow-sm transition-colors hover:bg-accent/20"
-                  >
-                    <RefreshCw className={cn('h-3 w-3', isGenerating && 'animate-spin')} />
-                    {liveSwitchLabel}
-                  </button>
-                </div>
-              )}
-
               {/* ===== 报告 + 历史 双栏(报告为主体)===== */}
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_18rem]">
                 <ReportPanel
@@ -393,6 +405,13 @@ export function Review() {
                 />
               </div>
             </>
+          )}
+          {v9FlowEnabled && (
+            <ReviewV9FlowPanel
+              localStore={uiV9LocalStore}
+              reports={reviewFlowReports}
+              initialReportId={viewing?.id ?? null}
+            />
           )}
         </div>
       </div>

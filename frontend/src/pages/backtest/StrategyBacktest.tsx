@@ -1104,20 +1104,22 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     if (linkedStrategy) setSelectedStrategy(linkedStrategy)
   }, [linkedSymbols, linkedStrategy])
 
-  // 选股来源上下文（PR-I1B）：只读提示 + 合法白名单口径预填；绝不自动触发回测。
+  // 选股来源上下文（PR-I1B + PR-I1C）：只读提示 + 合法白名单口径预填；绝不自动触发回测。
   const pickerContext = useMemo(() => parsePickerBacktestContext(searchParams), [searchParams])
-  const contextKey = ['source', 'as_of', 'snapshot_ver', 'share_asof_mode']
-    .map(k => `${k}=${searchParams.get(k) ?? ''}`).join('&')
-  const [dismissedContextKey, setDismissedContextKey] = useState<string | null>(null)
-  const contextActive = pickerContext.hasContext && dismissedContextKey !== contextKey
+  // P3-1 清理：来源上下文激活与否完全由 URL 参数派生，删除冗余 dismissedContextKey 死状态
+  const contextActive = pickerContext.hasContext
   const linkedShareAsofMode = searchParams.get('share_asof_mode')
   // tryReconnect() 非幂等（每次调用都会新建任务并连 SSE），仅在原挂载 effect 内调用一次并记录恢复口径
   const [reconnectMode, setReconnectMode] = useState<ShareAsofMode | null>(null)
+  const [resolvedInvalidModeKey, setResolvedInvalidModeKey] = useState<string | null>(null)
+  const rawModeKey = linkedShareAsofMode ?? ''
+  const invalidModeKey = pickerContext.shareAsofModeInvalid ? rawModeKey : null
+  const shareAsofModeBlocked = contextActive && invalidModeKey !== null && resolvedInvalidModeKey !== invalidModeKey
   useEffect(() => {
-    if (linkedShareAsofMode === null || reconnectMode !== null) return
-    const parsed = parsePickerBacktestContext(new URLSearchParams({ share_asof_mode: linkedShareAsofMode }))
-    const nextMode: ShareAsofMode = parsed.shareAsofMode ?? 'display_compat'
-    setShareAsofMode(nextMode)
+    // 恢复任务运行中保护原口径；非法 share_asof_mode 与缺省值绝不代入默认口径
+    if (reconnectMode !== null) return
+    if (linkedShareAsofMode !== 'display_compat' && linkedShareAsofMode !== 'strict_pit') return
+    setShareAsofMode(linkedShareAsofMode)
   }, [linkedShareAsofMode, reconnectMode])
   const reconnectModeConflict = reconnectMode !== null
     && !pickerContext.shareAsofModeInvalid
@@ -1127,6 +1129,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const sourceModeLabel = pickerContext.shareAsofModeInvalid
     ? '非法值（未指定有效口径）'
     : pickerContext.shareAsofMode !== null ? shareModeDisplay(pickerContext.shareAsofMode) : '未指定'
+  const handleShareAsofModeChange = (m: ShareAsofMode) => {
+    setShareAsofMode(m)
+    if (invalidModeKey !== null) setResolvedInvalidModeKey(invalidModeKey)
+  }
   const dismissPickerContext = () => {
     const next = new URLSearchParams(searchParams)
     next.delete('source')
@@ -1134,8 +1140,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     next.delete('snapshot_ver')
     next.delete('share_asof_mode')
     setSearchParams(next, { replace: true })
-    // 剥离完成后复位 dismissed 标记，同一实例再次导航到相同上下文链接时提示条正常重现
-    setDismissedContextKey(null)
+    setResolvedInvalidModeKey(null)
   }
 
   // 候选方案「载入复测」: 把保存的 23 项回测配置回填到表单 (字段缺失时保留当前值)
@@ -1255,6 +1260,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
 
   const backtestTask = useBacktestTask()
   const isPending = backtestTask?.isPending ?? false
+  // P3-2：恢复任务结束或失败时复位 reconnectMode=null 解除冲突提示，不重复 tryReconnect、不改已完成结果口径
+  useEffect(() => {
+    if (reconnectMode !== null && backtestTask && !backtestTask.isPending) {
+      setReconnectMode(null)
+    }
+  }, [reconnectMode, backtestTask])
+  const shareAsofModeBlockedRef = useRef(shareAsofModeBlocked)
+  shareAsofModeBlockedRef.current = shareAsofModeBlocked
   const saveCandidate = useMutation({
     mutationFn: () => {
       if (!result) throw new Error('暂无策略结果')
@@ -1479,11 +1492,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   }
 
   const handleRun = () => {
+    // 非法来源 share_asof_mode 硬拦截：新运行与任何重跑均须先显式选择合法口径或清除上下文
+    if (shareAsofModeBlocked) return
     if (backtestDataUnavailable) return
     if (overlayActive) {
       // 叠加: 子策略 >=2 才发; strategy_id 传占位 (服务端会覆盖成同一个值),
       // merge_mode 由用户切换决定 (默认 intersect), 权重均等。
       if (!overlayReady) return
+      setReconnectMode(null)
       runShareAsofModeRef.current = shareAsofMode
       startBacktest({
         strategy_id: EPHEMERAL_OVERLAY_STRATEGY_ID,
@@ -1515,6 +1531,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
       return
     }
     if (!selectedStrategy) return
+    setReconnectMode(null)
     const requestOverrides = detail
       ? normalizeStrategyOverrides(detail, overrides)
       : overrides
@@ -1572,6 +1589,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const regimeRecompute = useMutation({
     mutationFn: () => api.regimeRecompute(regimeGapStart ?? undefined, end || undefined),
     onSuccess: data => {
+      if (shareAsofModeBlockedRef.current) {
+        toast('来源口径非法未处理，已取消自动重跑回测', 'error')
+        return
+      }
       toast(`环境数据补算完成 (新增 ${data.computed} 天)，自动重新回测`, 'success')
       handleRun()
     },
@@ -1975,7 +1996,21 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
             </div>
             <div>来源口径（share_asof_mode）：{sourceModeLabel}</div>
             <div>回测页当前采用口径：{shareModeDisplay(shareAsofMode)}</div>
+            <div className="text-[10px] text-muted">as_of 与 snapshot_ver 仅用于观察计划冻结与溯源，不会传给回测引擎</div>
             <div className="text-amber-400/90">固定历史池回测存在事后选择偏差</div>
+            {shareAsofModeBlocked && (
+              <div role="alert" data-testid="invalid-share-asof-mode-blocker" className="space-y-1 rounded border border-amber-400/40 bg-amber-400/10 p-1.5 text-amber-200">
+                <div>来源 share_asof_mode 非法：已拦截新回测与重试（未代入默认口径）。请在下拉框显式选择合法口径，或点击确认当前口径，或忽略来源上下文。</div>
+                <button
+                  type="button"
+                  data-testid="confirm-current-share-mode-btn"
+                  onClick={() => { if (invalidModeKey !== null) setResolvedInvalidModeKey(invalidModeKey) }}
+                  className="rounded border border-amber-400/50 bg-surface px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-elevated"
+                >
+                  确认采用当前口径：{shareModeDisplay(shareAsofMode)}（不自动回测）
+                </button>
+              </div>
+            )}
             {reconnectModeConflict && (
               <div role="alert" className="text-amber-400">
                 当前恢复的回测口径为 {reconnectMode}，来源链接口径 {pickerContext.shareAsofMode} 未应用
@@ -2459,7 +2494,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
         </div>
         )}
 
-        <ShareAsofModeSelect value={shareAsofMode} onChange={setShareAsofMode} />
+        <ShareAsofModeSelect value={shareAsofMode} onChange={handleShareAsofModeChange} />
 
         {backtestDataUnavailable && (
           <div className="flex items-start gap-1.5 rounded-btn border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] leading-4 text-danger">
