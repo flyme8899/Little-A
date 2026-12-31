@@ -1138,7 +1138,8 @@ export function Layout() {
             与服务连接已断开 · 正在重连
           </div>
         )}
-        {streamStatus === 'connected' && streamDataStatus === 'recovering' && (
+        {/* 关闭实时行情时 SSE 仍连供告警但不刷行情，须 realtimeEnabled 门控防横幅常驻 */}
+        {realtimeEnabled && streamStatus === 'connected' && streamDataStatus === 'recovering' && (
           <div
             role="status"
             aria-live="polite"

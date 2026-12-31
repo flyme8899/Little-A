@@ -11,6 +11,8 @@ import {
   createNetworkDenyGuard,
 } from '@/test/item153SyntheticTestKit'
 
+const layoutMockState = vi.hoisted(() => ({ realtimeEnabled: true }))
+
 // 不 mock useQuoteStream：驱动真实 Hook + 真实 useSyncExternalStore 验证 Layout 横幅三态
 vi.mock('@/components/Toast', () => ({ ToastContainer: () => null, toast: vi.fn() }))
 vi.mock('@/components/AlertToast', () => ({ AlertToastContainer: () => null }))
@@ -27,7 +29,7 @@ vi.mock('@/lib/useSharedQueries', () => ({
   usePreferences: () => ({
     data: {
       nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false,
-      realtime_quotes_enabled: true, sse_refresh_pages: undefined,
+      realtime_quotes_enabled: layoutMockState.realtimeEnabled, sse_refresh_pages: undefined,
     },
   }),
   useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, paused: false, mode: 'none' } }),
@@ -85,6 +87,7 @@ async function flushMicrotasks() {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  layoutMockState.realtimeEnabled = true
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   esRegistry = createFakeEventSourceRegistry()
   guard = createNetworkDenyGuard({ EventSource: esRegistry.FakeEventSource })
@@ -160,4 +163,40 @@ it('Layout 横幅三态：首次打开不显示恢复提示；reconnecting → c
   await flushMicrotasks()
   expect(statusBanners()).toEqual([])
   expect(host.textContent).not.toContain(RECOVERING_TEXT)
+})
+
+it('Layout P2 门控：realtime_quotes_enabled=false 时断线重连仍保留断线横幅，但不展示「正在同步最新行情」', async () => {
+  layoutMockState.realtimeEnabled = false
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route path="/" element={<Layout />}>
+              <Route index element={<div>子页面内容</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await flushMicrotasks()
+
+  const es0 = esRegistry.instances[0]
+  act(() => es0.emitOpen())
+  expect(statusBanners()).toEqual([])
+
+  // 断线时原有重连横幅（告警连接提示）照常展示
+  act(() => es0.emitError())
+  expect(statusBanners()).toEqual([RECONNECT_TEXT])
+
+  // 重连握手成功：connected 但绝无常驻「正在同步最新行情」横幅
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(getQueryConfig().sse.reconnectDelay)
+  })
+  const es1 = esRegistry.instances[1]
+  act(() => es1.emitOpen())
+  expect(statusBanners()).toEqual([])
+  expect(host.textContent).not.toContain(RECOVERING_TEXT)
+  expect(host.textContent).not.toContain(RECONNECT_TEXT)
 })

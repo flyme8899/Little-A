@@ -662,3 +662,89 @@ it('B2 独立校验器 + 故障注入：过早宣称数据最新、旧序号覆�
   expect(outcomes).toHaveLength(4)
   expect(outcomes.every(o => o.kind === 'assertion_caught')).toBe(true)
 })
+
+it('B2 R2 边界：latest 抛错 / row=null / 跨日旧日期 / symbol 不一致均静默安全且不污染 klineLatest 与 kline 缓存', async () => {
+  setFocusSymbol(SYMBOL_A)
+  seedDailyA(22.22)
+  client.setQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A), {
+    symbol: SYMBOL_A, source: 'live', row: { date: D1, open: 22.22, high: 22.22, low: 22.22, close: 22.22, volume: 1000 },
+  })
+  await renderStream()
+  act(() => esRegistry.instances[0].emitOpen())
+  const es = esRegistry.instances[0]
+
+  // 1) 请求抛错：catch 静默吞掉，缓存与恢复状态不受污染
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_050_001, symbol_count: 5200 }))
+  await settle()
+  expect(latestState.calls).toHaveLength(1)
+  const failed = latestState.calls.splice(0, 1)[0]
+  await act(async () => { failed.reject(new Error('synthetic latest network error')) })
+  await settle()
+  expect(readDailyALastClose()).toBe(22.22)
+  expect(client.getQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A))?.row?.close).toBe(22.22)
+  expect(dataStatusText()).toBe('fresh')
+
+  // 2) row: null：不写缓存
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_050_002, symbol_count: 5200 }))
+  await settle()
+  await act(async () => { latestState.calls.splice(0, 1)[0].resolve({ symbol: SYMBOL_A, row: null, source: 'none' }) })
+  await settle()
+  expect(readDailyALastClose()).toBe(22.22)
+
+  // 3) 跨日旧日期行（D0 < 已缓存 D1）：kline 与 klineLatest 双双保持 D1=22.22，绝不部分覆写
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_050_003, symbol_count: 5200 }))
+  await settle()
+  await resolveLatestAt(0, { date: D0, close: 9.99 })
+  expect(readDailyALastClose()).toBe(22.22)
+  const kl = client.getQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A))
+  expect(kl?.row?.date).toBe(D1)
+  expect(kl?.row?.close).toBe(22.22)
+
+  // 4) 响应 symbol 与请求不一致：拒写
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_050_004, symbol_count: 5200 }))
+  await settle()
+  const wrongSym = latestState.calls.splice(0, 1)[0]
+  await act(async () => {
+    wrongSym.resolve({ symbol: '999999.SH', source: 'live', row: { date: D1, open: 88, high: 88, low: 88, close: 88, volume: 1 } })
+  })
+  await settle()
+  expect(readDailyALastClose()).toBe(22.22)
+  expect(client.getQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A))?.row?.close).toBe(22.22)
+})
+
+it('B2 R2 边界：A -> B -> A 跨股切回并发在途乱序回包，旧代次迟到不覆盖新代次', async () => {
+  const keyFor = (sym: string) => QK.kline(sym, '2026-12-01', D1, '')
+  client.setQueryData<KlineDailyResponse>(keyFor(SYMBOL_A), {
+    symbol: SYMBOL_A, rows: [{ date: D1, open: 20, high: 20, low: 20, close: 20, volume: 1000 }],
+  })
+  client.setQueryData<KlineDailyResponse>(keyFor(SYMBOL_B), {
+    symbol: SYMBOL_B, rows: [{ date: D1, open: 30, high: 30, low: 30, close: 30, volume: 1000 }],
+  })
+  await renderStream()
+  const es = esRegistry.instances[0]
+  act(() => es.emitOpen())
+
+  // A(gen1, ts 小) 挂起 → 切 B(gen2) 挂起 → 切回 A(gen3, ts 大) 挂起
+  setFocusSymbol(SYMBOL_A)
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_060_001, symbol_count: 5200 }))
+  setFocusSymbol(SYMBOL_B)
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_060_002, symbol_count: 5200 }))
+  setFocusSymbol(SYMBOL_A)
+  act(() => es.emitNamed('quotes_updated', { ts: 1_792_000_060_003, symbol_count: 5200 }))
+
+  expect(latestState.calls.map(c => c.symbol)).toEqual([SYMBOL_A, SYMBOL_B, SYMBOL_A])
+  expect(latestState.calls).toHaveLength(3)
+
+  // 最新 A gen3 先完成 → A 写入 22.22
+  await resolveLatestAt(2, { date: D1, close: PRICE_B })
+  expect(readDailyALastClose()).toBe(PRICE_B)
+
+  // 迟到的 A gen1（A->B->A 第一次发起）后到 11.11：gen 落后于已提交 gen3，必须丢弃
+  await resolveLatestAt(0, { date: D1, close: PRICE_A })
+  expect(readDailyALastClose()).toBe(PRICE_B)
+  expect(client.getQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A))?.row?.close).toBe(PRICE_B)
+
+  // B 的在途响应在当前焦点已切回 A 时亦不写 B 缓存
+  await resolveLatestAt(0, { date: D1, close: 99.99 })
+  expect(client.getQueryData<KlineDailyResponse>(keyFor(SYMBOL_B))?.rows.at(-1)?.close).toBe(30)
+})

@@ -6,7 +6,7 @@ import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
 import { pushAlertToasts } from '@/components/AlertToast'
 import { feedReviewEvent } from './reviewStore'
-import { api, type KlineDailyResponse, type StrategyAlertEvent } from './api'
+import { api, type KlineDailyLatestResponse, type KlineDailyResponse, type StrategyAlertEvent } from './api'
 
 // ===== 全局 SSE 连接状态 (模块级 store, 仿 AlertToast.tsx 模式) =====
 // 实时行情 SSE 断开时 UI 无感知 → 会漏掉策略告警。这里暴露连接状态,
@@ -192,6 +192,8 @@ export function useQuoteStream(
       // sse-starlette ping 心跳走 SSE comment，不会到达这里
 
       es.addEventListener('quotes_updated', (e) => {
+        // 旧 ES 实例回调或组件卸载后派发直接忽略
+        if (disposed || esRef.current !== es) return
         // 实时行情未开启时不处理行情刷新
         if (!enabledRef.current) return
         const eventTs = _parseQuotesUpdatedTs(e)
@@ -239,13 +241,27 @@ export function useQuoteStream(
           void api.klineDailyLatest(symbol)
             .then((latest) => {
               if (disposed || _focusSymbol !== symbol || !latest.row) return
+              if (latest.symbol && latest.symbol !== symbol) return
               const committed = _focusCommitted.get(symbol)
               if (committed && (gen < committed.gen || eventTs < committed.eventTs)) return
+              // klineLatest 与 kline 缓存统一跨日防回退：早于任一已缓存尾日则整体拒写，不部分提交
+              const latestDate = String(latest.row.date).slice(0, 10)
+              const latestKey = klineDailyLatestQueryOptions(symbol).queryKey
+              const cachedLatest = qc.getQueryData<KlineDailyLatestResponse>(latestKey)
+              const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+              const candidateDates = [
+                cachedLatest?.row?.date,
+                ...queries.map(q => (q.state.data as KlineDailyResponse | undefined)?.rows.at(-1)?.date),
+              ]
+                .map(d => (d == null ? '' : String(d).slice(0, 10)))
+                .filter(Boolean)
+              const maxCachedDate = candidateDates.length > 0
+                ? candidateDates.reduce((a, b) => (b > a ? b : a))
+                : null
+              if (maxCachedDate !== null && latestDate < maxCachedDate) return
               const acceptedVersion = committed?.eventTs
               _focusCommitted.set(symbol, { gen, eventTs })
-              qc.setQueryData(klineDailyLatestQueryOptions(symbol).queryKey, latest)
-              const latestDate = String(latest.row.date).slice(0, 10)
-              const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+              qc.setQueryData(latestKey, latest)
               for (const query of queries) {
                 const start = String(query.queryKey[2] ?? '')
                 const end = String(query.queryKey[3] ?? '')
