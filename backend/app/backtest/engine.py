@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -44,9 +45,253 @@ from app.backtest.stats_v2 import cvar_95, kelly_fraction, sqn, ulcer_index
 from app.config import settings
 from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.parquet import scan_enriched_parquet
+from app.price_limits import (
+    MAIN_BOARD_ST_LIMIT_CHANGE_DATE,
+    numpy_limit_pct_vectors,
+    numpy_limit_price,
+)
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
+
+SLIPPAGE_MODELS = ("percent", "bps", "ticks", "rounded")
+_DEFAULT_TICK_SIZE_BY_ASSET = {"stock": 0.01, "etf": 0.001}
+
+
+def _new_cost_ledger() -> dict[str, float]:
+    return {
+        "gross_pnl": 0.0,
+        "net_pnl": 0.0,
+        "commission": 0.0,
+        "stamp_duty": 0.0,
+        "slippage": 0.0,
+        "entry_exec_notional": 0.0,
+    }
+
+
+def _zero_cost_attribution() -> dict:
+    return {
+        "gross_return": 0.0,
+        "net_return": 0.0,
+        "total_commission": 0.0,
+        "total_stamp_duty": 0.0,
+        "total_slippage_cost": 0.0,
+        "total_trading_cost": 0.0,
+        "cost_drag_pct": 0.0,
+        "cost_conservation_ok": True,
+        "cost_conservation_error": 0.0,
+    }
+
+
+def _accumulate_open_position_cost(
+    ledger: dict[str, float],
+    *,
+    shares: float,
+    entry_ref_price: float,
+    entry_exec_price: float,
+    entry_value: float,
+    mark_price: float,
+    commission_pct: float,
+    slippage_rate: float,
+) -> None:
+    """补计期末未平仓持仓的买入佣金/滑点与按末日收盘价计的浮动毛/净盈亏。"""
+    entry_exec_notional = shares * entry_exec_price
+    buy_commission = entry_exec_notional * commission_pct
+    if slippage_rate > 0:
+        buy_slippage = entry_exec_notional * slippage_rate
+    else:
+        buy_slippage = max(entry_exec_notional - shares * entry_ref_price, 0.0)
+    gross_pnl = shares * (mark_price - entry_ref_price)
+    net_pnl = shares * mark_price - entry_value
+    ledger["gross_pnl"] += gross_pnl
+    ledger["net_pnl"] += net_pnl
+    ledger["commission"] += buy_commission
+    ledger["slippage"] += buy_slippage
+    ledger["entry_exec_notional"] += entry_exec_notional
+
+
+def _compound_daily_sample_return(
+    trades: list[TradeRecord],
+    trade_returns: list[float],
+) -> float:
+    """与独立候选 net_return 同口径：按退出日取样本均值再逐日复利。"""
+    daily_returns: dict[str, list[float]] = {}
+    for trade, value in zip(trades, trade_returns, strict=True):
+        daily_returns.setdefault(str(trade.exit_date)[:10], []).append(float(value))
+    equity = 1.0
+    for date_key in sorted(daily_returns):
+        values = daily_returns[date_key]
+        avg_ret = sum(values) / len(values) if values else 0.0
+        equity *= 1 + avg_ret
+    return equity - 1.0
+
+
+def _accumulate_trade_cost(
+    ledger: dict[str, float],
+    *,
+    shares: float,
+    entry_ref_price: float,
+    entry_exec_price: float,
+    exit_ref_price: float,
+    exit_exec_price: float,
+    commission_pct: float,
+    stamp_tax_pct: float,
+    slippage_rate: float,
+) -> None:
+    """把一笔（或一笔部分）平仓的毛/净盈亏与成本拆分累加进 ledger。
+
+    percent 模型: 滑点是买卖名义金额的固定比例 (与既有口径完全一致);
+    价格级模型: 滑点 = 参考价与不利执行价之间的价差 * 股数。
+    """
+    entry_ref_notional = shares * entry_ref_price
+    entry_exec_notional = shares * entry_exec_price
+    exit_ref_notional = shares * exit_ref_price
+    exit_exec_notional = shares * exit_exec_price
+    if slippage_rate > 0:
+        buy_slippage = entry_exec_notional * slippage_rate
+        sell_slippage = exit_exec_notional * slippage_rate
+    else:
+        buy_slippage = max(entry_exec_notional - entry_ref_notional, 0.0)
+        sell_slippage = max(exit_ref_notional - exit_exec_notional, 0.0)
+    buy_commission = entry_exec_notional * commission_pct
+    sell_commission = exit_exec_notional * commission_pct
+    sell_stamp = exit_exec_notional * stamp_tax_pct
+    gross_pnl = exit_ref_notional - entry_ref_notional
+    net_pnl = gross_pnl - (
+        buy_commission + sell_commission + sell_stamp + buy_slippage + sell_slippage
+    )
+    ledger["gross_pnl"] += gross_pnl
+    ledger["net_pnl"] += net_pnl
+    ledger["commission"] += buy_commission + sell_commission
+    ledger["stamp_duty"] += sell_stamp
+    ledger["slippage"] += buy_slippage + sell_slippage
+    ledger["entry_exec_notional"] += entry_exec_notional
+
+
+def _ledger_from_trades(trades: list[TradeRecord], config: MatcherConfig) -> dict[str, float]:
+    """percent 模型的纯事后成本归因 (仅旧 legacy 撮合路径使用)。"""
+    ledger = _new_cost_ledger()
+    buy_cost = config.buy_cost_pct()
+    sell_cost = config.sell_cost_pct()
+    commission_pct = config._commission_pct()
+    stamp_pct = config.stamp_tax_pct if config.stamp_tax_pct is not None else 0.0
+    slippage_rate = config.slippage_bps / 10000.0
+    for trade in trades:
+        if trade.shares > 0 and trade.entry_value > 0 and trade.exit_value >= 0:
+            entry_value = float(trade.entry_value)
+            exit_value = float(trade.exit_value)
+            shares = float(trade.shares)
+            buy_notional = entry_value / (1 + buy_cost) if (1 + buy_cost) > 0 else entry_value
+            sell_notional = exit_value / (1 - sell_cost) if (1 - sell_cost) > 0 else exit_value
+            entry_exec = buy_notional / shares
+            exit_exec = sell_notional / shares
+            _accumulate_trade_cost(
+                ledger,
+                shares=shares,
+                entry_ref_price=entry_exec,
+                entry_exec_price=entry_exec,
+                exit_ref_price=exit_exec,
+                exit_exec_price=exit_exec,
+                commission_pct=commission_pct,
+                stamp_tax_pct=stamp_pct,
+                slippage_rate=slippage_rate,
+            )
+        elif trade.entry_price > 0:
+            shares = float(trade.shares) if trade.shares > 0 else 100.0
+            _accumulate_trade_cost(
+                ledger,
+                shares=shares,
+                entry_ref_price=float(trade.entry_price),
+                entry_exec_price=float(trade.entry_price),
+                exit_ref_price=float(trade.exit_price),
+                exit_exec_price=float(trade.exit_price),
+                commission_pct=commission_pct,
+                stamp_tax_pct=stamp_pct,
+                slippage_rate=slippage_rate,
+            )
+    return ledger
+
+
+def _build_cost_attribution(
+    ledger: dict[str, float],
+    *,
+    net_return: float,
+    base_amount: float,
+    actual_net_pnl: float | None = None,
+    gross_return_override: float | None = None,
+    cost_drag_pct_override: float | None = None,
+) -> dict:
+    total_commission = ledger["commission"]
+    total_stamp_duty = ledger["stamp_duty"]
+    total_slippage_cost = ledger["slippage"]
+    total_trading_cost = total_commission + total_stamp_duty + total_slippage_cost
+    base = base_amount if base_amount > 0 else 0.0
+    if gross_return_override is not None:
+        gross_return = float(gross_return_override)
+        cost_drag_pct = (
+            float(cost_drag_pct_override)
+            if cost_drag_pct_override is not None
+            else gross_return - net_return
+        )
+    elif actual_net_pnl is not None and base > 0:
+        net_return = actual_net_pnl / base
+        gross_return = ledger["gross_pnl"] / base
+        cost_drag_pct = gross_return - net_return
+    else:
+        cost_drag_pct = total_trading_cost / base if base > 0 else 0.0
+        gross_return = net_return + cost_drag_pct
+    if actual_net_pnl is None:
+        conservation_error = (ledger["gross_pnl"] - ledger["net_pnl"]) - total_trading_cost
+    else:
+        conservation_error = (ledger["gross_pnl"] - actual_net_pnl) - total_trading_cost
+    return {
+        "gross_return": gross_return,
+        "net_return": net_return,
+        "total_commission": total_commission,
+        "total_stamp_duty": total_stamp_duty,
+        "total_slippage_cost": total_slippage_cost,
+        "total_trading_cost": total_trading_cost,
+        "cost_drag_pct": cost_drag_pct,
+        "cost_conservation_ok": bool(abs(conservation_error) <= 1e-6 * max(1.0, abs(total_trading_cost))),
+        "cost_conservation_error": conservation_error,
+    }
+
+
+def _matrix_limit_bounds(
+    matrix: MarketMatrix,
+    time_id: int,
+    asset_id: int,
+    legacy_pct: np.ndarray | None,
+    current_pct: np.ndarray | None,
+) -> tuple[float | None, float | None]:
+    """当日有效涨停价/跌停价；无前收或未知涨跌幅时返回 None 不 clamp。"""
+    if legacy_pct is None or current_pct is None or time_id <= 0:
+        return None, None
+    previous_close = float("nan")
+    for t in range(time_id - 1, -1, -1):
+        value = float(matrix.close[t, asset_id])
+        if math.isfinite(value) and value > 0:
+            previous_close = value
+            break
+    if not math.isfinite(previous_close):
+        return None, None
+    trade_date = matrix.timestamp_labels[time_id][:10]
+    pct_row = (
+        legacy_pct
+        if trade_date < MAIN_BOARD_ST_LIMIT_CHANGE_DATE.isoformat()
+        else current_pct
+    )
+    pct = float(pct_row[asset_id])
+    if not math.isfinite(pct) or pct <= 0:
+        return None, None
+    prev_arr = np.array([previous_close], dtype=np.float64)
+    pct_arr = np.array([pct], dtype=np.float64)
+    up_price = float(numpy_limit_price(prev_arr, pct_arr, up=True)[0])
+    down_price = float(numpy_limit_price(prev_arr, pct_arr, up=False)[0])
+    return (
+        up_price if math.isfinite(up_price) and up_price > 0 else None,
+        down_price if math.isfinite(down_price) and down_price > 0 else None,
+    )
 
 
 def _matrix_entry_score(matrix: MarketMatrix, time_id: int, asset_id: int) -> float:
@@ -253,6 +498,12 @@ class MatcherConfig:
     commission_pct: float | None = 0.00025
     stamp_tax_pct: float | None = 0.0005
     slippage_bps: float = 5.0
+    # 滑点模型: 默认 percent = 既有口径 (slippage_bps 折入买卖成本率, 0 漂移);
+    # bps = 固定基点不利价差; ticks = 不利方向移动 slippage_ticks 个最小价位并取整;
+    # rounded = 不额外移动, 只按最小价位向不利方向取整。
+    slippage_model: Literal["percent", "bps", "ticks", "rounded"] = "percent"
+    slippage_ticks: float = 0.0
+    tick_size: float | None = None
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
     trailing_stop_pct: float | None = None
@@ -281,6 +532,36 @@ class MatcherConfig:
         if self.exit_fill is None:
             self.exit_fill = self.matching
         self.volume_limit = normalize_volume_limit(self.volume_limit)
+        for name, value, min_value in (
+            ("fees_pct", self.fees_pct, 0.0),
+            ("commission_pct", self.commission_pct, 0.0),
+            ("stamp_tax_pct", self.stamp_tax_pct, 0.0),
+            ("slippage_bps", self.slippage_bps, 0.0),
+            ("slippage_ticks", self.slippage_ticks, 0.0),
+        ):
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError(f"{name} 必须为有限数值")
+            if float(value) < min_value:
+                raise ValueError(f"{name} 不能为负")
+        if self.tick_size is not None:
+            if (
+                isinstance(self.tick_size, bool)
+                or not isinstance(self.tick_size, (int, float))
+                or not math.isfinite(float(self.tick_size))
+            ):
+                raise ValueError("tick_size 必须为有限数值")
+            if float(self.tick_size) <= 0:
+                raise ValueError("tick_size 必须为正数")
+        if self.slippage_model not in SLIPPAGE_MODELS:
+            raise ValueError(
+                f"slippage_model 仅支持 {'/'.join(SLIPPAGE_MODELS)}: {self.slippage_model!r}"
+            )
 
     def _commission_pct(self) -> float:
         # commission_pct 显式给出时优先, 否则回退 fees_pct (向后兼容双边佣金)。
@@ -288,12 +569,75 @@ class MatcherConfig:
 
     def buy_cost_pct(self) -> float:
         # 买入腿: 佣金 + 滑点。
-        return self._commission_pct() + self.slippage_bps / 10000.0
+        if self.slippage_model == "percent":
+            return self._commission_pct() + self.slippage_bps / 10000.0
+        return self._commission_pct()
 
     def sell_cost_pct(self) -> float:
         # 卖出腿: 佣金 + 印花税 + 滑点。印花税未设时为 0 (向后兼容)。
         stamp = self.stamp_tax_pct if self.stamp_tax_pct is not None else 0.0
-        return self._commission_pct() + stamp + self.slippage_bps / 10000.0
+        if self.slippage_model == "percent":
+            return self._commission_pct() + stamp + self.slippage_bps / 10000.0
+        return self._commission_pct() + stamp
+
+    def resolved_tick_size(self) -> float:
+        if self.tick_size is not None:
+            return float(self.tick_size)
+        return float(_DEFAULT_TICK_SIZE_BY_ASSET.get(self.asset_type, 0.01))
+
+    def apply_slippage_price(
+        self,
+        price: float,
+        side: Literal["buy", "sell"],
+        *,
+        limit_up_price: float | None = None,
+        limit_down_price: float | None = None,
+    ) -> float | None:
+        """把参考成交价换算为含滑点的不利执行价; 非法/非正结果返回 None。"""
+        if not math.isfinite(price) or price <= 0:
+            return None
+        if self.slippage_model == "percent":
+            return float(price)
+        if self.slippage_model == "bps":
+            rate = self.slippage_bps / 10000.0
+            adjusted = price * (1 + rate) if side == "buy" else price * (1 - rate)
+        else:  # rounded
+            tick = self.resolved_tick_size()
+            if self.slippage_model == "ticks":
+                shift = float(self.slippage_ticks) * tick
+                raw = price + shift if side == "buy" else price - shift
+            else:
+                raw = price
+            if not math.isfinite(raw) or raw <= 0:
+                return None
+            scaled = raw / tick
+            nearest = round(scaled)
+            if abs(scaled - nearest) <= 1e-9:
+                steps = nearest
+            elif side == "buy":
+                steps = math.ceil(scaled)
+            else:
+                steps = math.floor(scaled)
+            adjusted = steps * tick
+        if not math.isfinite(adjusted) or adjusted <= 0:
+            return None
+        if side == "buy":
+            if (
+                limit_up_price is not None
+                and math.isfinite(limit_up_price)
+                and limit_up_price > 0
+            ):
+                adjusted = max(price, min(adjusted, float(limit_up_price)))
+        else:
+            if (
+                limit_down_price is not None
+                and math.isfinite(limit_down_price)
+                and limit_down_price > 0
+            ):
+                adjusted = min(price, max(adjusted, float(limit_down_price)))
+        if not math.isfinite(adjusted) or adjusted <= 0:
+            return None
+        return round(float(adjusted), 10)
 
 
 @dataclass
@@ -894,6 +1238,8 @@ class BacktestEngine:
         exit_signal_ids: list[str] | None = None,
     ) -> SimResult:
         """纯 NumPy 撮合模拟 — 逐 symbol 状态机。"""
+        if config.slippage_model != "percent":
+            raise ValueError("legacy 撮合路径仅支持 slippage_model=percent")
         if panel.is_empty():
             return self._empty_result()
 
@@ -1011,6 +1357,13 @@ class BacktestEngine:
         d_min = date_min.item() if hasattr(date_min, "item") else date_min
         d_max = date_max.item() if hasattr(date_max, "item") else date_max
         stats = self._calc_stats(trades, config.initial_capital, d_min, d_max)
+        stats.update(
+            _build_cost_attribution(
+                _ledger_from_trades(trades, config),
+                net_return=float(stats.get("total_return", 0.0) or 0.0),
+                base_amount=float(config.initial_capital),
+            )
+        )
         per_symbol = self._calc_per_symbol(trades)
 
         return SimResult(
@@ -1074,6 +1427,16 @@ class BacktestEngine:
         exit_prices = matrix.open if config.exit_fill == "open_t+1" else matrix.close
         buy_cost_pct = config.buy_cost_pct()
         sell_cost_pct = config.sell_cost_pct()
+        cost_ledger = _new_cost_ledger()
+        gross_returns: list[float] = []
+        commission_pct = config._commission_pct()
+        stamp_tax_pct = config.stamp_tax_pct if config.stamp_tax_pct is not None else 0.0
+        slippage_rate = config.slippage_bps / 10000.0 if config.slippage_model == "percent" else 0.0
+        limit_pct_legacy = limit_pct_current = None
+        if config.slippage_model != "percent":
+            limit_pct_legacy, limit_pct_current = numpy_limit_pct_vectors(
+                matrix.symbols, matrix.names
+            )
         trades: list[TradeRecord] = []
         execution_stats = {
             "buy_invalid_price": 0,
@@ -1274,13 +1637,49 @@ class BacktestEngine:
                 pos["blocked_exit_days"] += 1
                 _count("sell_volume_limit")
                 return False
-            exit_price = float(override) if override is not None else _refill(
+            exit_ref_price = float(override) if override is not None else _refill(
                 time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
             )
+            _limit_up, limit_down = (
+                _matrix_limit_bounds(
+                    matrix, time_id, asset_id, limit_pct_legacy, limit_pct_current
+                )
+                if limit_pct_legacy is not None
+                else (None, None)
+            )
+            exit_price = config.apply_slippage_price(
+                exit_ref_price, "sell", limit_down_price=limit_down
+            )
+            if exit_price is None:
+                if not pos.get("pending_exit_reason"):
+                    pos["pending_exit_reason"] = reason
+                    pos["pending_exit_signal_date"] = signal_date
+                    pos["pending_exit_signal_id"] = signal_id
+                    _count("pending_exit")
+                pos["blocked_exit_days"] += 1
+                _count("sell_invalid_price")
+                return False
             shares = 100.0
             entry_value = shares * pos["entry_price"] * (1 + buy_cost_pct)
             exit_value = shares * exit_price * (1 - sell_cost_pct)
             pnl_amount = exit_value - entry_value
+            entry_ref_price = float(pos["entry_ref_price"])
+            gross_returns.append(
+                (exit_ref_price - entry_ref_price) / entry_ref_price
+                if entry_ref_price > 0
+                else 0.0
+            )
+            _accumulate_trade_cost(
+                cost_ledger,
+                shares=shares,
+                entry_ref_price=entry_ref_price,
+                entry_exec_price=float(pos["entry_price"]),
+                exit_ref_price=exit_ref_price,
+                exit_exec_price=exit_price,
+                commission_pct=commission_pct,
+                stamp_tax_pct=stamp_tax_pct,
+                slippage_rate=slippage_rate,
+            )
             trades.append(TradeRecord(
                 symbol=matrix.symbols[asset_id],
                 name=matrix.names[asset_id],
@@ -1349,7 +1748,22 @@ class BacktestEngine:
             if not future_times:
                 _count("sell_no_future")
                 continue
-            entry_price = _refill(time_id, asset_id, "buy", float(entry_prices[time_id, asset_id]))
+            entry_ref_price = _refill(
+                time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
+            )
+            limit_up, _limit_down = (
+                _matrix_limit_bounds(
+                    matrix, time_id, asset_id, limit_pct_legacy, limit_pct_current
+                )
+                if limit_pct_legacy is not None
+                else (None, None)
+            )
+            entry_price = config.apply_slippage_price(
+                entry_ref_price, "buy", limit_up_price=limit_up
+            )
+            if entry_price is None:
+                _count("buy_invalid_price")
+                continue
             entry_date = matrix.timestamp_labels[time_id][:10]
             pos = {
                 "entry_time": time_id,
@@ -1361,6 +1775,7 @@ class BacktestEngine:
                     int(matrix.entry_signal_code[time_id, asset_id]), matrix.entry_signal_ids
                 ),
                 "entry_price": entry_price,
+                "entry_ref_price": entry_ref_price,
                 "entry_score": score,
                 "hold_days": 0,
                 "max_high": max(entry_price, float(matrix.high[time_id, asset_id])),
@@ -1413,6 +1828,17 @@ class BacktestEngine:
             execution_stats,
             options=options,
         )
+        net_return = float(result.stats.get("total_return", 0.0) or 0.0)
+        gross_return = _compound_daily_sample_return(trades, gross_returns)
+        result.stats.update(
+            _build_cost_attribution(
+                cost_ledger,
+                net_return=net_return,
+                base_amount=0.0,
+                gross_return_override=gross_return,
+                cost_drag_pct_override=gross_return - net_return,
+            )
+        )
         result.stats["market_matrix_shape"] = list(matrix.shape)
         result.stats["market_matrix_bytes"] = matrix.nbytes
         return result
@@ -1443,6 +1869,8 @@ class BacktestEngine:
         exit_signal_ids: list[str] | None = None,
     ) -> SimResult:
         """全量候选独立执行：每个买入信号都是独立样本, 不受资金/仓位限制。"""
+        if config.slippage_model != "percent":
+            raise ValueError("legacy 撮合路径仅支持 slippage_model=percent")
         if panel.is_empty():
             return self._empty_result()
 
@@ -1562,6 +1990,7 @@ class BacktestEngine:
         score_min = getattr(config, "score_min", None)
         score_max = getattr(config, "score_max", None)
         trades: list[TradeRecord] = []
+        gross_returns: list[float] = []
         execution_stats: dict[str, int] = {
             "buy_invalid_price": 0,
             "buy_suspended": 0,
@@ -1746,6 +2175,12 @@ class BacktestEngine:
             exit_value = shares * exit_price * (1 - sell_cost_pct)
             pnl_amount = exit_value - entry_value
             pnl_pct = pnl_amount / entry_value if entry_value > 0 else 0.0
+            entry_ref_price = float(pos["entry_price"])
+            gross_returns.append(
+                (exit_price - entry_ref_price) / entry_ref_price
+                if entry_ref_price > 0
+                else 0.0
+            )
             trades.append(TradeRecord(
                 symbol=str(pos["symbol"]),
                 name=str(pos.get("name", "")),
@@ -1882,7 +2317,20 @@ class BacktestEngine:
                         force=True,
                     )
 
-        return self._calc_independent_candidate_result(trades, n_candidates, execution_stats)
+        result = self._calc_independent_candidate_result(trades, n_candidates, execution_stats)
+        ledger = _ledger_from_trades(trades, config)
+        net_return = float(result.stats.get("total_return", 0.0) or 0.0)
+        gross_return = _compound_daily_sample_return(trades, gross_returns)
+        result.stats.update(
+            _build_cost_attribution(
+                ledger,
+                net_return=net_return,
+                base_amount=0.0,
+                gross_return_override=gross_return,
+                cost_drag_pct_override=gross_return - net_return,
+            )
+        )
+        return result
 
     # ── 分钟K精确成交 ──────────────────────────────────
 
@@ -2099,6 +2547,15 @@ class BacktestEngine:
         exit_prices = matrix.open if config.exit_fill == "open_t+1" else matrix.close
         buy_cost_pct = config.buy_cost_pct()
         sell_cost_pct = config.sell_cost_pct()
+        cost_ledger = _new_cost_ledger()
+        commission_pct = config._commission_pct()
+        stamp_tax_pct = config.stamp_tax_pct if config.stamp_tax_pct is not None else 0.0
+        slippage_rate = config.slippage_bps / 10000.0 if config.slippage_model == "percent" else 0.0
+        limit_pct_legacy = limit_pct_current = None
+        if config.slippage_model != "percent":
+            limit_pct_legacy, limit_pct_current = numpy_limit_pct_vectors(
+                matrix.symbols, matrix.names
+            )
         cash = float(config.initial_capital)
         peak = cash
         max_positions = max(int(config.max_positions), 0)
@@ -2249,7 +2706,7 @@ class BacktestEngine:
             signal_date: str,
             sold_today: set[int],
             override: float | None = None,
-        ) -> bool:
+        ) -> str:
             nonlocal cash
             pos = positions[asset_id]
             held = float(pos["shares"])
@@ -2262,15 +2719,38 @@ class BacktestEngine:
                 _matrix_volume_limit(matrix, config.volume_limit),
             )
             if status == "none":
-                return False
+                return "volume_limit"
             partial = status == "partial"
             if partial:
                 _count("sell_volume_capped")
-            exit_price = float(override) if override is not None else _refill_price(
+            exit_ref_price = float(override) if override is not None else _refill_price(
                 time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
             )
+            _limit_up, limit_down = (
+                _matrix_limit_bounds(
+                    matrix, time_id, asset_id, limit_pct_legacy, limit_pct_current
+                )
+                if limit_pct_legacy is not None
+                else (None, None)
+            )
+            exit_price = config.apply_slippage_price(
+                exit_ref_price, "sell", limit_down_price=limit_down
+            )
+            if exit_price is None:
+                return "invalid_price"
             exit_value = fill_shares * exit_price * (1 - sell_cost_pct)
             cash += exit_value
+            _accumulate_trade_cost(
+                cost_ledger,
+                shares=fill_shares,
+                entry_ref_price=float(pos["entry_ref_price"]),
+                entry_exec_price=float(pos["entry_price"]),
+                exit_ref_price=exit_ref_price,
+                exit_exec_price=exit_price,
+                commission_pct=commission_pct,
+                stamp_tax_pct=stamp_tax_pct,
+                slippage_rate=slippage_rate,
+            )
             sold_today.add(asset_id)
             signal_id = (
                 pos.get("pending_exit_signal_id")
@@ -2300,7 +2780,7 @@ class BacktestEngine:
             else:
                 trades.append(record)
                 positions.pop(asset_id, None)
-            return True
+            return "ok"
 
         def _try_sell(
             time_id: int,
@@ -2336,7 +2816,8 @@ class BacktestEngine:
                 )
                 _count(blocked)
                 return False
-            if not _sell(time_id, asset_id, reason, signal_date, sold_today, override):
+            outcome = _sell(time_id, asset_id, reason, signal_date, sold_today, override)
+            if outcome != "ok":
                 _mark_pending(
                     asset_id,
                     reason,
@@ -2344,7 +2825,10 @@ class BacktestEngine:
                     signal_id,
                     next_open=minute_trigger,
                 )
-                _count("sell_volume_limit")
+                if outcome == "invalid_price":
+                    _count("sell_invalid_price")
+                else:
+                    _count("sell_volume_limit")
                 sold_today.add(asset_id)
                 return False
             return True
@@ -2481,9 +2965,23 @@ class BacktestEngine:
                             if allocation <= 0:
                                 _count("buy_exposure")
                                 continue
-                            entry_price = _refill_price(
+                            entry_ref_price = _refill_price(
                                 time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
                             )
+                            limit_up, _limit_down = (
+                                _matrix_limit_bounds(
+                                    matrix, time_id, asset_id,
+                                    limit_pct_legacy, limit_pct_current,
+                                )
+                                if limit_pct_legacy is not None
+                                else (None, None)
+                            )
+                            entry_price = config.apply_slippage_price(
+                                entry_ref_price, "buy", limit_up_price=limit_up
+                            )
+                            if entry_price is None:
+                                _count("buy_invalid_price")
+                                continue
                             shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
                             entry_value = shares * entry_price * (1 + buy_cost_pct)
                             if shares <= 0:
@@ -2520,6 +3018,7 @@ class BacktestEngine:
                                     int(matrix.entry_signal_code[time_id, asset_id]), matrix.entry_signal_ids
                                 ),
                                 "entry_price": entry_price,
+                                "entry_ref_price": entry_ref_price,
                                 "entry_value": entry_value,
                                 "shares": shares,
                                 "lots": shares / 100,
@@ -2575,6 +3074,31 @@ class BacktestEngine:
             (time.perf_counter() - statistics_started) * 1000,
             1,
         )
+        for asset_id, pos in positions.items():
+            mark_price = float(last_close[asset_id])
+            if not _valid_price(mark_price):
+                mark_price = float(pos["entry_price"])
+            _accumulate_open_position_cost(
+                cost_ledger,
+                shares=float(pos["shares"]),
+                entry_ref_price=float(pos["entry_ref_price"]),
+                entry_exec_price=float(pos["entry_price"]),
+                entry_value=float(pos["entry_value"]),
+                mark_price=mark_price,
+                commission_pct=commission_pct,
+                slippage_rate=slippage_rate,
+            )
+        actual_net_pnl = (
+            float(cash) + _market_value() - float(config.initial_capital)
+        )
+        stats.update(
+            _build_cost_attribution(
+                cost_ledger,
+                net_return=float(stats.get("total_return", 0.0) or 0.0),
+                base_amount=float(config.initial_capital),
+                actual_net_pnl=actual_net_pnl,
+            )
+        )
         stats["execution"] = execution_stats
         stats["pending_exit_positions"] = sum(1 for pos in positions.values() if pos.get("pending_exit_reason"))
         stats["market_matrix_shape"] = [time_count, asset_count]
@@ -2603,6 +3127,8 @@ class BacktestEngine:
         exit_signal_ids: list[str] | None = None,
     ) -> SimResult:
         """账户级组合回测：日线信号 → 成交约束 → 仓位/现金撮合。"""
+        if config.slippage_model != "percent":
+            raise ValueError("legacy 撮合路径仅支持 slippage_model=percent")
         if panel.is_empty():
             return self._empty_result()
 
@@ -2685,6 +3211,10 @@ class BacktestEngine:
 
         buy_cost_pct = config.buy_cost_pct()
         sell_cost_pct = config.sell_cost_pct()
+        cost_ledger = _new_cost_ledger()
+        commission_pct = config._commission_pct()
+        stamp_tax_pct = config.stamp_tax_pct if config.stamp_tax_pct is not None else 0.0
+        slippage_rate = config.slippage_bps / 10000.0
         cash = float(config.initial_capital)
         peak = cash
         max_positions = max(int(config.max_positions), 0)
@@ -2890,6 +3420,17 @@ class BacktestEngine:
                 exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
             exit_value = fill_shares * exit_price * (1 - sell_cost_pct)
             cash += exit_value
+            _accumulate_trade_cost(
+                cost_ledger,
+                shares=fill_shares,
+                entry_ref_price=float(pos["entry_price"]),
+                entry_exec_price=float(pos["entry_price"]),
+                exit_ref_price=exit_price,
+                exit_exec_price=exit_price,
+                commission_pct=commission_pct,
+                stamp_tax_pct=stamp_tax_pct,
+                slippage_rate=slippage_rate,
+            )
             sold_today.add(sym)
             signal_id = _resolve_signal_id(panel, idx, exit_signal_ids) if reason == "signal" else None
             record = _settle_exit_slice(
@@ -3196,6 +3737,29 @@ class BacktestEngine:
             drawdown_curve.append({"date": d_str[:10], "value": round(float(dd), 4)})
 
         stats = self._calc_portfolio_stats(equity_curve, trades, config.initial_capital)
+        for sym, pos in positions.items():
+            mark_price = float(last_close.get(sym, pos["entry_price"]))
+            if not _valid_price(mark_price):
+                mark_price = float(pos["entry_price"])
+            _accumulate_open_position_cost(
+                cost_ledger,
+                shares=float(pos["shares"]),
+                entry_ref_price=float(pos["entry_price"]),
+                entry_exec_price=float(pos["entry_price"]),
+                entry_value=float(pos["entry_value"]),
+                mark_price=mark_price,
+                commission_pct=commission_pct,
+                slippage_rate=slippage_rate,
+            )
+        actual_net_pnl = float(cash) + _market_value() - float(config.initial_capital)
+        stats.update(
+            _build_cost_attribution(
+                cost_ledger,
+                net_return=float(stats.get("total_return", 0.0) or 0.0),
+                base_amount=float(config.initial_capital),
+                actual_net_pnl=actual_net_pnl,
+            )
+        )
         stats["execution"] = execution_stats
         stats["pending_exit_positions"] = sum(1 for p in positions.values() if p.get("pending_exit_reason"))
         per_symbol = self._calc_per_symbol(trades)
@@ -3645,7 +4209,11 @@ class BacktestEngine:
     def _empty_result() -> SimResult:
         return SimResult(
             equity_curve=[], drawdown_curve=[], trades=[],
-            per_symbol_stats=[], stats={"error": "no data or no signals"},
+            per_symbol_stats=[],
+            stats={
+                "error": "no data or no signals",
+                **_zero_cost_attribution(),
+            },
         )
 
     # ── 截面工具 (因子回测用) ─────────────────────────

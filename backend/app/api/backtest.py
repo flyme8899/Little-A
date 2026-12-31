@@ -62,6 +62,8 @@ FACTOR_MAX_SYMBOLS = 1000
 # 避免脏输入流入 Polars / 撮合引擎后才以 500 或静默怪结果暴露。
 MAX_FEE_RATE = 0.05          # fees_pct / commission_pct / stamp_tax_pct 单边上限 5%
 MAX_SLIPPAGE_BPS = 500.0     # 滑点上限 500bp (=5%)
+MAX_SLIPPAGE_TICKS = 10_000.0
+MAX_TICK_SIZE = 1.0
 MAX_HOLD_DAYS_LIMIT = 2500   # 最长持有 / 窗口（约 10 年交易日）
 MAX_POSITIONS_LIMIT = 1000
 MAX_INITIAL_CAPITAL = 1e12   # 初始资金上限 1 万亿
@@ -541,6 +543,12 @@ class StrategyBacktestRequest(BaseModel):
     commission_pct: float | None = Field(0.00025, ge=0, le=MAX_FEE_RATE)
     stamp_tax_pct: float | None = Field(0.0005, ge=0, le=MAX_FEE_RATE)
     slippage_bps: float = Field(5.0, ge=0, le=MAX_SLIPPAGE_BPS)
+    # 滑点模型: percent = 既有口径 (slippage_bps 折入成本率, 0 漂移);
+    # bps = 固定基点不利价差; ticks = 不利方向移动 slippage_ticks 个最小价位;
+    # rounded = 仅按最小价位向不利方向取整。
+    slippage_model: Literal["percent", "bps", "ticks", "rounded"] = "percent"
+    slippage_ticks: float = Field(0.0, ge=0, le=MAX_SLIPPAGE_TICKS)
+    tick_size: float | None = Field(None, gt=0, le=MAX_TICK_SIZE)
     max_positions: int = Field(10, ge=1, le=MAX_POSITIONS_LIMIT)
     max_exposure_pct: float = Field(1.0, ge=0, le=1)
     initial_capital: float = Field(1_000_000.0, gt=0, le=MAX_INITIAL_CAPITAL)
@@ -631,6 +639,9 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         commission_pct=req.commission_pct,
         stamp_tax_pct=req.stamp_tax_pct,
         slippage_bps=req.slippage_bps,
+        slippage_model=req.slippage_model,
+        slippage_ticks=req.slippage_ticks,
+        tick_size=req.tick_size,
         max_positions=req.max_positions,
         max_exposure_pct=req.max_exposure_pct,
         initial_capital=req.initial_capital,
@@ -726,15 +737,45 @@ def _make_job_key(
     merge_mode: str = "intersect",
     min_confirm: int = 0,
     share_asof_mode: str = "display_compat",
+    slippage_model: str = "percent",
+    slippage_ticks: float = 0.0,
+    tick_size: float | None = None,
 ) -> str:
     raw = (
         f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}"
         f"|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}"
         f"|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{regime_filter}"
         f"|{volume_limit}|{benchmark_symbol}|{overlay_children}|{merge_mode}|{min_confirm}"
-        f"|{share_asof_mode}"
+        f"|{share_asof_mode}|{slippage_model}|{slippage_ticks}|{tick_size}"
     )
     return hashlib.md5(raw.encode()).hexdigest()[:12]
+
+
+def _checked_slippage_model(value: str) -> str:
+    if value not in {"percent", "bps", "ticks", "rounded"}:
+        raise HTTPException(
+            status_code=400,
+            detail="slippage_model 仅支持 percent/bps/ticks/rounded",
+        )
+    return value
+
+
+def _checked_slippage_ticks(value: float) -> float:
+    if not math.isfinite(float(value)) or float(value) < 0 or float(value) > MAX_SLIPPAGE_TICKS:
+        raise HTTPException(status_code=400, detail="slippage_ticks 必须为 0..10000 的有限数值")
+    return float(value)
+
+
+def _checked_tick_size(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if (
+        not math.isfinite(float(value))
+        or float(value) <= 0
+        or float(value) > MAX_TICK_SIZE
+    ):
+        raise HTTPException(status_code=400, detail="tick_size 必须为 (0, 1] 的有限数值")
+    return float(value)
 
 
 def _checked_volume_limit(value: float | None) -> float | None:
@@ -860,6 +901,9 @@ async def strategy_stream(
     commission_pct: float | None = 0.00025,
     stamp_tax_pct: float | None = 0.0005,
     slippage_bps: float = 5.0,
+    slippage_model: str = "percent",
+    slippage_ticks: float = 0.0,
+    tick_size: float | None = None,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
@@ -911,6 +955,9 @@ async def strategy_stream(
     merge_mode = _checked_merge_mode(merge_mode)
     min_confirm = _checked_min_confirm_query(min_confirm, overlay_payload)
     share_asof_mode = _checked_share_asof_mode(share_asof_mode)
+    slippage_model = _checked_slippage_model(slippage_model)
+    slippage_ticks = _checked_slippage_ticks(slippage_ticks)
+    tick_size = _checked_tick_size(tick_size)
     _guard_minute_strategy_backtest(request, strategy_id, start_date, asset_type)
 
     # 服务端范围保护
@@ -937,6 +984,9 @@ async def strategy_stream(
         merge_mode=merge_mode,
         min_confirm=min_confirm,
         share_asof_mode=share_asof_mode,
+        slippage_model=slippage_model,
+        slippage_ticks=slippage_ticks,
+        tick_size=tick_size,
     )
 
     _cleanup_stale_jobs()
@@ -989,6 +1039,9 @@ async def strategy_stream(
                 commission_pct=commission_pct,
                 stamp_tax_pct=stamp_tax_pct,
                 slippage_bps=slippage_bps,
+                slippage_model=slippage_model,
+                slippage_ticks=slippage_ticks,
+                tick_size=tick_size,
                 max_positions=int(max_positions),
                 max_exposure_pct=float(max_exposure_pct),
                 initial_capital=float(initial_capital),
@@ -1125,6 +1178,9 @@ async def strategy_cancel(request: Request):
         merge_mode=_get("merge_mode", "intersect"),
         min_confirm=int(_get("min_confirm", "0") or 0),
         share_asof_mode=_checked_share_asof_mode(_get("share_asof_mode") or None),
+        slippage_model=_get("slippage_model", "percent"),
+        slippage_ticks=float(_get("slippage_ticks", "0") or 0),
+        tick_size=_get_opt_float("tick_size"),
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:
@@ -1142,6 +1198,7 @@ async def strategy_cancel(request: Request):
 # 透传给每组回测的 StrategyBacktestConfig 字段 (作为 backtest_kwargs)。
 _OPT_BT_FIELDS = [
     "matching", "fees_pct", "commission_pct", "stamp_tax_pct", "slippage_bps",
+    "slippage_model", "slippage_ticks", "tick_size",
     "max_positions", "max_exposure_pct", "initial_capital", "position_sizing",
     "mode", "holding_days", "share_asof_mode",
 ]
@@ -1171,6 +1228,9 @@ def _opt_backtest_kwargs(
     matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
     max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
     share_asof_mode: str = "display_compat",
+    slippage_model: str = "percent",
+    slippage_ticks: float = 0.0,
+    tick_size: float | None = None,
 ) -> dict:
     return {
         "matching": matching,
@@ -1178,6 +1238,9 @@ def _opt_backtest_kwargs(
         "commission_pct": commission_pct,
         "stamp_tax_pct": stamp_tax_pct,
         "slippage_bps": slippage_bps,
+        "slippage_model": slippage_model,
+        "slippage_ticks": slippage_ticks,
+        "tick_size": tick_size,
         "max_positions": int(max_positions),
         "max_exposure_pct": float(max_exposure_pct),
         "initial_capital": float(initial_capital),
@@ -1209,6 +1272,9 @@ async def optimize_stream(
     commission_pct: float | None = 0.00025,
     stamp_tax_pct: float | None = 0.0005,
     slippage_bps: float = 5.0,
+    slippage_model: str = "percent",
+    slippage_ticks: float = 0.0,
+    tick_size: float | None = None,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
@@ -1240,12 +1306,18 @@ async def optimize_stream(
     if settings.backtest_range_guard and (end_date - start_date).days + 1 > BACKTEST_MAX_SERVER_DAYS:
         guard_violated = True
 
+    slippage_model = _checked_slippage_model(slippage_model)
+    slippage_ticks = _checked_slippage_ticks(slippage_ticks)
+    tick_size = _checked_tick_size(tick_size)
     # 空串归一为 None, 与 cancel 侧 `_get("direction") or None` 口径一致, 避免 job_key 失配。
     direction = direction or None
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
         share_asof_mode=_checked_share_asof_mode(share_asof_mode),
+        slippage_model=slippage_model,
+        slippage_ticks=slippage_ticks,
+        tick_size=tick_size,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     job_key = _make_opt_job_key(
@@ -1438,6 +1510,9 @@ async def walkforward_stream(
     commission_pct: float | None = 0.00025,
     stamp_tax_pct: float | None = 0.0005,
     slippage_bps: float = 5.0,
+    slippage_model: str = "percent",
+    slippage_ticks: float = 0.0,
+    tick_size: float | None = None,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
@@ -1454,6 +1529,9 @@ async def walkforward_stream(
     from app.backtest.worker import make_worker_task, run_worker_task
 
     direction = direction or None
+    slippage_model = _checked_slippage_model(slippage_model)
+    slippage_ticks = _checked_slippage_ticks(slippage_ticks)
+    tick_size = _checked_tick_size(tick_size)
 
     try:
         end_date = date.fromisoformat(end) if end else cn_today()
@@ -1468,6 +1546,9 @@ async def walkforward_stream(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
         share_asof_mode=_checked_share_asof_mode(share_asof_mode),
+        slippage_model=slippage_model,
+        slippage_ticks=slippage_ticks,
+        tick_size=tick_size,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     windows = f"{train_days}/{test_days}/{step_days}"
