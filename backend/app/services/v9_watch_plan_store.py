@@ -3,7 +3,7 @@
 物理隔离于 ``/api/lots``（实盘批次）与 ``/api/paper``（模拟盘）：
 独立 SQLite 文件 ``data/user_data/v9_watch_plan.sqlite``，WAL 模式 + ``BEGIN IMMEDIATE``，
 同 ``plan_id`` 的 ``plan_version`` 原子单调递增；按 ``(plan_id, effective_trade_date)`` 作用域生效；
-冲突显式返回 409，绝不覆写既有版本。
+冲突显式返回 409，绝不覆写既有版本。纯读路径从不建表。
 """
 from __future__ import annotations
 
@@ -43,7 +43,8 @@ SOURCE_PAGE_ALIASES = {"stock_picker": "stock-picker"}
 PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SYMBOL_RE = re.compile(r"^[0-9]{6}\.(SZ|SH|BJ)$")
 REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-# 字段名规范化（小写 + 去除下划线/连字符）后匹配的禁用集合
+_KEY_STRIP_RE = re.compile(r"[\s._-]+")
+# 字段名规范化（小写 + 去空白/点/下划线/连字符）后匹配的禁用集合
 FORBIDDEN_FIELD_NORM = frozenset(
     {
         "limitprice",
@@ -59,6 +60,7 @@ FORBIDDEN_FIELD_NORM = frozenset(
         "order",
         "orders",
         "orderid",
+        "orderno",
         "account",
         "accountid",
         "entrustprice",
@@ -78,6 +80,21 @@ MAX_SYMBOLS = 200
 MAX_REFS = 200
 MAX_DEPTH = 8
 MAX_CONTAINER = 500
+MIN_PLAN_VERSION = 1
+MAX_PLAN_VERSION = 1_000_000_000
+MIN_EVENT_TIME_MS = 946684800000   # 2000-01-01T00:00:00Z
+MAX_EVENT_TIME_MS = 4102444800000  # 2100-01-01T00:00:00Z
+
+REF_BASE_KEYS = (
+    "uid",
+    "event_time",
+    "rule_version",
+    "rule_id",
+    "symbol",
+    "plan_id",
+    "plan_version",
+    "link_origin",
+)
 
 _TABLES_SQL = (
     """CREATE TABLE IF NOT EXISTS watch_plans (
@@ -156,12 +173,16 @@ def dumps_safe(value: Any) -> str:
 
 
 def assert_strict_json(value: Any, *, _depth: int = 0) -> None:
-    """递归拒收 NaN/Infinity、过深嵌套与超大容器（422），不静默转换。"""
+    """递归拒收 NaN/Infinity、过深嵌套、超大容器与超长字符串（422），不静默转换。"""
     if _depth > MAX_DEPTH:
         raise ValueError(f"嵌套层级超过 {MAX_DEPTH}")
     if isinstance(value, float):
         if value != value or value in (float("inf"), float("-inf")):
             raise ValueError("入参含 NaN/Infinity，拒收")
+        return
+    if isinstance(value, str):
+        if len(value) > MAX_STR_LEN:
+            raise ValueError(f"字符串长度超过 {MAX_STR_LEN}，拒收")
         return
     if isinstance(value, dict):
         if len(value) > MAX_CONTAINER:
@@ -190,6 +211,14 @@ def validate_date(value: Any, field: str) -> str:
     return text
 
 
+def validate_plan_version(value: Any, field: str = "plan_version") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} 必须为正整数")
+    if not (MIN_PLAN_VERSION <= value <= MAX_PLAN_VERSION):
+        raise ValueError(f"{field} 超出允许范围 {MIN_PLAN_VERSION}..{MAX_PLAN_VERSION}")
+    return value
+
+
 def _validate_text(
     value: Any, field: str, *, allow_none: bool = True, max_len: int = MAX_STR_LEN
 ) -> str | None:
@@ -214,7 +243,7 @@ def assert_no_trading_fields(obj: Any, path: str = "root") -> None:
     if isinstance(obj, dict):
         for key, val in obj.items():
             raw = str(key).strip()
-            norm = raw.lower().replace("_", "").replace("-", "")
+            norm = _KEY_STRIP_RE.sub("", raw.lower())
             if norm in FORBIDDEN_FIELD_NORM or "委托" in raw or "仓位" in raw or "下单" in raw:
                 raise ValueError(f"{path}.{key} 含禁止的实盘/下单字段")
             assert_no_trading_fields(val, f"{path}.{key}")
@@ -283,8 +312,10 @@ def validate_client_evidence_ref(raw: Any) -> dict[str, Any]:
     assert_no_trading_fields(raw, "evidence_ref")
     uid = _validate_text(raw.get("uid"), "uid", allow_none=True, max_len=128)
     event_time = raw.get("event_time")
-    if isinstance(event_time, bool) or not isinstance(event_time, int) or event_time <= 0:
+    if isinstance(event_time, bool) or not isinstance(event_time, int):
         raise ValueError("event_time 必须为正整数毫秒时间戳")
+    if not (MIN_EVENT_TIME_MS <= event_time <= MAX_EVENT_TIME_MS):
+        raise ValueError(f"event_time 超出允许范围 {MIN_EVENT_TIME_MS}..{MAX_EVENT_TIME_MS}")
     rule_version = _validate_text(raw.get("rule_version"), "rule_version", allow_none=True, max_len=128)
     if rule_version is None:
         rule_version = UNKNOWN
@@ -296,10 +327,8 @@ def validate_client_evidence_ref(raw: Any) -> dict[str, Any]:
     if plan_id is not None and not PLAN_ID_RE.fullmatch(plan_id):
         raise ValueError("plan_id 格式非法")
     plan_version = raw.get("plan_version")
-    if plan_version is not None and (
-        isinstance(plan_version, bool) or not isinstance(plan_version, int) or plan_version < 1
-    ):
-        raise ValueError("plan_version 必须为正整数")
+    if plan_version is not None:
+        plan_version = validate_plan_version(plan_version)
     link_origin = raw.get("link_origin")
     if link_origin is None:
         link_origin = "manual_reference"
@@ -322,6 +351,10 @@ def validate_client_evidence_ref(raw: Any) -> dict[str, Any]:
     )
 
 
+def ref_base(ref: dict[str, Any]) -> dict[str, Any]:
+    return {k: ref.get(k) for k in REF_BASE_KEYS}
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
@@ -329,6 +362,19 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _connect_read(db_path: Path) -> sqlite3.Connection:
+    """只读连接：绝不建库、绝不建表、绝不改 PRAGMA 持久化设置。"""
+    conn = sqlite3.connect(
+        db_path.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=30.0,
+        isolation_level=None,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -358,6 +404,19 @@ class WatchPlanStore:
         for sql in _TABLES_SQL:
             conn.execute(sql)
 
+    def _read_rows(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        """纯读：库不存在 / 表未建 → 返回空列表，绝不建库建表。"""
+        if not self._path.exists():
+            return []
+        conn = _connect_read(self._path)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [json.loads(r["payload"]) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
     # ── 观察计划 ──────────────────────────────────────────────────────────
     def _insert_draft_locked(
         self, conn: sqlite3.Connection, payload: dict[str, Any], trade_date: str
@@ -369,6 +428,8 @@ class WatchPlanStore:
             (plan_id,),
         ).fetchone()
         version = int(row["v"]) + 1
+        if version > MAX_PLAN_VERSION:
+            raise ConflictError("plan_version 超过允许上限")
         created = json_safe(
             {
                 **payload,
@@ -418,12 +479,8 @@ class WatchPlanStore:
         if carried_from_plan_id and not PLAN_ID_RE.fullmatch(carried_from_plan_id):
             raise ValueError("carried_from_plan_id 格式非法")
         carried_from_version = body.get("carried_from_version")
-        if carried_from_version is not None and (
-            isinstance(carried_from_version, bool)
-            or not isinstance(carried_from_version, int)
-            or carried_from_version < 1
-        ):
-            raise ValueError("carried_from_version 必须为正整数")
+        if carried_from_version is not None:
+            carried_from_version = validate_plan_version(carried_from_version, "carried_from_version")
         payload = {
             "plan_id": plan_id,
             "source_as_of": _validate_text(body.get("source_as_of"), "source_as_of", max_len=128),
@@ -456,8 +513,7 @@ class WatchPlanStore:
         """按 (plan_id, effective_trade_date) 作用域确认；确认 D2 绝不失效 D1。"""
         if not PLAN_ID_RE.fullmatch(plan_id or ""):
             raise ValueError("plan_id 格式非法")
-        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-            raise ValueError("plan_version 必须为正整数")
+        version = validate_plan_version(version)
         with self._lock:
             conn = self._open()
             try:
@@ -522,20 +578,9 @@ class WatchPlanStore:
             finally:
                 conn.close()
 
-    def _rows(
-        self, conn: sqlite3.Connection, where: str = "", params: tuple = ()
-    ) -> list[dict[str, Any]]:
-        sql = "SELECT payload FROM watch_plans"
-        if where:
-            sql += " WHERE " + where
-        sql += " ORDER BY plan_id, plan_version"
-        return [json.loads(r["payload"]) for r in conn.execute(sql, params).fetchall()]
-
     def list_plans(
         self, *, plan_id: str | None = None, trade_date: str | None = None
     ) -> list[dict[str, Any]]:
-        if not self._path.exists():
-            return []
         clauses, params = [], []
         if plan_id:
             clauses.append("plan_id = ?")
@@ -543,12 +588,11 @@ class WatchPlanStore:
         if trade_date:
             clauses.append("effective_trade_date = ?")
             params.append(trade_date)
-        conn = _connect(self._path)
-        try:
-            self._ensure_tables(conn)
-            return self._rows(conn, " AND ".join(clauses), tuple(params))
-        finally:
-            conn.close()
+        sql = "SELECT payload FROM watch_plans"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY plan_id, plan_version"
+        return self._read_rows(sql, tuple(params))
 
     def get_plan(self, plan_id: str) -> list[dict[str, Any]]:
         return self.list_plans(plan_id=plan_id)
@@ -560,39 +604,22 @@ class WatchPlanStore:
         )
 
     def active(self, trade_date: str) -> list[dict[str, Any]]:
-        if not self._path.exists():
-            return []
-        conn = _connect(self._path)
-        try:
-            self._ensure_tables(conn)
-            return self._rows(
-                conn,
-                "status = 'confirmed' AND effective_trade_date = ?",
-                (trade_date,),
-            )
-        finally:
-            conn.close()
+        return self._read_rows(
+            "SELECT payload FROM watch_plans "
+            "WHERE status = 'confirmed' AND effective_trade_date = ? "
+            "ORDER BY plan_id, plan_version",
+            (trade_date,),
+        )
 
     def versions_in_effect(self, event_time_ms: int, symbol: str | None) -> list[dict[str, Any]]:
-        """按事件发生时刻（CST 日期 + 毫秒时刻）返回当时生效且含该标的的计划版本。
-
-        - 生效判定：``confirmed_at_ms <= event_time_ms`` 且
-          （``status == 'confirmed'`` 或 ``event_time_ms < superseded_at_ms``）；
-        - 事后确认（``confirmed_at_ms > event_time_ms``）的计划绝不认作先前事件的触发源。
-        """
-        if not self._path.exists():
-            return []
+        """按事件发生时刻（CST 日期 + 毫秒时刻）返回当时生效且含该标的的计划版本。"""
         trade_date = datetime.fromtimestamp(event_time_ms / 1000.0, tz=CN_TZ).date().isoformat()
-        conn = _connect(self._path)
-        try:
-            self._ensure_tables(conn)
-            rows = self._rows(
-                conn,
-                "effective_trade_date = ? AND status IN ('confirmed', 'superseded')",
-                (trade_date,),
-            )
-        finally:
-            conn.close()
+        rows = self._read_rows(
+            "SELECT payload FROM watch_plans "
+            "WHERE effective_trade_date = ? AND status IN ('confirmed', 'superseded') "
+            "ORDER BY plan_id, plan_version",
+            (trade_date,),
+        )
         effective: list[dict[str, Any]] = []
         for p in rows:
             if symbol is not None and not any(
@@ -624,11 +651,13 @@ class WatchPlanStore:
             try:
                 self._ensure_tables(conn)
                 conn.execute("BEGIN IMMEDIATE")
-                rows = self._rows(
-                    conn,
-                    "plan_id = ? AND plan_version = ?",
-                    (source_id, source_version),
-                )
+                rows = [
+                    json.loads(r["payload"])
+                    for r in conn.execute(
+                        "SELECT payload FROM watch_plans WHERE plan_id = ? AND plan_version = ?",
+                        (source_id, source_version),
+                    ).fetchall()
+                ]
                 source = rows[0] if rows else None
                 if source is None:
                     raise KeyError("来源计划版本不存在")
@@ -639,7 +668,6 @@ class WatchPlanStore:
                     raise ValueError("目标日期不是交易日历中的有效交易日")
                 if date.fromisoformat(target_date) <= date.fromisoformat(source_date):
                     raise ValueError("目标交易日必须晚于来源 effective_trade_date")
-                # 同一幂等键若被其它来源/目标占用 → 409
                 if idempotency_key is not None:
                     used = conn.execute(
                         "SELECT carried_from_plan_id, carried_from_version, target_trade_date "
@@ -670,19 +698,22 @@ class WatchPlanStore:
                         raise ConflictError("该目标草稿已确认或已失效，重试不得降回 draft")
                     conn.execute("COMMIT")
                     return current, True
-                same_day = self._rows(
-                    conn,
-                    "effective_trade_date = ? AND status IN ('draft', 'confirmed', 'superseded')",
-                    (target_date,),
-                )
-                for p in same_day:
+                # 目标日查重限定同一 plan_id（无关计划不得阻断沿用）
+                same_day_rows = conn.execute(
+                    "SELECT payload FROM watch_plans "
+                    "WHERE plan_id = ? AND effective_trade_date = ? "
+                    "AND status IN ('draft', 'confirmed', 'superseded')",
+                    (source_id, target_date),
+                ).fetchall()
+                for raw in same_day_rows:
+                    p = json.loads(raw["payload"])
                     same_source = (
                         p.get("carried_from_plan_id") == source_id
                         and p.get("carried_from_version") == source_version
                         and p.get("symbols") == source.get("symbols")
                     )
                     if not same_source:
-                        raise ConflictError("目标交易日已存在不同来源或不同内容的草稿/版本")
+                        raise ConflictError("目标交易日该计划已存在不同来源或不同内容的草稿/版本")
                 draft_payload = {
                     "plan_id": source_id,
                     "source_as_of": source.get("source_as_of"),
@@ -716,18 +747,28 @@ class WatchPlanStore:
             finally:
                 conn.close()
 
-    # ── 复盘引用绑定（按真实 review_report_id） ────────────────────────────
-    def save_review_skeleton(self, body: dict[str, Any], refs: list[dict[str, Any]]) -> dict[str, Any]:
-        """不可变写入引用骨架（冻结摘要待服务端核验后一次写入）。"""
-        review_report_id = body["review_report_id"]
-        review_report_date = body["review_report_date"]
+    # ── 复盘引用绑定（按真实 review_report_id；单事务原子写入） ──────────────
+    def save_review_atomic(
+        self,
+        *,
+        review_report_id: str,
+        review_report_date: str,
+        base_refs: list[dict[str, Any]],
+        frozen_refs: list[dict[str, Any]],
+        report_as_of: str | None,
+        review_report_date_matches_report: bool | None,
+        saved_at_cst: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """单事务：幂等查重 + 一次性写入（含完整冻结摘要，绝不落半成品）。"""
         payload = json_safe(
             {
                 "schema_version": REVIEW_REF_SCHEMA_VERSION,
                 "review_report_id": review_report_id,
                 "review_report_date": review_report_date,
-                "evidence_refs": refs,
-                "created_at_cst": None,
+                "report_as_of": report_as_of,
+                "review_report_date_matches_report": review_report_date_matches_report,
+                "evidence_refs": frozen_refs,
+                "created_at_cst": saved_at_cst,
             }
         )
         with self._lock:
@@ -741,12 +782,15 @@ class WatchPlanStore:
                 ).fetchone()
                 if existing is not None:
                     old = json.loads(existing["payload"])
-                    comparable = {k: v for k, v in old.items() if k != "created_at_cst"}
-                    new_comparable = {k: v for k, v in payload.items() if k != "created_at_cst"}
-                    if comparable != new_comparable:
+                    same = (
+                        old.get("review_report_date") == review_report_date
+                        and [ref_base(r) for r in old.get("evidence_refs") or []]
+                        == [ref_base(r) for r in base_refs]
+                    )
+                    if not same:
                         raise ConflictError("该复盘报告引用清单已存在且不可变")
-                    return old
-                payload["created_at_cst"] = now_cst()
+                    conn.execute("COMMIT")
+                    return old, True
                 conn.execute(
                     "INSERT INTO review_evidence_refs "
                     "(review_report_id, review_report_date, payload, created_at_cst) "
@@ -755,41 +799,11 @@ class WatchPlanStore:
                         review_report_id,
                         review_report_date,
                         dumps_safe(payload),
-                        payload["created_at_cst"],
+                        saved_at_cst,
                     ),
                 )
                 conn.execute("COMMIT")
-                return payload
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def update_review_frozen(
-        self, review_report_id: str, frozen_refs: list[dict[str, Any]]
-    ) -> None:
-        """服务端核验后一次性写入冻结摘要与核验结果（只写一次）。"""
-        with self._lock:
-            conn = self._open()
-            try:
-                self._ensure_tables(conn)
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT payload FROM review_evidence_refs WHERE review_report_id = ?",
-                    (review_report_id,),
-                ).fetchone()
-                if row is None:
-                    raise KeyError("复盘绑定不存在")
-                payload = json.loads(row["payload"])
-                if any(r.get("frozen_summary") for r in payload.get("evidence_refs") or []):
-                    raise ConflictError("冻结摘要已生成，不可重算")
-                payload["evidence_refs"] = frozen_refs
-                conn.execute(
-                    "UPDATE review_evidence_refs SET payload = ? WHERE review_report_id = ?",
-                    (dumps_safe(payload), review_report_id),
-                )
-                conn.execute("COMMIT")
+                return payload, False
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -797,37 +811,21 @@ class WatchPlanStore:
                 conn.close()
 
     def get_review(self, review_report_id: str) -> dict[str, Any] | None:
-        if not self._path.exists():
-            return None
-        conn = _connect(self._path)
-        try:
-            self._ensure_tables(conn)
-            row = conn.execute(
-                "SELECT payload FROM review_evidence_refs WHERE review_report_id = ?",
-                (review_report_id,),
-            ).fetchone()
-            return json.loads(row["payload"]) if row else None
-        finally:
-            conn.close()
+        rows = self._read_rows(
+            "SELECT payload FROM review_evidence_refs WHERE review_report_id = ?",
+            (review_report_id,),
+        )
+        return rows[0] if rows else None
 
     def list_reviews(self, review_date: str | None = None) -> list[dict[str, Any]]:
         """按 review_report_date 返回列表（绝不静默选最新）。"""
-        if not self._path.exists():
-            return []
-        conn = _connect(self._path)
-        try:
-            self._ensure_tables(conn)
-            if review_date is None:
-                rows = conn.execute(
-                    "SELECT payload FROM review_evidence_refs "
-                    "ORDER BY review_report_date, review_report_id"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT payload FROM review_evidence_refs WHERE review_report_date = ? "
-                    "ORDER BY review_report_id",
-                    (review_date,),
-                ).fetchall()
-            return [json.loads(r["payload"]) for r in rows]
-        finally:
-            conn.close()
+        if review_date is None:
+            return self._read_rows(
+                "SELECT payload FROM review_evidence_refs "
+                "ORDER BY review_report_date, review_report_id"
+            )
+        return self._read_rows(
+            "SELECT payload FROM review_evidence_refs WHERE review_report_date = ? "
+            "ORDER BY review_report_id",
+            (review_date,),
+        )

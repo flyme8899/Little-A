@@ -79,7 +79,7 @@ def _verify_link_chain(
     symbol: str | None,
     event_time: int,
 ) -> tuple[str, str, list[dict[str, Any]]]:
-    """核验五元关联链：必须显式 (plan_id, plan_version) 且当时生效含该标的才 VERIFIED。"""
+    """核验五元关联链：必须同时显式给出 (plan_id, plan_version) 且当时生效含该标的才 VERIFIED。"""
     candidates = (
         store.versions_in_effect(event_time, symbol)
         if store is not None and getattr(store, "path", None) is not None and store.path.exists()
@@ -98,11 +98,10 @@ def _verify_link_chain(
         if len(matched) == 1:
             return "VERIFIED_LINK", "ok", candidates
         return "UNVERIFIED_LINK", "bound_plan_version_not_effective_for_event", candidates
-    if requested_id is not None:
-        matched = [c for c in candidates if c["plan_id"] == requested_id]
-        if len(matched) == 1:
-            return "VERIFIED_LINK", "ok", candidates
+    if requested_id is not None and requested_version is None:
         return "UNVERIFIED_LINK", "plan_version_binding_required", candidates
+    if requested_version is not None and requested_id is None:
+        return "UNVERIFIED_LINK", "plan_id_binding_required", candidates
     if not candidates:
         return "UNVERIFIED_LINK", "no_effective_plan_version_for_event", candidates
     if len(candidates) > 1:
@@ -124,6 +123,7 @@ def _response(
     now_ms: int | None = None,
     error_code: str | None = None,
     missing_fields: list[str] | None = None,
+    event_record_found: bool = False,
 ) -> dict[str, Any]:
     if status not in RESOLUTION_STATUSES:  # pragma: no cover
         raise RuntimeError(f"非法解析状态: {status}")
@@ -156,6 +156,7 @@ def _response(
             ),
             "frozen_summary": ref.get("frozen_summary") or {},
             "frozen_resolution_status": ref.get("frozen_resolution_status"),
+            "event_record_found": event_record_found,
             "current_rule_version": current_version,
             "error_code": error_code,
             "missing_fields": missing_fields or [],
@@ -173,8 +174,13 @@ def resolve_evidence_ref(
     current_rules: dict[str, dict[str, Any]] | None = None,
     store: Any = None,
     now_ms: int | None = None,
+    alerts_view: tuple[list[dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
-    """按复合键 + 五元绑定只读解析一条证据引用；绝不冒用它条告警或新规则证据。"""
+    """按复合键 + 五元绑定只读解析一条证据引用；绝不冒用它条告警或新规则证据。
+
+    ``current_rules``: ``None`` 表示规则存储未加载/不可读（绝不返回 RESOLVED）；
+    空字典 ``{}`` 表示规则存储已加载但为空表（查不到 rule_id → RULE_VERSION_MISMATCH）。
+    """
     now = clock_ms() if now_ms is None else int(now_ms)
     event_time = int(ref["event_time"])
     uid = ref.get("uid")
@@ -182,12 +188,17 @@ def resolve_evidence_ref(
     ref_rid = ref.get("rule_id")
     symbol = ref.get("symbol")
 
-    try:
-        alerts = read_alerts(data_dir)
-    except StorageReadError as exc:
+    if alerts_view is not None:
+        alerts, storage_error = alerts_view
+    else:
+        try:
+            alerts, storage_error = read_alerts(data_dir), None
+        except StorageReadError as exc:
+            alerts, storage_error = [], str(exc)
+    if storage_error is not None:
         return _response(
             "STORAGE_READ_ERROR",
-            str(exc),
+            storage_error,
             ref,
             error_code="ALERT_STORAGE_READ_FAILED",
             now_ms=now,
@@ -268,6 +279,7 @@ def resolve_evidence_ref(
             candidates=candidates,
             now_ms=now,
             missing_fields=missing,
+            event_record_found=True,
         )
     recorded_rv = str(norm.get("rule_version"))
     real_rule_id = str(same.get("rule_id") or "")
@@ -280,6 +292,7 @@ def resolve_evidence_ref(
             link_reason=link_reason,
             candidates=candidates,
             now_ms=now,
+            event_record_found=True,
         )
     if ref_rv != recorded_rv:
         return _response(
@@ -290,34 +303,49 @@ def resolve_evidence_ref(
             link_reason=link_reason,
             candidates=candidates,
             now_ms=now,
+            event_record_found=True,
         )
 
-    rule: dict[str, Any] | None = None
-    current_version = recorded_rv
-    if current_rules:
-        rule = current_rules.get(real_rule_id) if real_rule_id else None
-        if rule is None:
-            return _response(
-                "RULE_VERSION_MISMATCH",
-                "rule_deleted",
-                ref,
-                link_status=link_status,
-                link_reason=link_reason,
-                candidates=candidates,
-                now_ms=now,
-            )
-        current_version = rule_version(rule)
-        if current_version != recorded_rv:
-            return _response(
-                "RULE_VERSION_MISMATCH",
-                "rule_version_changed",
-                ref,
-                link_status=link_status,
-                link_reason=link_reason,
-                candidates=candidates,
-                current_version=current_version,
-                now_ms=now,
-            )
+    if current_rules is None:
+        # 规则存储未加载/不可读：绝不放行 RESOLVED
+        return _response(
+            "UNAVAILABLE",
+            "rule_storage_unavailable",
+            ref,
+            link_status=link_status,
+            link_reason=link_reason,
+            candidates=candidates,
+            current_version=UNKNOWN,
+            now_ms=now,
+            missing_fields=["current_rules"],
+            event_record_found=True,
+        )
+
+    rule = current_rules.get(real_rule_id) if real_rule_id else None
+    if rule is None:
+        return _response(
+            "RULE_VERSION_MISMATCH",
+            "rule_deleted",
+            ref,
+            link_status=link_status,
+            link_reason=link_reason,
+            candidates=candidates,
+            now_ms=now,
+            event_record_found=True,
+        )
+    current_version = rule_version(rule)
+    if current_version != recorded_rv:
+        return _response(
+            "RULE_VERSION_MISMATCH",
+            "rule_version_changed",
+            ref,
+            link_status=link_status,
+            link_reason=link_reason,
+            candidates=candidates,
+            current_version=current_version,
+            now_ms=now,
+            event_record_found=True,
+        )
     return _response(
         "RESOLVED",
         "ok",
@@ -329,6 +357,7 @@ def resolve_evidence_ref(
         candidates=candidates,
         current_version=current_version,
         now_ms=now,
+        event_record_found=True,
     )
 
 
@@ -339,8 +368,14 @@ def resolve_review(
     current_rules: dict[str, dict[str, Any]] | None = None,
     store: Any = None,
     now_ms: int | None = None,
+    alerts_view: tuple[list[dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
-    """回读复盘引用清单并逐条实时核验六态与五元关联链；冻结摘要与实时状态分列。"""
+    """回读复盘引用清单并逐条实时核验六态与五元关联链；只整读 alerts.jsonl 一次。"""
+    if alerts_view is None:
+        try:
+            alerts_view = (read_alerts(data_dir), None)
+        except StorageReadError as exc:
+            alerts_view = ([], str(exc))
     refs = review.get("evidence_refs") or []
     resolved = [
         resolve_evidence_ref(
@@ -349,6 +384,7 @@ def resolve_review(
             current_rules=current_rules,
             store=store,
             now_ms=now_ms,
+            alerts_view=alerts_view,
         )
         for item in refs
     ]
