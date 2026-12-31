@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { ChevronDown, ChevronRight, LayoutGrid, X, CornerUpLeft } from 'lucide-react'
 import {
   ETF_CENTER_V9_NAV_ITEM,
+  NEWS_HUB_V2_V9_NAV_ITEM,
   getS1VisibleNavTree,
   isV9ItemTargetActive,
   type V9SubNavItem,
 } from '@/lib/uiV9WorkspaceMap'
-import { useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { UiV9LocalStoreContext, useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
 import { cn } from '@/lib/cn'
 
 export interface V9WorkspaceNavProps {
@@ -25,18 +27,27 @@ export function V9WorkspaceNav({
   const location = useLocation()
   const baseTree = useMemo(() => getS1VisibleNavTree(), [])
   const etfFlag = useEtfCenterFlag(etfLocalStore ?? null)
-  // OFF（默认）保持 S1 严格 2 入口；ON 在 ETF 工作区追加「ETF 中心（盘后日频）」/etf 入口
+  const ctxLocalStore = useContext(UiV9LocalStoreContext)
+  const newsHubFlag = useNewsHubV2Flag(ctxLocalStore ?? etfLocalStore ?? null)
+  // OFF（默认）保持 S1 严格 2 入口；ON 分别在工作区 6 / 工作区 0 追加 ETF 中心与资讯工作台入口
   const tree = useMemo(() => {
-    if (!etfFlag.enabled) return baseTree
+    if (!etfFlag.enabled && !newsHubFlag.enabled) return baseTree
     const groups = baseTree.groups.map(g => ({
       ...g,
-      workspaces: g.workspaces.map(w => w.workspaceIndex === 6
-        ? { ...w, children: [...w.children, { ...ETF_CENTER_V9_NAV_ITEM, mergedFromLabels: [...ETF_CENTER_V9_NAV_ITEM.mergedFromLabels] }] }
-        : w),
+      workspaces: g.workspaces.map(w => {
+        let children = w.children
+        if (etfFlag.enabled && w.workspaceIndex === 6) {
+          children = [...children, { ...ETF_CENTER_V9_NAV_ITEM, mergedFromLabels: [...ETF_CENTER_V9_NAV_ITEM.mergedFromLabels] }]
+        }
+        if (newsHubFlag.enabled && w.workspaceIndex === 0) {
+          children = [...children, { ...NEWS_HUB_V2_V9_NAV_ITEM, mergedFromLabels: [...NEWS_HUB_V2_V9_NAV_ITEM.mergedFromLabels] }]
+        }
+        return children === w.children ? w : { ...w, children }
+      }),
     }))
     const workspaces = groups.flatMap(g => g.workspaces)
     return { groups, workspaces, allChildren: workspaces.flatMap(w => w.children) }
-  }, [baseTree, etfFlag.enabled])
+  }, [baseTree, etfFlag.enabled, newsHubFlag.enabled])
   const [expanded, setExpanded] = useState<Record<number, boolean>>(() =>
     Object.fromEntries(tree.workspaces.map(w => [w.workspaceIndex, true])),
   )

@@ -96,7 +96,7 @@ export function isValidS1NavTarget(to: string): boolean {
   const path = qIdx >= 0 ? to.slice(0, qIdx) : to
   if (path === '/dev' || path.startsWith('/dev?')) return false
   // S3a 新增 /etf 路由（独立白名单，保持 S1_REGISTERED_ROUTE_PATHS 38 条常量不变以兼容 S1 断言）
-  if (!S1_REGISTERED_ROUTE_PATHS.includes(path) && path !== '/etf') return false
+  if (!S1_REGISTERED_ROUTE_PATHS.includes(path) && path !== '/etf' && path !== '/news-hub-v2') return false
   if (qIdx < 0) return true
   const params = new URLSearchParams(to.slice(qIdx + 1))
   if (path === '/settings') {
@@ -308,4 +308,12 @@ export const ETF_CENTER_V9_NAV_ITEM: V9SubNavItem = {
   label: 'ETF 中心（盘后日频）',
   to: '/etf',
   mergedFromLabels: ['ETF 中心（盘后日频）'],
+}
+
+/** 资讯工作台（默认 OFF）在 ON 态露出的独立导航入口，不并入冻结的 S1 常量。 */
+export const NEWS_HUB_V2_V9_NAV_ITEM: V9SubNavItem = {
+  key: '0:/news-hub-v2',
+  label: '资讯工作台',
+  to: '/news-hub-v2',
+  mergedFromLabels: ['资讯工作台'],
 }
