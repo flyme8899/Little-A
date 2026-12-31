@@ -10,11 +10,29 @@
  * - 口径分离：`trade_date` 与 `effective_trade_date` 概念分离；`as_of` 与 I-1 的
  *   `source_as_of` 分离，解析器不回写任何外部状态。
  * - V2.1-1：严禁 `visible_range` 字段，出现即显式报错。
- * - `snapshot_version` 仅承接选股 `source_snapshot_hash` 原串（不是 K 线数据版本）；
+ * - `source_snapshot_hash` 主字段仅承接选股 `source_snapshot_hash` 原串（不是 K 线数据版本）；
+ *   解析入参兼容旧别名 `snapshot_version` 并显式映射（双传冲突显式报错）；
  *   `bar_data_version` 本 P0 暂不实现（预留，不进入字段白名单）。
  */
 
 export const CHART_STATE_V1_SCHEMA = 'chart_state_v1' as const
+
+/**
+ * DF-06 / CF-15 只读契约前置声明（纯声明、无运行时副作用）。
+ *
+ * adjustment='none' 的盘中 live 行缺 raw_close / raw_high / raw_low 属后端 DF-06 缺陷（CF-15）；
+ * adjustment='none' 的盘中 live 行展示依赖后端 DF-06 先决修补，未修前不得判复权展示通过；
+ * 本纯前端 PR 不改后端、未解决该缺陷。
+ */
+export const CHART_V9_DF06_PREREQUISITE = Object.freeze({
+  code: 'DF-06',
+  cf: 'CF-15',
+  adjustment: 'none',
+  missingLiveColumns: Object.freeze(['raw_close', 'raw_high', 'raw_low'] as const),
+  backendFixRequired: true,
+  resolvedInThisPr: false,
+  statement: "DF-06 / CF-15：adjustment='none' 的盘中 live 行缺 raw_close / raw_high / raw_low 属后端 DF-06 缺陷（CF-15）。adjustment='none' 的盘中 live 行展示依赖后端 DF-06 先决修补，未修前不得判复权展示通过。本纯前端 PR 不改后端、未解决该缺陷。",
+} as const)
 
 export const CHART_STATE_V1_INTERVALS = ['day', '1m'] as const
 export type ChartStateInterval = (typeof CHART_STATE_V1_INTERVALS)[number]
@@ -36,7 +54,7 @@ export interface ChartStateV1 {
   readonly as_of: string | null
   readonly share_asof_mode: ChartStateShareAsofMode | null
   readonly adjustment: ChartStateAdjustment
-  readonly snapshot_version: string | null
+  readonly source_snapshot_hash: string | null
   readonly source_page: string | null
   readonly latest_bar_time: ChartStateLatestBarTime | null
 }
@@ -51,7 +69,8 @@ export type ChartStateValidationErrorCode =
   | 'invalid_as_of'
   | 'invalid_share_asof_mode'
   | 'invalid_adjustment'
-  | 'invalid_snapshot_version'
+  | 'invalid_source_snapshot_hash'
+  | 'conflicting_snapshot_hash_alias'
   | 'invalid_source_page'
   | 'invalid_latest_bar_time'
   | 'forbidden_field'
@@ -68,7 +87,7 @@ export type ChartStateV1ParseResult =
   | { readonly ok: true; readonly value: ChartStateV1 }
   | { readonly ok: false; readonly errors: ChartStateValidationError[] }
 
-/** 字段白名单（精确 10 项）；`visible_range` / `bar_data_version` 均不在此列。 */
+/** 输出字段白名单（精确 10 项）；`visible_range` / `bar_data_version` 均不在此列。 */
 const CHART_STATE_V1_FIELDS = [
   'schema_version',
   'symbol',
@@ -77,12 +96,20 @@ const CHART_STATE_V1_FIELDS = [
   'as_of',
   'share_asof_mode',
   'adjustment',
-  'snapshot_version',
+  'source_snapshot_hash',
   'source_page',
   'latest_bar_time',
 ] as const
 
-const CHART_STATE_V1_FIELD_SET: ReadonlySet<string> = new Set(CHART_STATE_V1_FIELDS)
+/** 解析入参兼容别名：仅显式映射到 `source_snapshot_hash`，不进入输出字段集。 */
+const CHART_STATE_V1_ALIAS_FIELDS = ['snapshot_version'] as const
+
+const CHART_STATE_V1_INPUT_FIELDS = [
+  ...CHART_STATE_V1_FIELDS,
+  ...CHART_STATE_V1_ALIAS_FIELDS,
+] as const
+
+const CHART_STATE_V1_ACCEPTED_FIELD_SET: ReadonlySet<string> = new Set(CHART_STATE_V1_INPUT_FIELDS)
 
 function formatValue(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value)
@@ -235,19 +262,32 @@ function parseRawFields(
     })
   }
 
-  // 8) snapshot_version：仅承接选股 source_snapshot_hash 原串，不 trim、不改写
-  let snapshotVersion: string | null = null
-  const snapshotRaw = raw.snapshot_version
-  if (snapshotRaw === undefined || snapshotRaw === null) {
-    snapshotVersion = null
-  } else if (typeof snapshotRaw === 'string' && snapshotRaw.trim().length > 0) {
-    snapshotVersion = snapshotRaw
-  } else {
+  // 8) source_snapshot_hash：仅承接选股 source_snapshot_hash 原串，不 trim、不改写；
+  //    输入兼容别名 snapshot_version 并显式映射到同一字段；双传不一致必须报冲突，绝不静默覆盖
+  let sourceSnapshotHash: string | null = null
+  const hasMainSnapshotHash = Object.prototype.hasOwnProperty.call(raw, 'source_snapshot_hash')
+    && raw.source_snapshot_hash !== undefined
+  const hasAliasSnapshotVersion = Object.prototype.hasOwnProperty.call(raw, 'snapshot_version')
+    && raw.snapshot_version !== undefined
+  if (hasMainSnapshotHash && hasAliasSnapshotVersion && raw.source_snapshot_hash !== raw.snapshot_version) {
     errors.push({
-      field: 'snapshot_version',
-      code: 'invalid_snapshot_version',
-      message: `snapshot_version 必须为非空字符串或 null（仅承接选股 source_snapshot_hash 原串），收到 ${formatValue(snapshotRaw)}`,
+      field: 'source_snapshot_hash',
+      code: 'conflicting_snapshot_hash_alias',
+      message: `source_snapshot_hash 与兼容别名 snapshot_version 同时传入但值不一致（${formatValue(raw.source_snapshot_hash)} vs ${formatValue(raw.snapshot_version)}）；禁止静默覆盖`,
     })
+  } else if (hasMainSnapshotHash || hasAliasSnapshotVersion) {
+    const snapshotRaw = hasMainSnapshotHash ? raw.source_snapshot_hash : raw.snapshot_version
+    if (snapshotRaw === null) {
+      sourceSnapshotHash = null
+    } else if (typeof snapshotRaw === 'string' && snapshotRaw.trim().length > 0) {
+      sourceSnapshotHash = snapshotRaw
+    } else {
+      errors.push({
+        field: 'source_snapshot_hash',
+        code: 'invalid_source_snapshot_hash',
+        message: `source_snapshot_hash（兼容别名 snapshot_version）必须为非空字符串或 null（仅承接选股 source_snapshot_hash 原串，不 trim/不改写），收到 ${formatValue(snapshotRaw)}`,
+      })
+    }
   }
 
   // 9) source_page：可选来源页标识，严格类型校验
@@ -310,7 +350,7 @@ function parseRawFields(
     as_of: asOf,
     share_asof_mode: shareAsofMode,
     adjustment,
-    snapshot_version: snapshotVersion,
+    source_snapshot_hash: sourceSnapshotHash,
     source_page: sourcePage,
     latest_bar_time: latestBarTime,
   })
@@ -322,7 +362,7 @@ function parseFromObject(
   errors: ChartStateValidationError[],
 ): ChartStateV1ParseResult {
   const keys = Object.keys(input)
-  const unknownKeys = keys.filter(key => !CHART_STATE_V1_FIELD_SET.has(key))
+  const unknownKeys = keys.filter(key => !CHART_STATE_V1_ACCEPTED_FIELD_SET.has(key))
   for (const key of unknownKeys) {
     if (key === 'visible_range') {
       errors.push({
@@ -334,7 +374,7 @@ function parseFromObject(
       errors.push({
         field: key,
         code: 'unknown_field',
-        message: `chart_state_v1 仅允许 10 个固定字段，未知字段 ${formatValue(key)} 被拒绝`,
+        message: `chart_state_v1 仅允许 10 个固定字段（兼容别名 snapshot_version 不算未知字段），未知字段 ${formatValue(key)} 被拒绝`,
       })
     }
   }
@@ -354,7 +394,7 @@ function parseFromParams(
     })
   }
   const raw: Record<string, unknown> = {}
-  for (const field of CHART_STATE_V1_FIELDS) {
+  for (const field of CHART_STATE_V1_INPUT_FIELDS) {
     const values = params.getAll(field)
     if (values.length === 0) continue
     if (values.length > 1) {
@@ -412,7 +452,7 @@ export function chartStateQueryDimension(state: ChartStateV1 | null | undefined)
     state.as_of ?? null,
     state.share_asof_mode ?? null,
     state.adjustment,
-    state.snapshot_version ?? null,
+    state.source_snapshot_hash ?? null,
     state.source_page ?? null,
   ])
 }

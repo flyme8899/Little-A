@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CHART_STATE_V1_SCHEMA,
+  CHART_V9_DF06_PREREQUISITE,
   chartStateQueryDimension,
   isStrictCalendarDate,
   parseChartStateV1,
@@ -17,11 +18,18 @@ function validInput(overrides: Record<string, unknown> = {}): Record<string, unk
     as_of: '2026-12-30',
     share_asof_mode: 'strict_pit',
     adjustment: 'forward',
-    snapshot_version: 'AbC_pick-source:snapshot#42',
+    source_snapshot_hash: 'AbC_pick-source:snapshot#42',
     source_page: 'stock-picker',
     latest_bar_time: '2026-12-31 15:00:00',
     ...overrides,
   }
+}
+
+/** 仅用于「只传兼容别名 snapshot_version」场景，去掉主字段默认值。 */
+function withoutSourceSnapshotHash(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const input = validInput(overrides)
+  delete input.source_snapshot_hash
+  return input
 }
 
 function expectOk(input: unknown): ChartStateV1 {
@@ -60,7 +68,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       'as_of',
       'share_asof_mode',
       'adjustment',
-      'snapshot_version',
+      'source_snapshot_hash',
       'source_page',
       'latest_bar_time',
     ])
@@ -72,20 +80,21 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       as_of: '2026-12-30',
       share_asof_mode: 'strict_pit',
       adjustment: 'forward',
-      snapshot_version: 'AbC_pick-source:snapshot#42',
+      source_snapshot_hash: 'AbC_pick-source:snapshot#42',
       source_page: 'stock-picker',
       latest_bar_time: '2026-12-31 15:00:00',
     })
+    expect('snapshot_version' in value).toBe(false)
     expect('visible_range' in value).toBe(false)
   })
 
-  it('缺省字段默认：trade_date/as_of/share_asof_mode/snapshot_version/source_page/latest_bar_time=null，adjustment=none', () => {
+  it('缺省字段默认：trade_date/as_of/share_asof_mode/source_snapshot_hash/source_page/latest_bar_time=null，adjustment=none', () => {
     const value = expectOk({ schema_version: 'chart_state_v1', symbol: '000001.SZ', interval: '1m' })
     expect(value.trade_date).toBeNull()
     expect(value.as_of).toBeNull()
     expect(value.share_asof_mode).toBeNull()
     expect(value.adjustment).toBe('none')
-    expect(value.snapshot_version).toBeNull()
+    expect(value.source_snapshot_hash).toBeNull()
     expect(value.source_page).toBeNull()
     expect(value.latest_bar_time).toBeNull()
   })
@@ -118,17 +127,71 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
     expect(expectOk(validInput({ latest_bar_time: null })).latest_bar_time).toBeNull()
   })
 
-  it('snapshot_version 原串透传（不 trim/不改写），并允许合法闰年日历日期', () => {
+  it('source_snapshot_hash 原串透传（不 trim/不改写），并允许合法闰年日历日期', () => {
     const value = expectOk(validInput({
-      snapshot_version: '  Sha256:AbC_123-xyz!  ',
+      source_snapshot_hash: '  Sha256:AbC_123-xyz!  ',
       trade_date: '2024-02-29',
       as_of: '2026-03-01',
     }))
-    expect(value.snapshot_version).toBe('  Sha256:AbC_123-xyz!  ')
+    expect(value.source_snapshot_hash).toBe('  Sha256:AbC_123-xyz!  ')
     expect(value.trade_date).toBe('2024-02-29')
     expect(value.as_of).toBe('2026-03-01')
     expect(isStrictCalendarDate('2024-02-29')).toBe(true)
     expect(isStrictCalendarDate('2025-02-29')).toBe(false)
+  })
+
+  it('兼容别名 snapshot_version 显式映射到 source_snapshot_hash（object 与 URLSearchParams，原串不改写）', () => {
+    const fromObject = expectOk(withoutSourceSnapshotHash({ snapshot_version: '  AbC_Alias-123  ' }))
+    expect(fromObject.source_snapshot_hash).toBe('  AbC_Alias-123  ')
+    expect('snapshot_version' in fromObject).toBe(false)
+
+    const fromParams = expectOk(new URLSearchParams({
+      schema_version: 'chart_state_v1',
+      symbol: '600000.SH',
+      interval: 'day',
+      snapshot_version: 'Alias_URL_Hash_AbC',
+    }))
+    expect(fromParams.source_snapshot_hash).toBe('Alias_URL_Hash_AbC')
+    expect('snapshot_version' in fromParams).toBe(false)
+  })
+
+  it('source_snapshot_hash 与 snapshot_version 同时传入：一致通过，不一致显式冲突错误，绝不静默覆盖', () => {
+    const sameObject = expectOk(validInput({
+      source_snapshot_hash: 'hash-same',
+      snapshot_version: 'hash-same',
+    }))
+    expect(sameObject.source_snapshot_hash).toBe('hash-same')
+
+    const sameParams = expectOk(new URLSearchParams({
+      schema_version: 'chart_state_v1',
+      symbol: '600000.SH',
+      interval: 'day',
+      source_snapshot_hash: 'hash-same',
+      snapshot_version: 'hash-same',
+    }))
+    expect(sameParams.source_snapshot_hash).toBe('hash-same')
+
+    expectError(
+      validInput({ source_snapshot_hash: 'hash-main', snapshot_version: 'hash-alias' }),
+      'source_snapshot_hash',
+      'conflicting_snapshot_hash_alias',
+    )
+    expectError(
+      new URLSearchParams({
+        schema_version: 'chart_state_v1',
+        symbol: '600000.SH',
+        interval: 'day',
+        source_snapshot_hash: 'hash-main',
+        snapshot_version: 'hash-alias',
+      }),
+      'source_snapshot_hash',
+      'conflicting_snapshot_hash_alias',
+    )
+    expectError(
+      validInput({ source_snapshot_hash: null, snapshot_version: 'hash-alias' }),
+      'source_snapshot_hash',
+      'conflicting_snapshot_hash_alias',
+    )
   })
 
   it('URLSearchParams 纯内存解析同样生效（字符串值、空 share_asof_mode、忽略页面无关参数）', () => {
@@ -140,7 +203,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       as_of: '2026-12-29',
       share_asof_mode: '',
       adjustment: 'forward',
-      snapshot_version: 'hash-1',
+      source_snapshot_hash: 'hash-1',
       source_page: 'monitor',
       latest_bar_time: '1767171600',
       unrelated_ui_param: 'should-be-ignored',
@@ -154,7 +217,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
       as_of: '2026-12-29',
       share_asof_mode: null,
       adjustment: 'forward',
-      snapshot_version: 'hash-1',
+      source_snapshot_hash: 'hash-1',
       source_page: 'monitor',
       latest_bar_time: '1767171600',
     })
@@ -168,7 +231,7 @@ describe('chart_state_v1 正向解析（plain object / URLSearchParams 纯内存
     expect(minimal.trade_date).toBeNull()
     expect(minimal.as_of).toBeNull()
     expect(minimal.share_asof_mode).toBeNull()
-    expect(minimal.snapshot_version).toBeNull()
+    expect(minimal.source_snapshot_hash).toBeNull()
     expect(minimal.source_page).toBeNull()
     expect(minimal.latest_bar_time).toBeNull()
   })
@@ -238,11 +301,17 @@ describe('chart_state_v1 负向显式错误态（绝不静默降级）', () => {
     }
   })
 
-  it('snapshot_version 仅接受非空字符串或 null：非字符串/空串/空白报错', () => {
-    for (const bad of [123, '', '   ', {}, [], true]) {
-      expectError(validInput({ snapshot_version: bad }), 'snapshot_version', 'invalid_snapshot_version')
+  it('source_snapshot_hash 主字段与兼容别名 snapshot_version 均严格校验：非字符串/空串/空白报错', () => {
+    for (const key of ['source_snapshot_hash', 'snapshot_version'] as const) {
+      for (const bad of [123, '', '   ', {}, [], true]) {
+        const input = key === 'source_snapshot_hash'
+          ? validInput({ [key]: bad })
+          : withoutSourceSnapshotHash({ [key]: bad })
+        expectError(input, 'source_snapshot_hash', 'invalid_source_snapshot_hash')
+      }
     }
-    expect(expectOk(validInput({ snapshot_version: null })).snapshot_version).toBeNull()
+    expect(expectOk(validInput({ source_snapshot_hash: null })).source_snapshot_hash).toBeNull()
+    expect(expectOk(withoutSourceSnapshotHash({ snapshot_version: null })).source_snapshot_hash).toBeNull()
   })
 
   it('source_page 仅接受非空字符串或 null，严格类型校验', () => {
@@ -334,8 +403,8 @@ describe('chartStateQueryDimension 规范化 queryKey 状态维度', () => {
       expectOk(validInput({ trade_date: null })),
       expectOk(validInput({ interval: '1m' })),
       expectOk(validInput({ symbol: '000001.SZ' })),
-      expectOk(validInput({ snapshot_version: 'other-hash' })),
-      expectOk(validInput({ snapshot_version: null })),
+      expectOk(validInput({ source_snapshot_hash: 'other-hash' })),
+      expectOk(validInput({ source_snapshot_hash: null })),
       expectOk(validInput({ source_page: 'watchlist' })),
     ]
     const dims = new Set([baseDim, ...variants.map(chartStateQueryDimension)])
@@ -351,5 +420,25 @@ describe('chartStateQueryDimension 规范化 queryKey 状态维度', () => {
     // 保留解析值与严格类型校验
     expect(changedType.latest_bar_time).toBe(1767171600)
     expect(cleared.latest_bar_time).toBeNull()
+  })
+})
+
+describe('DF-06 / CF-15 只读契约前置声明', () => {
+  it('导出只读前置常量：adjustment=none 盘中 live 行缺 raw_close/raw_high/raw_low，未修前不得判复权展示通过', () => {
+    expect(Object.isFrozen(CHART_V9_DF06_PREREQUISITE)).toBe(true)
+    expect(Object.isFrozen(CHART_V9_DF06_PREREQUISITE.missingLiveColumns)).toBe(true)
+    expect(CHART_V9_DF06_PREREQUISITE.code).toBe('DF-06')
+    expect(CHART_V9_DF06_PREREQUISITE.cf).toBe('CF-15')
+    expect(CHART_V9_DF06_PREREQUISITE.adjustment).toBe('none')
+    expect(CHART_V9_DF06_PREREQUISITE.missingLiveColumns).toEqual(['raw_close', 'raw_high', 'raw_low'])
+    expect(CHART_V9_DF06_PREREQUISITE.backendFixRequired).toBe(true)
+    expect(CHART_V9_DF06_PREREQUISITE.resolvedInThisPr).toBe(false)
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('DF-06')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('CF-15')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('raw_close')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('raw_high')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('raw_low')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('未修前不得判复权展示通过')
+    expect(CHART_V9_DF06_PREREQUISITE.statement).toContain('本纯前端 PR 不改后端')
   })
 })

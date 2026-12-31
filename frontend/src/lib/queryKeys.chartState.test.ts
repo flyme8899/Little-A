@@ -114,6 +114,17 @@ describe('QK.kline / QK.klineMinute 末尾追加 chart_state 维度（既有位�
     expect(QK.kline(SYMBOL, START, END, '', stateA)).toEqual(QK.kline(SYMBOL, START, END, '', stateB))
     expect(QK.klineMinute(SYMBOL, DATE, stateA)).toEqual(QK.klineMinute(SYMBOL, DATE, stateB))
   })
+
+  it('source_snapshot_hash 进入维度；snapshot_version 别名显式映射为同一 key，哈希不同严格隔离', () => {
+    const hashA = parseOk({ source_snapshot_hash: 'Hash_AbC_123' })
+    const hashAFromAlias = parseOk({ snapshot_version: 'Hash_AbC_123' })
+    const hashB = parseOk({ source_snapshot_hash: 'Hash_XyZ_456' })
+
+    expect(QK.kline(SYMBOL, START, END, '', hashA)).toEqual(QK.kline(SYMBOL, START, END, '', hashAFromAlias))
+    expect(QK.klineMinute(SYMBOL, DATE, hashA)).toEqual(QK.klineMinute(SYMBOL, DATE, hashAFromAlias))
+    expect(QK.kline(SYMBOL, START, END, '', hashA)).not.toEqual(QK.kline(SYMBOL, START, END, '', hashB))
+    expect(QK.klineMinute(SYMBOL, DATE, hashA)).not.toEqual(QK.klineMinute(SYMBOL, DATE, hashB))
+  })
 })
 
 describe('React Query 缓存隔离与 placeholderData 状态守卫', () => {
