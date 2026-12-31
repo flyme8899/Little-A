@@ -1,6 +1,7 @@
 import { useContext } from 'react'
 import { Link } from 'react-router-dom'
 import { UiV9LocalStoreContext, useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 
 export interface EvidenceHubPanelProps {
   localStore?: KVStoreLike | null
@@ -8,8 +9,10 @@ export interface EvidenceHubPanelProps {
 
 export function EvidenceHubPanel({ localStore }: EvidenceHubPanelProps) {
   const ctxStore = useContext(UiV9LocalStoreContext)
-  const etfFlag = useEtfCenterFlag(localStore !== undefined ? localStore : ctxStore)
-  const etfTarget = etfFlag.enabled ? '/etf' : '/fund-flow'
+  const etfStore = localStore !== undefined ? localStore : ctxStore
+  const etfFlag = useEtfCenterFlag(etfStore)
+  const etfEnabled = useUxDerivedSubFlagEnabled('etfCenter', etfFlag.enabled, etfStore)
+  const etfTarget = etfEnabled ? '/etf' : '/fund-flow'
 
   return (
     <section data-layer="fact" aria-label="确定性证据库" className="space-y-4">
@@ -46,10 +49,10 @@ export function EvidenceHubPanel({ localStore }: EvidenceHubPanelProps) {
 
         <article className="rounded-btn border border-border bg-base p-4">
           <h3 className="text-sm font-semibold text-foreground">
-            {etfFlag.enabled ? 'ETF 中心' : 'ETF 中心（未开启时跳转资金流）'}
+            {etfEnabled ? 'ETF 中心' : 'ETF 中心（未开启时跳转资金流）'}
           </h3>
           <p className="mt-1 text-xs text-secondary">
-            {etfFlag.enabled
+            {etfEnabled
               ? 'ETF 开关已开启，可前往 /etf 查看 ETF 中心日频事实数据。'
               : 'ETF 开关未开启（默认关闭），本入口跳转至 /fund-flow 资金流页面。'}
           </p>
@@ -57,7 +60,7 @@ export function EvidenceHubPanel({ localStore }: EvidenceHubPanelProps) {
             to={etfTarget}
             className="mt-3 inline-block rounded-btn border border-accent/30 bg-accent/10 px-3 py-1.5 text-xs text-accent focus-visible:ring-2 focus-visible:ring-accent"
           >
-            {etfFlag.enabled ? '前往 ETF 中心' : '前往资金流（ETF 未开启）'}
+            {etfEnabled ? '前往 ETF 中心' : '前往资金流（ETF 未开启）'}
           </Link>
         </article>
 

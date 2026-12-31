@@ -37,6 +37,36 @@ export interface DefaultStrategyBasicFilter {
   boards: string[]
 }
 
+/** 原始字符串读取（不 JSON.parse），供自行管理序列化格式的模块与测试使用；异常静默返回 null。 */
+export function getRawStorageItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+/** 原始字符串写入（不 JSON.stringify），异常静默忽略。 */
+export function setRawStorageItem(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch { /* ignore */ }
+}
+
+/** 清空原始存储（主要供测试隔离使用），异常静默忽略。 */
+export function clearRawStorageItems(): void {
+  try {
+    localStorage.clear()
+  } catch { /* ignore */ }
+}
+
+/** 原始键删除，异常静默忽略。 */
+export function removeRawStorageItem(key: string): void {
+  try {
+    localStorage.removeItem(key)
+  } catch { /* ignore */ }
+}
+
 export const storage = {
   /** 查询轮询 / SSE 配置 */
   queryConfig:          kv<unknown>('tf-stocks-query-config'),

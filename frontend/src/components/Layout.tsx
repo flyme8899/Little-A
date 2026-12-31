@@ -42,6 +42,7 @@ import {
   PanelLeftOpen,
   Download,
   CircleHelp,
+  Search,
 } from 'lucide-react'
 import {
   IconDashboard,
@@ -72,9 +73,16 @@ import { formatDocumentTitle, resolveAppBrand } from '@/lib/brand'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
 import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
-import { UiV9LocalStoreContext, useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
+import { UiV9LocalStoreContext, useEtfCenterFlag, useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
+import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
+import { useUxDerivedSubFlagEnabled, useUxMasterPreviewFlag } from '@/lib/uxMasterPreviewFlag'
+import { buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
 import { V9WorkspaceNav } from '@/components/layout/V9WorkspaceNav'
 import { V9MobileBottomNav } from '@/components/layout/V9MobileBottomNav'
+import { UxSceneNavTree } from '@/components/layout/UxSceneNavTree'
+import { UxMobileBottomNav } from '@/components/layout/UxMobileBottomNav'
+import { UxCommandPaletteHost } from '@/components/layout/UxCommandPalette'
+import './layout/ux0Preview.css'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
@@ -424,6 +432,23 @@ export function Layout() {
     setItem: (k: string, v: string) => window.localStorage.setItem(k, v),
   }), [])
   const { enabled: uiV9Enabled, exitToClassic: exitV9ToClassic } = useUiV9WorkspaceNavFlag(uiV9LocalStore)
+  const { enabled: masterUxEnabled, disableUxPreview: disableMasterUx } = useUxMasterPreviewFlag(uiV9LocalStore)
+  const s1DerivedEnabled = useUxDerivedSubFlagEnabled('s1Nav', uiV9Enabled, uiV9LocalStore)
+  const etfNavFlag = useEtfCenterFlag(uiV9LocalStore)
+  const etfDerivedEnabled = useUxDerivedSubFlagEnabled('etfCenter', etfNavFlag.enabled, uiV9LocalStore)
+  const newsNavFlag = useNewsHubV2Flag(uiV9LocalStore)
+  const newsDerivedEnabled = useUxDerivedSubFlagEnabled('newsHubV2', newsNavFlag.enabled, uiV9LocalStore)
+  const showUxSceneTree = masterUxEnabled && s1DerivedEnabled
+  const uxSceneTree = useMemo(
+    () => buildUxSceneNavTree({ etfCenter: etfDerivedEnabled, newsHubV2: newsDerivedEnabled }),
+    [etfDerivedEnabled, newsDerivedEnabled],
+  )
+  const [commandOpen, setCommandOpen] = useState(false)
+  useEffect(() => { if (!masterUxEnabled) setCommandOpen(false) }, [masterUxEnabled])
+  const exitMasterPreview = () => {
+    setCommandOpen(false)
+    disableMasterUx()
+  }
   // 桌面 hidden 态的左缘悬浮按钮: hover 1s 以 overlay 预览 (不挤压主区), 点击固定展开 (push)
   const [overlayPreview, setOverlayPreview] = useState(false)
   const overlayTimer = useRef<number | undefined>(undefined)
@@ -696,6 +721,8 @@ export function Layout() {
             'fixed z-30 rounded-btn border border-border bg-surface/90 text-muted shadow-lg backdrop-blur-sm',
             'hover:text-foreground hover:bg-elevated transition-colors duration-150 ease-smooth',
             isDesktop ? 'left-1.5 top-1/2 -translate-y-1/2 p-2' : 'left-3 top-3 p-2',
+            // master ON 顶栏同为 z-30 且位于 DOM 后段，移动端汉堡需 z-40 避免被顶栏遮挡点击
+            masterUxEnabled && !isDesktop && 'z-40',
           )}
           title={isDesktop ? '展开菜单' : '打开菜单'}
         >
@@ -782,7 +809,14 @@ export function Layout() {
         </div>
 
         <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5">
-          {uiV9Enabled ? (
+          {showUxSceneTree ? (
+            <UxSceneNavTree
+              tree={uxSceneTree}
+              collapsed={railMode}
+              onNavigate={() => setDrawerOpen(false)}
+              onExitToClassic={exitMasterPreview}
+            />
+          ) : uiV9Enabled ? (
             <V9WorkspaceNav
               collapsed={railMode}
               onNavigate={() => setDrawerOpen(false)}
@@ -1123,15 +1157,47 @@ export function Layout() {
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className={cn('h-full overflow-auto scrollbar-gutter-stable', uiV9Enabled && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
+        className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || showUxSceneTree) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
       >
+        {masterUxEnabled && (
+          <div
+            data-testid="ux-preview-topbar"
+            className="ux0-safe-top sticky top-0 z-30 flex min-h-[52px] flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/95 px-3 pl-14 backdrop-blur md:px-4"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-1 text-sm font-medium text-accent">体验预览中</span>
+              <span className="hidden truncate text-sm text-muted lg:inline">五大场景工作区 · 6 项就绪能力只读串联</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => { setDrawerOpen(false); setCommandOpen(true) }}
+                aria-label="打开命令面板（Ctrl 或 ⌘ + K）"
+                title="命令面板（Ctrl / ⌘ + K）"
+                className="ux0-hover-accent flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-btn border border-border bg-base/60 px-3 text-sm text-secondary"
+              >
+                <Search className="h-4 w-4 shrink-0" aria-hidden />
+                <span className="hidden sm:inline">搜索与直达</span>
+                <kbd className="hidden rounded border border-border px-1.5 py-0.5 font-mono text-sm leading-none text-muted sm:inline">⌘K</kbd>
+              </button>
+              <button
+                type="button"
+                onClick={exitMasterPreview}
+                aria-label="体验预览中，切回经典"
+                className="ux0-hover-accent flex min-h-[44px] items-center rounded-btn border border-accent/40 px-3 text-sm font-medium text-accent"
+              >
+                切回经典
+              </button>
+            </div>
+          </div>
+        )}
         {streamStatus === 'reconnecting' && (
           <div
             role="status"
             aria-live="polite"
             className={cn(
               'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md',
-              uiV9Enabled ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+              (uiV9Enabled || showUxSceneTree) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
             )}
           >
             <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
@@ -1145,7 +1211,7 @@ export function Layout() {
             aria-live="polite"
             className={cn(
               'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-muted shadow-lg backdrop-blur-md',
-              uiV9Enabled ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+              (uiV9Enabled || showUxSceneTree) ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
             )}
           >
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -1164,7 +1230,19 @@ export function Layout() {
       </motion.main>
       <ToastContainer />
       <AlertToastContainer />
-      {uiV9Enabled && <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />}
+      {showUxSceneTree
+        ? <UxMobileBottomNav tree={uxSceneTree} onNavigate={() => setDrawerOpen(false)} suspended={drawerOpen} />
+        : uiV9Enabled
+          ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
+          : null}
+      {masterUxEnabled && (
+        <UxCommandPaletteHost
+          open={commandOpen}
+          onOpenChange={setCommandOpen}
+          localStore={uiV9LocalStore}
+          onBeforeOpen={() => setDrawerOpen(false)}
+        />
+      )}
       <AiAnalysisHost />
       <AiReportBubble />
       <StockAnalysisHost />

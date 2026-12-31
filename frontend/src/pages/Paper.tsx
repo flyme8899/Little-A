@@ -36,7 +36,8 @@ import {
   type PaperPlanAuditEntry,
   type PriceAnomalyResult,
 } from '@/lib/paperPlanGuard'
-import { usePaperPlanGuardFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { UiV9LocalStoreContext, usePaperPlanGuardFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { PlanGuardAuditList, PlanGuardModal, type PlanGuardModalKind } from '@/components/paper/PlanGuardModal'
 
 // ===== S4 护栏上下文：默认 OFF（无 Provider 或 flag OFF 时全部走原调用路径） =====
@@ -1811,12 +1812,16 @@ export function Paper() {
   // 取消/返回即丢弃, 不写任何持久状态。
   const [draftId, setDraftId] = useState<string | null>(null)
 
-  // S4 计划护栏独立开关（默认 OFF；localStore 注入以遵循集中存储规范）
-  const guardLocalStore = useMemo<KVStoreLike>(() => ({
+  // S4 计划护栏独立开关（默认 OFF；优先复用 Layout 注入的 UiV9LocalStoreContext，避免受限存储降级时与外层状态分裂）
+  const ctxGuardLocalStore = useContext(UiV9LocalStoreContext)
+  const fallbackGuardLocalStore = useMemo<KVStoreLike>(() => ({
     getItem: k => localStorage.getItem(k),
     setItem: (k, v) => localStorage.setItem(k, v),
   }), [])
-  const guardFlag = usePaperPlanGuardFlag(guardLocalStore)
+  const guardLocalStore = ctxGuardLocalStore ?? fallbackGuardLocalStore
+  const guardFlagBase = usePaperPlanGuardFlag(guardLocalStore)
+  const guardDerivedEnabled = useUxDerivedSubFlagEnabled('paperGuard', guardFlagBase.enabled, guardLocalStore)
+  const guardFlag = { ...guardFlagBase, enabled: guardDerivedEnabled }
   const [pendingGuard, setPendingGuard] = useState<(GuardConfirmRequest & { seq: number }) | null>(null)
   const [auditEntries, setAuditEntries] = useState<PaperPlanAuditEntry[]>([])
   const [auditSaveWarning, setAuditSaveWarning] = useState<string | null>(null)

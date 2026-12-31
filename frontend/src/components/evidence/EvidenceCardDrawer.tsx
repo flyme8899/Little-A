@@ -24,6 +24,7 @@ import {
   useEvidenceCardFlag,
   type KVStoreLike,
 } from '@/lib/evidenceCardFlag'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import {
   evidenceCardBlockLabel,
   evidenceCardMissingLabel,
@@ -325,18 +326,20 @@ export function EvidenceCardDrawer({
 export function EvidenceCardDrawerHost({ localStore }: { localStore?: KVStoreLike | null } = {}) {
   // 优先读 Layout 注入的 EvidenceFlagStoreContext（与 Monitor.tsx 共用同一 localStore），props 可覆盖（测试用）
   const ctxStore = useContext(EvidenceFlagStoreContext)
-  const flag = useEvidenceCardFlag(localStore !== undefined ? localStore : ctxStore)
+  const effectiveStore = localStore !== undefined ? localStore : ctxStore
+  const flag = useEvidenceCardFlag(effectiveStore)
+  const effectiveEnabled = useUxDerivedSubFlagEnabled('evidenceCard', flag.enabled, effectiveStore)
   const location = useLocation()
   const navigate = useNavigate()
   const qc = useQueryClient()
 
   // P2-1 严格只在 ON→OFF 跃迁时取消在途请求并剥离深链参数；
   // 初始默认 OFF 冷进入（如 ?evidence_rule=mr_1）绝不篡改地址栏 URL。
-  const prevEnabledRef = useRef(flag.enabled)
+  const prevEnabledRef = useRef(effectiveEnabled)
   useEffect(() => {
     const wasEnabled = prevEnabledRef.current
-    prevEnabledRef.current = flag.enabled
-    if (!wasEnabled || flag.enabled) return
+    prevEnabledRef.current = effectiveEnabled
+    if (!wasEnabled || effectiveEnabled) return
     void qc.cancelQueries({ queryKey: ['evidence-drawer'] })
     if (new URLSearchParams(location.search).has('evidence_rule') || EVIDENCE_DRAWER_PARAM_KEYS.some(k => new URLSearchParams(location.search).has(k))) {
       navigate(
@@ -344,9 +347,9 @@ export function EvidenceCardDrawerHost({ localStore }: { localStore?: KVStoreLik
         { replace: true },
       )
     }
-  }, [flag.enabled, location.pathname, location.search, location.hash, navigate, qc])
+  }, [effectiveEnabled, location.pathname, location.search, location.hash, navigate, qc])
 
-  const target = flag.enabled ? parseEvidenceDrawerParams(location.search) : null
+  const target = effectiveEnabled ? parseEvidenceDrawerParams(location.search) : null
 
   const handleClose = useCallback(() => {
     void qc.cancelQueries({ queryKey: ['evidence-drawer'] })
@@ -356,7 +359,7 @@ export function EvidenceCardDrawerHost({ localStore }: { localStore?: KVStoreLik
     )
   }, [location.pathname, location.search, location.hash, navigate, qc])
 
-  if (!flag.enabled || !target) return null
+  if (!effectiveEnabled || !target) return null
   return (
     <ActiveEvidenceDrawerQuery
       target={target}

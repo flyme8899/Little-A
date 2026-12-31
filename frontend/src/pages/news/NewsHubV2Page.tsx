@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useRef, useState, type KeyboardEven
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { newsHubV2Api, type HealthResponse, type QuotesResponse } from '@/lib/api/newsHubV2'
 import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { UiV9LocalStoreContext, type KVStoreLike } from '@/lib/uiV9Flags'
 import {
   cleanUnknownText,
@@ -31,7 +32,10 @@ const TABS: ReadonlyArray<{ key: NewsHubV2Tab; label: string }> = [
 
 export function NewsHubV2Page({ localStore }: { localStore?: KVStoreLike | null } = {}) {
   const ctxStore = useContext(UiV9LocalStoreContext)
-  const flag = useNewsHubV2Flag(localStore !== undefined ? localStore : ctxStore)
+  const flagStore = localStore !== undefined ? localStore : ctxStore
+  const flagBase = useNewsHubV2Flag(flagStore)
+  const newsDerivedEnabled = useUxDerivedSubFlagEnabled('newsHubV2', flagBase.enabled, flagStore)
+  const flag: FlagValue = { ...flagBase, enabled: newsDerivedEnabled }
 
   if (!flag.enabled) return <Navigate to="/hot-events" replace />
   return <NewsHubV2Workspace flag={flag} />

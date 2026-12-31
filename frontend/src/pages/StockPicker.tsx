@@ -14,6 +14,7 @@ import { toNavItems } from '@/lib/listNav'
 import { buildPickerBacktestSearch } from '@/lib/pickerBacktestContext'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { StockPickerV9FlowPanel } from '@/components/v9flow/StockPickerV9FlowPanel'
 import { QK } from '@/lib/queryKeys'
 import { validationBadgeClass, validationLabel, validationNote, validationTextClass, type ValidationStatus } from '@/lib/strategyValidation'
@@ -196,7 +197,8 @@ export function StockPicker() {
   const [expired, setExpired] = useState(false)
   const [preview, setPreview] = useState<string | null>(null)
   const uiV9LocalStore = useContext(UiV9LocalStoreContext)
-  const { enabled: v9FlowEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const { enabled: v9FlowOwnEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
 
   const groups = sources.data?.groups
   const names = useMemo(() => {
