@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, Suspense, type C
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { useQuoteStream, useQuoteStreamStatus } from '@/lib/useQuoteStream'
+import { useQuoteStream, useQuoteStreamDataStatus, useQuoteStreamStatus } from '@/lib/useQuoteStream'
 import { ToastContainer, toast } from '@/components/Toast'
 import { AlertToastContainer } from '@/components/AlertToast'
 import { AiAnalysisHost } from '@/components/financials/AiAnalysisHost'
@@ -515,6 +515,7 @@ export function Layout() {
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
   // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
   const streamStatus = useQuoteStreamStatus()
+  const streamDataStatus = useQuoteStreamDataStatus()
 
   const toggleQuote = useToggleRealtimeQuotes()
   const isRunning = quoteStatus?.running ?? false
@@ -1135,6 +1136,19 @@ export function Layout() {
           >
             <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
             与服务连接已断开 · 正在重连
+          </div>
+        )}
+        {streamStatus === 'connected' && streamDataStatus === 'recovering' && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={cn(
+              'fixed left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-muted shadow-lg backdrop-blur-md',
+              uiV9Enabled ? 'bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-4' : 'bottom-4',
+            )}
+          >
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+            连接已恢复 · 正在同步最新行情
           </div>
         )}
         <Suspense

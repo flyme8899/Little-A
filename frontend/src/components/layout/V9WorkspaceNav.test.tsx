@@ -22,6 +22,7 @@ import { V9_NAV_LOCAL_STORAGE_KEY } from '@/lib/uiV9Flags'
 vi.mock('@/lib/useQuoteStream', () => ({
   useQuoteStream: () => {},
   useQuoteStreamStatus: () => 'live',
+  useQuoteStreamDataStatus: () => 'idle',
 }))
 vi.mock('@/components/Toast', () => ({ ToastContainer: () => null, toast: { success: () => {}, error: () => {} } }))
 vi.mock('@/components/AlertToast', () => ({ AlertToastContainer: () => null }))

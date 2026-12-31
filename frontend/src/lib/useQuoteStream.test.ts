@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Item 153 ★B2：useQuoteStream 断线重连全周期契约 + KNOWN_PRODUCT_GAP_B2 行为表征与独立故障注入校验器。
+ * Item 153 ★B2 / Item 155：useQuoteStream 断线重连契约、数据恢复态正交分离与同交易日防回退绿灯契约。
  *
  * 当前已具备契约（绿灯实测）：
  * - onerror → 立即 reconnecting 并关闭旧 EventSource；第 3 次连续失败才弹 1 次 error toast（到阈值前不弹、锁存不刷屏、重连成功后重置）。
@@ -9,11 +9,12 @@
  * - quotes_updated → 按 enabled 与 sseRefreshPages 过滤 SSE_INVALIDATE_PREFIXES（quote-status 始终刷新，watchlist-enriched 不误伤 watchlist）；
  *   焦点股 klineDailyLatest 合并受 _focusSymbol === symbol 守卫（切走焦点后迟到的旧焦点响应不写入）。
  *
- * KNOWN_PRODUCT_GAP_B2（仅行为表征，不修改产品源码）：
- * - 当前 `es.onopen` 未等任何首包即置 `connected`；QuoteStreamStatus 只有 connected/reconnecting/disconnected，无「数据恢复」独立状态。
- * - `quotes_updated` 监听回调未读事件载荷（真实后端载荷仅 {ts, symbol_count}，无序号/行情时间），也不校验序号/新鲜度；
- *   同交易日旧包 `mergeLatestKlineRow` 走同日覆盖分支（kline.ts 同日 replace），会把已更新的同日收盘价改回旧值。
- *   新鲜度阈值 τ = 待定（产品未定义，本文件不以任何 ms 数值充当 τ；5000ms 级数值仅来自产品 getQueryConfig().sse.reconnectDelay 退避参数）。
+ * Item 155 B2 修复契约（本文件绿灯断言）：
+ * - 连接态 `useQuoteStreamStatus` 与数据恢复态 `useQuoteStreamDataStatus` 正交：首次建连 idle → 首条有效 ts 后 fresh；
+ *   断线后重连 onopen 为 connected + recovering，仅当收到 ts > lastAcceptedTs（或无历史水线时合法正数 ts）的有效包才转 fresh。
+ * - 旧包/重复包（ts <= lastAcceptedTs）与畸形/缺 ts/非有限/<=0 包一律拒收：不失效缓存、不拉 latest、不转 fresh、不抛异常。
+ * - 聚焦股 latest 拉取带单调 gen + eventTs + symbol 守卫，乱序迟到旧响应不写回缓存；mergeLatestKlineRow 带同日版本守卫。
+ * - 新鲜度阈值 τ = 待定（产品未定义，本文件不以任何 ms 数值充当 τ；5000ms 级数值仅来自产品 getQueryConfig().sse.reconnectDelay 退避参数）。
  *
  * 真实浏览器 SSE 握手、TCP/网络层断线恢复、跨标签订阅与真实退避计时 = [真实浏览器/Playwright 证据缺口]，jsdom 不宣称覆盖。
  */
@@ -58,7 +59,7 @@ vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 vi.mock('@/components/AlertToast', () => ({ pushAlertToasts: vi.fn() }))
 vi.mock('@/lib/reviewStore', () => ({ feedReviewEvent: vi.fn() }))
 
-import { useQuoteStream, useQuoteStreamStatus, setFocusSymbol, clearFocusSymbol } from './useQuoteStream'
+import { useQuoteStream, useQuoteStreamStatus, useQuoteStreamDataStatus, setFocusSymbol, clearFocusSymbol } from './useQuoteStream'
 
 function HookRunner(props: {
   enabled: boolean
@@ -77,8 +78,10 @@ function StreamView(props: {
   onAlert?: (alerts: StrategyAlertEvent[]) => void
 }) {
   const status = useQuoteStreamStatus()
+  const dataStatus = useQuoteStreamDataStatus()
   return h(QueryClientProvider, { client: props.client },
     h('output', { 'data-testid': 'stream-status' }, status),
+    h('output', { 'data-testid': 'data-status' }, dataStatus),
     props.running
       ? h(HookRunner, { enabled: props.enabled, pages: props.pages, onAlert: props.onAlert })
       : null,
@@ -93,6 +96,18 @@ let esRegistry: ReturnType<typeof createFakeEventSourceRegistry>
 
 function statusText(): string {
   return host.querySelector('[data-testid="stream-status"]')?.textContent ?? ''
+}
+
+function dataStatusText(): string {
+  return host.querySelector('[data-testid="data-status"]')?.textContent ?? ''
+}
+
+type RawListener = (ev: Event) => void
+
+/** 直接向当前 ES 的 quotes_updated 监听器派发原始事件（覆盖缺失 data / 非法 JSON / 对象 NaN 等载荷） */
+function emitRawQuotes(es: unknown, ev: Event) {
+  const map = (es as { listeners: Map<string, Set<RawListener>> }).listeners
+  for (const fn of [...(map.get('quotes_updated') ?? [])]) fn(ev)
 }
 
 async function settle() {
@@ -350,60 +365,172 @@ it('B2 当前契约：quotes_updated 页面前缀过滤/开关门控、焦点股
   expect(client.getQueryData<KlineDailyResponse>(aKey)?.rows.at(-1)?.close).toBe(PRICE_A)
 })
 
-it('B2 KNOWN_PRODUCT_GAP_B2 行为表征：onopen 未等首包即 connected、同日旧包后到会覆盖新值（不改产品代码）', async () => {
+it('B2 达标：首次建连不误报恢复，重连 onopen connected+recovering，旧包拒收仅单调新包转 fresh', async () => {
   setFocusSymbol(SYMBOL_A)
-  seedDailyA(20) // 断线前缓存行情值
+  seedDailyA(20)
   await renderStream()
   const base = getQueryConfig().sse.reconnectDelay
+  const es0 = esRegistry.instances[0]
 
-  act(() => esRegistry.instances[0].emitOpen())
-  act(() => esRegistry.instances[0].emitError())
+  // 首次正常建连：connected + idle，不弹恢复中提示
+  expect(dataStatusText()).toBe('idle')
+  act(() => es0.emitOpen())
+  expect(statusText()).toBe('connected')
+  expect(dataStatusText()).toBe('idle')
+
+  // 断线前首条有效 ts 推进水位 → fresh，并合并同日最新价 21.11
+  const t0 = 1_792_000_001_000
+  act(() => es0.emitNamed('quotes_updated', { ts: t0, symbol_count: 5200 }))
+  expect(dataStatusText()).toBe('fresh')
+  await settle()
+  await resolveLatestAt(0, { date: D1, close: 21.11 })
+  expect(readDailyALastClose()).toBe(21.11)
+
+  // 断线 → 重连握手成功：connected 但 recovering
+  act(() => es0.emitError())
   expect(statusText()).toBe('reconnecting')
   await advance(base)
-  const esReconnect = esRegistry.instances[1]
-
-  // KNOWN_PRODUCT_GAP_B2-1：重连 onopen 未收到任何首包即宣称 connected；
-  // 连接态与数据新鲜度没有分离状态（行情缓存仍是断线前旧值，且未触发任何 latest 拉取/行情查询）。
-  act(() => esReconnect.emitOpen())
+  const es1 = esRegistry.instances[1]
+  act(() => es1.emitOpen())
   expect(statusText()).toBe('connected')
-  expect(readDailyALastClose()).toBe(20)
+  expect(dataStatusText()).toBe('recovering')
+  expect(readDailyALastClose()).toBe(21.11)
   expect(latestState.calls).toHaveLength(0)
 
-  // KNOWN_PRODUCT_GAP_B2-2：重连后先到旧包（侧记 seq=11），SSE quotes_updated 不解析载荷中的 ts，
-  // 产品直接拉 latest 并合并；合成 latest 返回旧包同日值 11.11，状态仍标 connected。
-  const sideMetaOld = { symbol: SYMBOL_A, trading_day: D1, event_time: `${D1}T09:31:00+08:00`, seq: 11, request_generation: 1 }
-  act(() => esReconnect.emitNamed('quotes_updated', { ts: 1_792_000_001_000, symbol_count: 5200 }))
+  // 重连后旧包（ts == lastAcceptedTs）与更旧包（ts < lastAcceptedTs）一律拒收
+  client.setQueryData(['watchlist-enriched', 'probe'], { v: 1 })
+  act(() => {
+    es1.emitNamed('quotes_updated', { ts: t0, symbol_count: 5200 })
+    es1.emitNamed('quotes_updated', { ts: t0 - 500, symbol_count: 5200 })
+  })
+  await settle()
+  expect(dataStatusText()).toBe('recovering')
+  expect(statusText()).toBe('connected')
+  expect(isInvalidated(['watchlist-enriched', 'probe'])).toBe(false)
+  expect(latestState.calls).toHaveLength(0)
+  expect(readDailyALastClose()).toBe(21.11)
+
+  // 严格推进的新包（ts > lastAcceptedTs）才转 fresh 并派发刷新
+  act(() => es1.emitNamed('quotes_updated', { ts: t0 + 1000, symbol_count: 5200 }))
+  expect(dataStatusText()).toBe('fresh')
+  expect(isInvalidated(['watchlist-enriched', 'probe'])).toBe(true)
   await settle()
   expect(latestState.calls).toHaveLength(1)
-  await resolveLatestAt(0, { date: D1, close: PRICE_A })
-  expect(readDailyALastClose()).toBe(PRICE_A) // 旧包值已进缓存
-  expect(statusText()).toBe('connected')
+  await resolveLatestAt(0, { date: D1, close: PRICE_B })
+  expect(readDailyALastClose()).toBe(PRICE_B)
+  expect(dataStatusText()).toBe('fresh')
 
-  // 再回新包（侧记 seq=20）：同日值更新为 22.22
-  const sideMetaNew = { symbol: SYMBOL_A, trading_day: D1, event_time: `${D1}T10:15:00+08:00`, seq: 20, request_generation: 2 }
-  expect(sideMetaNew.event_time > sideMetaOld.event_time && sideMetaNew.seq > sideMetaOld.seq).toBe(true)
-  act(() => esReconnect.emitNamed('quotes_updated', { ts: 1_792_000_002_000, symbol_count: 5200 }))
+  // 跨日更早日期即使 ts 推进仍被 mergeLatestKlineRow 跨日守卫拒写
+  act(() => es1.emitNamed('quotes_updated', { ts: t0 + 2000, symbol_count: 5200 }))
+  await settle()
+  await resolveLatestAt(0, { date: D0, close: 9.99 })
+  expect(readDailyALastClose()).toBe(PRICE_B)
+})
+
+it('B2 达标：断线前无历史水线时重连后首条合法正数 ts 即视为推进', async () => {
+  setFocusSymbol(SYMBOL_A)
+  seedDailyA(20)
+  await renderStream()
+  const base = getQueryConfig().sse.reconnectDelay
+  const es0 = esRegistry.instances[0]
+  act(() => es0.emitOpen())
+  act(() => es0.emitError()) // 从未收到任何 quotes_updated（lastAcceptedTs === null）
+  await advance(base)
+  const es1 = esRegistry.instances[1]
+  act(() => es1.emitOpen())
+  expect(statusText()).toBe('connected')
+  expect(dataStatusText()).toBe('recovering')
+
+  act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_009_999, symbol_count: 5200 }))
+  expect(dataStatusText()).toBe('fresh')
   await settle()
   await resolveLatestAt(0, { date: D1, close: PRICE_B })
   expect(readDailyALastClose()).toBe(PRICE_B)
+})
 
-  // KNOWN_PRODUCT_GAP_B2-3：随后再迟到一个同交易日更旧序号包（侧记 seq=12 < 20），
-  // 产品无序号/事件时间守卫，mergeLatestKlineRow 同日 replace 分支把 22.22 回退覆盖成 11.11。
-  const sideMetaLateOld = { symbol: SYMBOL_A, trading_day: D1, event_time: sideMetaOld.event_time, seq: 12, request_generation: 3 }
-  act(() => esReconnect.emitNamed('quotes_updated', { ts: 1_792_000_001_500, symbol_count: 5200 }))
-  await settle()
+it('B2 达标：并发/乱序聚焦股拉取代次守卫丢弃迟到 gen1（11.11），缓存稳定保持 gen2（22.22）', async () => {
+  setFocusSymbol(SYMBOL_A)
+  seedDailyA(20)
+  await renderStream()
+  act(() => esRegistry.instances[0].emitOpen())
+
+  // gen1（ts 较小，将返回 11.11）挂起不释放
+  act(() => esRegistry.instances[0].emitNamed('quotes_updated', { ts: 1_792_000_010_000, symbol_count: 5200 }))
+  expect(latestState.calls).toHaveLength(1)
+  // gen2（ts 更大）随后发出且先完成：两条独立在途请求不被 fetchQuery 同 key 去重吞并
+  act(() => esRegistry.instances[0].emitNamed('quotes_updated', { ts: 1_792_000_011_000, symbol_count: 5200 }))
+  expect(latestState.calls).toHaveLength(2)
+
+  await resolveLatestAt(1, { date: D1, close: PRICE_B }) // gen2 → 22.22
+  expect(readDailyALastClose()).toBe(PRICE_B)
+
+  // 迟到 gen1 → 11.11 不得写回 kline 缓存或 klineLatest 缓存
   await resolveLatestAt(0, { date: D1, close: PRICE_A })
-  expect(readDailyALastClose()).toBe(PRICE_A)
-  expect(sideMetaLateOld.seq).toBeLessThan(sideMetaNew.seq)
+  expect(readDailyALastClose()).toBe(PRICE_B)
+  expect(client.getQueryData<KlineDailyLatestResponse>(QK.klineLatest(SYMBOL_A))?.row?.close).toBe(PRICE_B)
+})
 
-  // 对照边界：产品对「跨交易日更早日期」有 mergeLatestKlineRow 日期守卫（latestDate < lastDate 拒写），
-  // 说明缺口精确定位在「同日无 seq/event_time 新鲜度判据」而非所有日期比较都缺失。
-  act(() => esReconnect.emitNamed('quotes_updated', { ts: 1_792_000_001_600, symbol_count: 5200 }))
+it('B2 达标：畸形/缺 data/NaN/ts<=0 载荷零异常拒收 + enabled=false 门控 + unmount 全量重置', async () => {
+  setFocusSymbol(SYMBOL_A)
+  seedDailyA(20)
+  await renderStream()
+  const base = getQueryConfig().sse.reconnectDelay
+  const es0 = esRegistry.instances[0]
+  act(() => es0.emitOpen())
+  act(() => es0.emitNamed('quotes_updated', { ts: 1_792_000_020_000, symbol_count: 5200 }))
   await settle()
-  await resolveLatestAt(0, { date: D0, close: 9.99 })
-  const lastRow = client.getQueryData<KlineDailyResponse>(QK.kline(SYMBOL_A, '2026-12-01', D1, ''))?.rows.at(-1)
-  expect(lastRow?.date).toBe(D1)
-  expect(lastRow?.close).toBe(PRICE_A)
+  await resolveLatestAt(0, { date: D1, close: 21.11 })
+  act(() => es0.emitError())
+  await advance(base)
+  const es1 = esRegistry.instances[1]
+  act(() => es1.emitOpen())
+  expect(dataStatusText()).toBe('recovering')
+  client.setQueryData(['watchlist-enriched', 'guard'], { v: 1 })
+
+  // recovering 下所有畸形载荷均不得抛错、不得转 fresh、不得失效缓存或触发拉取
+  expect(() => act(() => {
+    emitRawQuotes(es1, new Event('quotes_updated')) // 缺失 data
+    for (const data of [
+      '', 'not-json', '{"ts":NaN}', '{"ts":', 'null', '123', 'true', '[]', '{}',
+      '{"ts":null}', '{"ts":"1792000021000"}', '{"ts":0}', '{"ts":-100}',
+    ]) {
+      emitRawQuotes(es1, new MessageEvent('quotes_updated', { data }))
+    }
+    emitRawQuotes(es1, new MessageEvent('quotes_updated', { data: { ts: NaN } }))
+    emitRawQuotes(es1, new MessageEvent('quotes_updated', { data: { ts: Infinity } }))
+    emitRawQuotes(es1, new MessageEvent('quotes_updated', { data: null }))
+  })).not.toThrow()
+  await settle()
+  expect(dataStatusText()).toBe('recovering')
+  expect(isInvalidated(['watchlist-enriched', 'guard'])).toBe(false)
+  expect(latestState.calls).toHaveLength(0)
+  expect(readDailyALastClose()).toBe(21.11)
+
+  // enabled=false 门控：即便合法新 ts 也不消费（不推进水位、不转 fresh）
+  await renderStream({ enabled: false })
+  act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_021_000, symbol_count: 5200 }))
+  await settle()
+  expect(dataStatusText()).toBe('recovering')
+  expect(isInvalidated(['watchlist-enriched', 'guard'])).toBe(false)
+  expect(latestState.calls).toHaveLength(0)
+  await renderStream({ enabled: true })
+  act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_021_000, symbol_count: 5200 }))
+  expect(dataStatusText()).toBe('fresh') // 门控期间未污染水位，启用后同 ts 仍可推进
+
+  // unmount / 重新挂载：连接态、数据恢复态、断线标记与水线全部复位
+  await act(async () => root.unmount())
+  expect(es1.closed).toBe(true)
+  root = createRoot(host)
+  await renderStream()
+  expect(statusText()).toBe('disconnected')
+  expect(dataStatusText()).toBe('idle')
+  const esNew = esRegistry.instances.at(-1)!
+  act(() => esNew.emitOpen())
+  expect(statusText()).toBe('connected')
+  expect(dataStatusText()).toBe('idle') // 未残留曾断线标记
+  // 旧 ts 在新挂载实例中视为首条正数 ts（水线已清空）
+  act(() => esNew.emitNamed('quotes_updated', { ts: 1_792_000_020_000, symbol_count: 5200 }))
+  expect(dataStatusText()).toBe('fresh')
 })
 
 // ===== 独立「连接恢复 vs 数据恢复」新鲜度契约校验器（不依赖被测 hook 内部实现） =====
@@ -480,46 +607,45 @@ it('B2 独立校验器 + 故障注入：过早宣称数据最新、旧序号覆�
     })
   })
 
-  // 把真实产品 Hook 在 KNOWN_PRODUCT_GAP_B2 下的实际可观察轨迹接入独立校验器 → 同样必然被捕获
+  // 真实产品修复后轨迹接入同一独立校验器：握手未收新包时 dataFreshClaimed=false 合法；旧包未写入 appliedInOrder
   setFocusSymbol(SYMBOL_A)
   seedDailyA(20)
   await renderStream()
   const base = getQueryConfig().sse.reconnectDelay
   act(() => esRegistry.instances[0].emitOpen())
+  act(() => esRegistry.instances[0].emitNamed('quotes_updated', { ts: 1_792_000_001_000, symbol_count: 5200 }))
+  await settle()
+  await resolveLatestAt(0, { date: D1, close: 20 })
   act(() => esRegistry.instances[0].emitError())
   await advance(base)
   const es1 = esRegistry.instances[1]
+  act(() => es1.emitOpen()) // 握手成功但尚未收到恢复后新鲜包
 
-  act(() => es1.emitOpen()) // 真实 onopen 后未收到任何行情事件
   const liveHandshakeAudit: B2DataFreshnessAuditInput = {
     conn: statusText() as B2DataFreshnessAuditInput['conn'],
-    dataFreshClaimed: statusText() === 'connected', // Layout 将 connected 直接作为「实时正常」徽标展示
-    receivedFreshSinceOpen: latestState.calls.length > 0 || readDailyALastClose() !== 20,
+    dataFreshClaimed: dataStatusText() === 'fresh',
+    receivedFreshSinceOpen: false,
     appliedInOrder: [],
   }
-  expect(liveHandshakeAudit.receivedFreshSinceOpen).toBe(false)
-  runNegative('live-product-handshake-mapped-to-audit', () => assertB2DataFreshnessContract(liveHandshakeAudit))
+  expect(liveHandshakeAudit.dataFreshClaimed).toBe(false)
+  expect(() => assertB2DataFreshnessContract(liveHandshakeAudit)).not.toThrow()
 
-  // 真实产品先采纳新包(seq 20, 22.22) 再采纳迟到旧包(seq 12, 11.11) 的实际缓存写入序列
+  // 旧包 ts=1_792_000_001_000（侧记 seq=12）被拒收；新包 ts=1_792_000_002_000（侧记 seq=20）被采纳
+  act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_001_000, symbol_count: 5200 }))
+  await settle()
+  expect(latestState.calls).toHaveLength(0)
   const realApplied: B2AuditPacket[] = []
   act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_002_000, symbol_count: 5200 }))
   await settle()
   await resolveLatestAt(0, { date: D1, close: PRICE_B })
   realApplied.push({ seq: 20, eventTime: t2, close: readDailyALastClose()! })
-
-  act(() => es1.emitNamed('quotes_updated', { ts: 1_792_000_001_000, symbol_count: 5200 }))
-  await settle()
-  await resolveLatestAt(0, { date: D1, close: PRICE_A })
-  realApplied.push({ seq: 12, eventTime: t1, close: readDailyALastClose()! })
-  expect(realApplied.map(p => p.close)).toEqual([PRICE_B, PRICE_A]) // 证明真实缓存确实发生了回退覆盖
-  runNegative('live-product-stale-overwrite-mapped-to-audit', () => {
-    assertB2DataFreshnessContract({
-      conn: statusText() as B2DataFreshnessAuditInput['conn'],
-      dataFreshClaimed: true,
-      receivedFreshSinceOpen: true,
-      appliedInOrder: realApplied,
-    })
-  })
+  expect(realApplied.map(p => p.close)).toEqual([PRICE_B])
+  expect(() => assertB2DataFreshnessContract({
+    conn: statusText() as B2DataFreshnessAuditInput['conn'],
+    dataFreshClaimed: dataStatusText() === 'fresh',
+    receivedFreshSinceOpen: true,
+    appliedInOrder: realApplied,
+  })).not.toThrow()
 
   // 正对照 1：独立参考模型（open 不清 lastSeq；旧包拒收；仅新包到达后才标数据恢复）
   const cleanAudit: B2DataFreshnessAuditInput = {
@@ -533,6 +659,6 @@ it('B2 独立校验器 + 故障注入：过早宣称数据最新、旧序号覆�
     conn: 'connected', dataFreshClaimed: false, receivedFreshSinceOpen: false, appliedInOrder: [],
   })).not.toThrow()
 
-  expect(outcomes).toHaveLength(6)
+  expect(outcomes).toHaveLength(4)
   expect(outcomes.every(o => o.kind === 'assertion_caught')).toBe(true)
 })
