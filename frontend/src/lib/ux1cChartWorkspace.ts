@@ -506,25 +506,42 @@ export function parseUx1cFiniteNumber(value: unknown): number | null {
 export function ux1cNormalizeMinuteStamp(raw: string): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(raw.trim())
   if (!m) return null
-  const [, y, mo, d, hh, mm] = m
-  const tz = m[7]
+  const [, y, mo, d, hh, mm, ss, tz] = m
   const p = (n: number): string => String(n).padStart(2, '0')
+  // P3-2 严格校验：真实公历日期（Date.UTC 回环，拒绝 2026-02-29/2026-02-30）+ 时分秒范围
+  const year = Number(y)
+  const month = Number(mo)
+  const day = Number(d)
+  const hour = Number(hh)
+  const minute = Number(mm)
+  const second = ss === undefined ? 0 : Number(ss)
+  if (month < 1 || month > 12) return null
+  if (day < 1 || day > 31) return null
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  if (month < 1 || month > 12 || day > daysInMonth || day < 1) return null
+  if (hour > 23 || minute > 59 || second > 59) return null
   // 无时区：按 CST 本地分钟处理，原样输出（不偏移）
   if (!tz) {
     return `${y}-${mo}-${d} ${hh}:${mm}`
   }
-  let utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm))
-  if (tz === 'Z' || tz === '+00:00' || tz === '+0000') {
-    // UTC → CST +8h（下方统一 +8）
-  } else {
+  if (tz !== 'Z') {
+    // P3-2 时区偏移范围：0<=tzH<=14、0<=tzM<=59、tzH===14 则 tzM===0（拒绝 +99:99/+25:00/+08:60）
     const sign = tz[0] === '+' ? 1 : -1
     const digits = tz.slice(1).replace(':', '')
-    const offsetMin = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))
-    if (!Number.isFinite(offsetMin)) return null
-    utcMs -= sign * offsetMin * 60000
+    const tzH = Number(digits.slice(0, 2))
+    const tzM = Number(digits.slice(2, 4))
+    if (!Number.isFinite(tzH) || !Number.isFinite(tzM)) return null
+    if (tzH < 0 || tzH > 14 || tzM < 0 || tzM > 59) return null
+    if (tzH === 14 && tzM !== 0) return null
+    let utcMs = Date.UTC(year, month - 1, day, hour, minute)
+    utcMs -= sign * (tzH * 60 + tzM) * 60000
+    const cst = new Date(utcMs + 8 * 3600000)
+    if (Number.isNaN(cst.getTime())) return null
+    return `${cst.getUTCFullYear()}-${p(cst.getUTCMonth() + 1)}-${p(cst.getUTCDate())} ${p(cst.getUTCHours())}:${p(cst.getUTCMinutes())}`
   }
-  // 带时区：换算为 CST（+8h）
-  const cst = new Date(utcMs + 8 * 3600000)
+  // Z（UTC）→ CST +8h
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute) + 8 * 3600000
+  const cst = new Date(utcMs)
   if (Number.isNaN(cst.getTime())) return null
   return `${cst.getUTCFullYear()}-${p(cst.getUTCMonth() + 1)}-${p(cst.getUTCDate())} ${p(cst.getUTCHours())}:${p(cst.getUTCMinutes())}`
 }

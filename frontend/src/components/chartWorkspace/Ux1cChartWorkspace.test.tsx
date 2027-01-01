@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react'
+import { act, createElement, Profiler } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
@@ -918,5 +918,205 @@ describe('R3（Grok R2 2 P2 + 4 P3）追加防线', () => {
     expect(el2.getAttribute('aria-label')).toContain('量 123456789')
     cleanupBar()
     cleanupBar()
+  })
+})
+
+describe('R4（Grok R3 最后 3 项 P3）追加防线', () => {
+  it('P3-1 a) 日K三层失败后切周K：周K请求挂起期间不再显示旧失败文案', async () => {
+    const deferredAlert = makeDeferred<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }>()
+    let alertCalls = 0
+    const deferredRollup = makeDeferred<{ bars: unknown[] }>()
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => {
+          alertCalls += 1
+          if (alertCalls === 1) return Promise.reject(new ApiError('无权限', 403))
+          // 切周K后的新预警源挂起：旧失败文案必须已被三层重置清掉
+          return deferredAlert.promise
+        },
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-layer-alerts').textContent).toContain('不可用')
+    rollupHandler = () => deferredRollup.promise
+    pressKey('6')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('不可用')
+    expect(q('ux1c-layer-alerts').textContent).toContain('暂无预警')
+  })
+
+  it('P3-1 b) strict_pit 切回 display_compat：新请求挂起期间不再显示严格模式阻断文案', async () => {
+    const deferredAlert = makeDeferred<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }>()
+    const renderProps = (shareMode: 'display_compat' | 'strict_pit' | null) => ({
+      enabled: true as const,
+      symbols: ['600000.SH'],
+      initialAsOf: '2026-12-25',
+      initialShareAsofMode: shareMode,
+      overlaySources: {
+        alertLines: () => deferredAlert.promise,
+      },
+    })
+    await renderWorkspace(renderProps('strict_pit'))
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-layer-alerts').textContent).toContain('严格时点模式已阻断')
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ['/chart'] },
+            createElement(Ux1cChartWorkspace, renderProps(null)),
+          ),
+        ),
+      )
+      await new Promise(r => setTimeout(r, 0))
+    })
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('严格时点模式已阻断')
+    expect(q('ux1c-layer-alerts').textContent).toContain('暂无预警')
+  })
+
+  it('P3-2 含非法分钟时间的行被跳过：不渲染蜡烛并计入跳过提示，合法锚点不绘制其上', async () => {
+    minuteHandler = () => Promise.resolve({
+      symbol: '600000.SH',
+      date: '2026-02-30',
+      rows: [
+        { datetime: '2026-02-30T10:00:00Z', open: 99, high: 100, low: 98, close: 99.5, volume: 1 },
+        { datetime: '2026-03-02 18:00:00', open: 10, high: 10.2, low: 9.9, close: 10.1, volume: 2 },
+      ],
+    })
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        eventAnchors: () => Promise.resolve({
+          anchors: [
+            { symbol: '600000.SH', bar_time: '2026-03-02 18:00:00', adjustment: 'none', as_of: '2026-03-02', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+          ],
+        }),
+      },
+    })
+    pressKey('1')
+    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 1)
+    // 非法分钟行被跳过：仅合法行渲染蜡烛；合法锚点绘制在合法行上（1 个 marker）
+    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(q('ux1c-skipped-rows-note').textContent).toContain('已跳过 1 条')
+    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+  })
+
+  it('P3-3① 真正首帧（Profiler onRender 同步 commit 抓拍，被动 effect 前）5 维门控与中立态', async () => {
+    type OverlaySnapshot = {
+      alert: number
+      plan: number
+      markers: number
+      notice: boolean
+      alertsBadge: string
+      plansBadge: string
+      eventsBadge: string
+    }
+    let snapshot: OverlaySnapshot | null = null
+    // 每次维度变更前置 null，仅抓取该次变更的第一个 commit（被动 effect 前的首帧）
+    const captureFrame = () => {
+      if (snapshot !== null) return
+      const lines = [...host.querySelectorAll('[data-testid="ux1c-overlay-line"]')]
+      snapshot = {
+        alert: lines.filter(l => (l.getAttribute('aria-label') ?? '').startsWith('预警线')).length,
+        plan: lines.filter(l => (l.getAttribute('aria-label') ?? '').startsWith('观察计划位')).length,
+        markers: host.querySelectorAll('[data-testid="ux1c-event-marker"]').length,
+        notice: !!host.querySelector('[data-testid="ux1c-event-anchor-notice"]'),
+        alertsBadge: host.querySelector('[data-testid="ux1c-layer-alerts"]')?.textContent ?? '',
+        plansBadge: host.querySelector('[data-testid="ux1c-layer-plans"]')?.textContent ?? '',
+        eventsBadge: host.querySelector('[data-testid="ux1c-layer-events"]')?.textContent ?? '',
+      }
+    }
+    const baseSources = () => ({
+      alertLines: () => Promise.resolve({ lines: [{ price: 10.5, direction: 'up' as const, label: '预警线 上穿 10.5' }] }),
+      watchPlans: () => Promise.resolve({ plans: [{ plan_id: 'p1', symbol: '600000.SH', price: 9.9, as_of: null, share_asof_mode: null, status: 'active' }] }),
+      eventAnchors: () => Promise.resolve({
+        anchors: [{ symbol: '600000.SH', bar_time: '2026-12-26 10:30:00', adjustment: 'none', as_of: '2026-12-26', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' }],
+      }),
+    })
+    const renderWith = async (props: Record<string, unknown>) => {
+      await act(async () => {
+        root.render(
+          createElement(Profiler, { id: 'ux1c-probe', onRender: captureFrame },
+            createElement(QueryClientProvider, { client },
+              createElement(MemoryRouter, { initialEntries: ['/chart'] },
+                createElement(Ux1cChartWorkspace, props as never)))),
+        )
+        await new Promise(r => setTimeout(r, 0))
+      })
+    }
+    await renderWith({ enabled: true, symbols: ['600000.SH', '600000.SH'], overlaySources: baseSources() })
+    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length === 2)
+    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+
+    const expectGated = () => {
+      expect(snapshot).not.toBeNull()
+      expect(snapshot!.alert).toBe(0)
+      expect(snapshot!.plan).toBe(0)
+      expect(snapshot!.markers).toBe(0)
+      expect(snapshot!.notice).toBe(false)
+      expect(snapshot!.alertsBadge).toBe('预警线：—')
+      expect(snapshot!.plansBadge).toBe('观察计划位：—')
+      expect(snapshot!.eventsBadge).toBe('事件证据锚点：—')
+    }
+
+    // 维度 1：symbol
+    snapshot = null
+    await renderWith({ enabled: true, symbols: ['999999.SZ', '600000.SH'], overlaySources: baseSources() })
+    expectGated()
+    // 维度 2：rowIndex（重复 symbol 列表切行）
+    snapshot = null
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    expectGated()
+    // 维度 3：interval
+    snapshot = null
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '6', bubbles: true, cancelable: true }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    expectGated()
+    // 维度 4：asOf
+    snapshot = null
+    await act(async () => {
+      const input = host.querySelector('[data-testid="ux1c-asof-input"]') as HTMLInputElement
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+      setter.call(input, '2026-12-25')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    expectGated()
+    // 维度 5：shareAsofMode
+    snapshot = null
+    await renderWith({ enabled: true, symbols: ['600000.SH', '600000.SH'], initialShareAsofMode: 'strict_pit', overlaySources: baseSources() })
+    expectGated()
+  })
+
+  it('P3-3② jsdom matchMedia 窄屏：两行排布 + 分钟压缩 10:30 + aria 完整原文', () => {
+    const addEventListener = vi.fn()
+    const removeEventListener = vi.fn()
+    const mqStub = { matches: true, media: '(max-width: 480px)', addEventListener, removeEventListener }
+    const original = window.matchMedia
+    ;(window as unknown as Record<string, unknown>).matchMedia = vi.fn().mockReturnValue(mqStub)
+    try {
+      const el = renderBar({ time: '2026-12-30 10:30:00', open: 10, high: 10.2, low: 9.9, close: 10.1, volume: 900000 })
+      expect(el.style.flexDirection).toBe('column')
+      const rows = [...el.children].filter(c => c.tagName === 'DIV')
+      expect(rows.length).toBe(2)
+      const timeField = el.querySelector('[data-la-bar-field="time"]')
+      expect(timeField?.textContent).toContain('10:30')
+      expect(timeField?.textContent).not.toContain('12-30 10:30')
+      expect(el.getAttribute('aria-label')).toContain('2026-12-30 10:30:00')
+      expect(addEventListener).toHaveBeenCalled()
+    } finally {
+      ;(window as unknown as Record<string, unknown>).matchMedia = original
+      cleanupBar()
+    }
   })
 })

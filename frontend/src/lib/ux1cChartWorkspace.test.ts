@@ -416,6 +416,25 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     expect(ux1cMarkerBarIndex(minuteBars, '2026-12-31 09:45:00', '1m')).toBe(-1)
   })
 
+  it('P3-2 ux1cNormalizeMinuteStamp 严格校验：非法日历/时分秒/时区偏移一律 null', () => {
+    expect(ux1cNormalizeMinuteStamp('2026-12-30 10:60')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-02-29 14:59')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-02-30T10:00:00Z')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:00:00+99:99')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T24:00:00+08:00')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:00:00+25:00')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:00:00+08:60')).toBeNull()
+    // 闰年合法日历仍放行
+    expect(ux1cNormalizeMinuteStamp('2024-02-29 14:59')).toBe('2024-02-29 14:59')
+  })
+
+  it('P3-3③ 锚点侧 T/Z 规范化：空格 bars 与 +08:00/Z 锚点精确命中 0', () => {
+    const spaceBars = [{ time: '2026-12-30 10:30:00', open: 1, high: 1, low: 1, close: 1, volume: 1 }]
+    expect(ux1cMarkerBarIndex(spaceBars, '2026-12-30T10:30:00+08:00', '1m')).toBe(0)
+    expect(ux1cMarkerBarIndex(spaceBars, '2026-12-30T02:30:00Z', '1m')).toBe(0)
+    expect(ux1cMarkerBarIndex(spaceBars, '2026-12-30 10:31:00', '1m')).toBe(-1)
+  })
+
   it('P2-2 computeUx1cDailyDateRange：as_of 终点安全回推 6 个月（start<end 不倒挂，月底不溢出）', () => {
     expect(computeUx1cDailyDateRange('2026-06-01', '2027-01-01')).toEqual({ start: '2025-12-01', end: '2026-06-01' })
     // 月底安全：2026-08-31 回推 6 个月 → 2026-02-28（不溢出为 03-03）

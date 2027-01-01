@@ -33,6 +33,7 @@ import {
   shouldHandleUx1cShortcut,
   ux1cIntervalCapability,
   ux1cMarkerBarIndex,
+  ux1cNormalizeMinuteStamp,
   ux1cSupportedEndpoint,
   computeUx1cDailyDateRange,
   UX1C_STALE_REASON_MESSAGES_ZH,
@@ -287,8 +288,13 @@ export function Ux1cChartWorkspace({
     }
     if (endpoint === 'minute') {
       const rows = (minuteQuery.data as { rows?: Record<string, unknown>[] } | undefined)?.rows ?? []
-      const { bars, skippedInvalid } = toCandleBars(rows, 'datetime')
-      return { bars, skippedInvalid, skippedFuture: 0 }
+      // P3-2：1m 非法分钟行（无法规范化为真实公历分钟）严格跳过——不渲染、不参与匹配
+      const validRows = rows.filter((row) => {
+        const t = typeof row.datetime === 'string' ? row.datetime : ''
+        return t !== '' && ux1cNormalizeMinuteStamp(t) !== null
+      })
+      const { bars, skippedInvalid } = toCandleBars(validRows, 'datetime')
+      return { bars, skippedInvalid: skippedInvalid + (rows.length - validRows.length), skippedFuture: 0 }
     }
     if (endpoint === 'rollup') {
       const rows = (rollupQuery.data as { bars?: Record<string, unknown>[] } | undefined)?.bars ?? []
@@ -382,19 +388,17 @@ export function Ux1cChartWorkspace({
     rowButton?.focus()
   }, [symbolIndex])
 
-  // P2-3/P3-4：上下文变化（symbols/symbolIndex/asOf）立即同步清空叠加层可见状态
-  //（覆盖叠加层 effect 被短路的情况，如 overlaysVisible=false 或非法 as_of），0 残留；
+  // P2-3/P3-4 + P3-1：上下文变化（symbols/symbolIndex/asOf/interval/shareAsofMode）立即同步
+  // 清空叠加层可见状态（覆盖叠加层 effect 被短路的情况），0 残留；
+  // 三层状态重置归口叠加层 effect（P3-1），此处只失效 owner 供首帧门控；
   // P3-3：owner 立即失效，首帧渲染门控随即生效，旧提示/旧状态绝不闪出
   useEffect(() => {
     overlayOwnerRef.current = null
-    setAlertLayer(READY_LAYER)
-    setPlansLayer(READY_LAYER)
-    setEventsLayer(READY_LAYER)
     setAlertLines([])
     setPlanLines([])
     setEventMarkers([])
     setEventAnchorNotice('')
-  }, [symbol, symbolIndex, asOf])
+  }, [symbol, symbolIndex, asOf, interval, shareAsofMode])
 
   // ===== 模块 C：三类叠加层独立 fail-closed 拉取（overlaysVisible=false 零请求） =====
   useEffect(() => {
@@ -422,6 +426,10 @@ export function Ux1cChartWorkspace({
     seqRef.current += 1
     committedRowRef.current = { rowIndex: symbolIndex, symbol }
     overlayOwnerRef.current = { rowIndex: symbolIndex, symbol, interval, asOf, shareAsofMode }
+    // P3-1：发起新上下文请求时同步重置三层状态（挂起期间绝不显示旧失败/过期/阻断文案）
+    setAlertLayer(READY_LAYER)
+    setPlansLayer(READY_LAYER)
+    setEventsLayer(READY_LAYER)
     setAlertLines([])
     setPlanLines([])
     setEventMarkers([])
