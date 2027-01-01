@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
-import app.data_providers
+import app.data_providers.custom
 from app.market_time import CN_TZ, cn_today
 from app.services import data_integrity as di
 from app.services.cn_trading_calendar import is_cn_trading_day_offline
