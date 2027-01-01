@@ -33,6 +33,7 @@ import {
   shouldHandleUx1cShortcut,
   ux1cIntervalCapability,
   ux1cSupportedEndpoint,
+  UX1C_STALE_REASON_MESSAGES_ZH,
   type Ux1cChartLoadState,
   type Ux1cEventAnchorState,
   type Ux1cWorkspaceInterval,
@@ -66,6 +67,8 @@ export interface Ux1cChartWorkspaceProps {
   readonly initialSymbolIndex?: number
   /** 初始历史视图 as_of（null = 当日交互模式） */
   readonly initialAsOf?: string | null
+  /** 初始 share_asof_mode（strict_pit 时分钟周期本地 unavailable 0 发 HTTP） */
+  readonly initialShareAsofMode?: 'display_compat' | 'strict_pit' | null
   /** 高层弹窗/抽屉/命令面板打开状态（打开时快捷键全静默） */
   readonly shortcutSuppressed?: boolean
   /** 叠加层只读数据源（缺省：预警线接真实接口，计划位/事件锚点诚实降级） */
@@ -131,13 +134,17 @@ const INPUT_STYLE: CSSProperties = {
   maxWidth: '100%',
 }
 
+/** 稳定空引用：默认无叠加源时避免每渲染新 `{}` 触发 useEffect 无限重拉。 */
+const DEFAULT_OVERLAY_SOURCES: Ux1cOverlaySources = Object.freeze({})
+
 export function Ux1cChartWorkspace({
   enabled,
   symbols,
   initialSymbolIndex = 0,
   initialAsOf = null,
+  initialShareAsofMode = null,
   shortcutSuppressed = false,
-  overlaySources = {},
+  overlaySources = DEFAULT_OVERLAY_SOURCES,
 }: Ux1cChartWorkspaceProps) {
   const [symbolIndex, setSymbolIndex] = useState(Math.min(Math.max(initialSymbolIndex, 0), Math.max(symbols.length - 1, 0)))
   const [interval, setIntervalState] = useState<Ux1cWorkspaceInterval>('day')
@@ -156,9 +163,13 @@ export function Ux1cChartWorkspace({
   const [eventMarkers, setEventMarkers] = useState<ReadonlyArray<Ux1cEventMarkerDatum>>([])
   const [eventAnchorNotice, setEventAnchorNotice] = useState('')
 
+  /** ArrowUp/ArrowDown 切票后同步把焦点精准移至新选中行按钮（初始挂载不抢焦点）。 */
+  const pendingFocusRowRef = useRef<number | null>(null)
+
   const symbol = symbolIndex >= 0 && symbolIndex < symbols.length ? symbols[symbolIndex]! : ''
 
   // ===== 模块 B：chart_state 唯一解析器（非法 as_of 等一律 fail-closed 显式错态，绝不静默修正） =====
+  const shareAsofMode: 'display_compat' | 'strict_pit' | null = initialShareAsofMode ?? (asOf !== null ? 'display_compat' : null)
   const chartStateResult = useMemo(() => parseChartStateV1({
     schema_version: 'chart_state_v1',
     symbol: symbol || '000000',
@@ -166,39 +177,41 @@ export function Ux1cChartWorkspace({
     interval: interval === 'day' ? 'day' : '1m',
     trade_date: null,
     as_of: asOf,
-    share_asof_mode: asOf !== null ? 'display_compat' : null,
+    share_asof_mode: shareAsofMode,
     adjustment,
     source_snapshot_hash: null,
     source_page: 'ux1c_chart_workspace',
     latest_bar_time: null,
-  }), [symbol, interval, asOf, adjustment])
+  }), [symbol, interval, asOf, adjustment, shareAsofMode])
 
   const capability = ux1cIntervalCapability(interval)
   const endpoint = ux1cSupportedEndpoint(interval)
-  const pitContext: Partial<KlinePitRequestContext> | null = asOf !== null
-    ? { as_of: asOf, share_asof_mode: 'display_compat', adjustment, source_snapshot_hash: null }
+  const pitContext: Partial<KlinePitRequestContext> | null = shareAsofMode !== null
+    ? { as_of: asOf, share_asof_mode: shareAsofMode, adjustment, source_snapshot_hash: null }
     : { adjustment, source_snapshot_hash: null }
-  const minutePermitted = isUx1cMinuteRequestPermitted(adjustment, asOf)
+  const minutePermitted = isUx1cMinuteRequestPermitted(adjustment, asOf, shareAsofMode)
+  // chart_state 解析失败（如非法 as_of）时不携带 PIT 上下文构造查询键，杜绝渲染期抛错；查询已被 enabled 门禁拦下 0 发 HTTP
+  const effectivePitContext = chartStateResult.ok ? pitContext : null
 
   const dateRange = useMemo(() => getDefaultRange(), [])
 
   // ===== 主图查询（kline 族不在持久化白名单 → shouldPersistQuery 恒 false） =====
   const dailyQuery = useQuery({
-    ...ux1cDailyQueryOptions(symbol, dateRange, chartStateResult.ok ? chartStateResult.value : null, pitContext),
+    ...ux1cDailyQueryOptions(symbol, dateRange, chartStateResult.ok ? chartStateResult.value : null, effectivePitContext),
     enabled: enabled && capability.supported && endpoint === 'daily' && chartStateResult.ok && !!symbol,
   })
   const minuteQuery = useQuery({
-    ...ux1cMinuteQueryOptions(symbol, asOf, chartStateResult.ok ? chartStateResult.value : null, pitContext),
+    ...ux1cMinuteQueryOptions(symbol, asOf, chartStateResult.ok ? chartStateResult.value : null, effectivePitContext),
     enabled: enabled && capability.supported && endpoint === 'minute' && minutePermitted.permitted && chartStateResult.ok && !!symbol,
   })
   const rollupQuery = useQuery({
     ...ux1cRollupQueryOptions(symbol, {
       period: interval === 'week' ? 'week' : 'month',
       adjustment,
-      as_of: asOf,
+      as_of: chartStateResult.ok ? asOf : null,
       exclude_provisional: excludeProvisional,
     }),
-    enabled: enabled && capability.supported && endpoint === 'rollup' && !!symbol,
+    enabled: enabled && capability.supported && endpoint === 'rollup' && chartStateResult.ok && !!symbol,
   })
 
   // ===== 模块 B：三态归类（unavailable / stale / 空数据 严格互斥） =====
@@ -250,12 +263,26 @@ export function Ux1cChartWorkspace({
     setAlertLines([])
     setPlanLines([])
     setEventMarkers([])
+    pendingFocusRowRef.current = nextIndex
   }, [symbols])
+
+  // 切票后同步归还焦点到新选中行按钮（仅切票触发；初始挂载不抢焦点）
+  useEffect(() => {
+    if (pendingFocusRowRef.current === null) return
+    const rowIndex = pendingFocusRowRef.current
+    pendingFocusRowRef.current = null
+    const rowButton = document.querySelector<HTMLElement>(`[data-testid="ux1c-symbol-row"][data-row-index="${rowIndex}"]`)
+    rowButton?.focus()
+  }, [symbolIndex])
 
   // ===== 模块 C：三类叠加层独立 fail-closed 拉取（overlaysVisible=false 零请求） =====
   useEffect(() => {
     if (!enabled || !overlaysVisible || !symbol) return
     overlayAbortRef.current?.abort()
+    // 每次叠加层 effect 重跑（切票 / asOf 切变 / overlaysVisible 切变 / 外部 symbols 变化）
+    // 都递增 seq 并同步唯一行上下文，保证全部旧在途响应物理丢弃
+    seqRef.current += 1
+    committedRowRef.current = { rowIndex: symbolIndex, symbol }
     const controller = new AbortController()
     overlayAbortRef.current = controller
     const seq = seqRef.current
@@ -283,8 +310,14 @@ export function Ux1cChartWorkspace({
       overlaySources.watchPlans(symbol, controller.signal).then((result) => {
         if (!canCommit()) return
         const filtered = filterUx1cWatchPlans(result.plans ?? [], { symbol, viewAsOf: asOf })
-        setPlansLayer(READY_LAYER)
-        setPlanLines(filtered.eligible.map(plan => ({ price: plan.price, plan_id: plan.plan_id, stale: filtered.staleInHistoryView.some(s => s.plan_id === plan.plan_id) })))
+        // 历史视图跨日合格计划保留展示且必带 stale 标记；层状态同步置 stale 中文提示
+        setPlanLines([
+          ...filtered.eligible.map(plan => ({ price: plan.price, plan_id: plan.plan_id, stale: false })),
+          ...filtered.staleInHistoryView.map(plan => ({ price: plan.price, plan_id: plan.plan_id, stale: true })),
+        ])
+        setPlansLayer(filtered.staleInHistoryView.length > 0
+          ? { status: 'stale', message_zh: UX1C_STALE_REASON_MESSAGES_ZH.cross_day_stale }
+          : READY_LAYER)
       }).catch((error: unknown) => {
         if (!canCommit()) return
         setPlanLines([])
@@ -299,7 +332,7 @@ export function Ux1cChartWorkspace({
     if (overlaySources.eventAnchors) {
       overlaySources.eventAnchors(symbol, controller.signal).then((result) => {
         if (!canCommit()) return
-        const states: Ux1cEventAnchorState[] = (result.anchors ?? []).map(anchor => classifyUx1cEventAnchor(anchor, { viewAsOf: asOf }))
+        const states: Ux1cEventAnchorState[] = (result.anchors ?? []).map(anchor => classifyUx1cEventAnchor(anchor, { symbol, viewAsOf: asOf }))
         const unavailableCount = states.filter(s => s.status === 'unavailable').length
         const staleCount = states.filter(s => s.status === 'stale').length
         setEventsLayer(READY_LAYER)
@@ -515,7 +548,8 @@ export function Ux1cChartWorkspace({
             eventMarkers={visibleEventMarkers}
             crosshairIndex={crosshairIndex}
             onCrosshairChange={(idx) => {
-              if (crosshairLocked && idx === null) return
+              // Space 锁定期间 pointerdown/move/up 一律不改写十字星（仅 pointercancel 或解锁后生效）
+              if (crosshairLocked) return
               setCrosshairIndex(idx)
             }}
             onPointerCancelReset={() => setCrosshairIndex(null)}

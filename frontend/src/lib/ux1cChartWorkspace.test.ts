@@ -70,10 +70,20 @@ describe('UX-1C 显式 URL 参数（显式 0 永久优先）', () => {
     expect(resolveUx1cChartWorkspaceEnabled('', null, '0')).toBe(false)
   })
 
-  it('stripUx1cWorkspaceParams 只剥离两个显式参数，保留其余 query 与 hash', () => {
+  it('既有 chart_ws URL 显式值压过 session 预览与本地偏好；多值时任一 0 即 false', () => {
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=0', '1', '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1', null, '0')).toBe(true)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1&chart_ws=0', null, '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1&chart_ws=1', null, '0')).toBe(true)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=bad', '0', '1')).toBe(true)
+  })
+
+  it('stripUx1cWorkspaceParams 只剥离两个显式参数与 chart_ws，保留其余 query 与 hash', () => {
     expect(stripUx1cWorkspaceParams('?chart_workspace=1&foo=bar')).toBe('?foo=bar')
     expect(stripUx1cWorkspaceParams('?tf-ui-v9-chart-workspace=0&chart_workspace=1&a=1')).toBe('?a=1')
     expect(stripUx1cWorkspaceParams('?chart_workspace=0')).toBe('')
+    expect(stripUx1cWorkspaceParams('?chart_ws=1&chart_workspace=0')).toBe('')
+    expect(stripUx1cWorkspaceParams('?chart_ws=0&foo=bar')).toBe('?foo=bar')
   })
 })
 
@@ -144,6 +154,13 @@ describe('分钟前置判定（分钟端点不接受 adjustment / as_of 查询�
     expect(result.permitted).toBe(false)
     expect(result.reason).toBe('minute_adjustment_unsupported')
   })
+
+  it('strict_pit 分钟契约不存在：本地 unavailable + history_minute_unavailable，0 发 HTTP', () => {
+    expect(isUx1cMinuteRequestPermitted('none', '2026-12-31', 'strict_pit')).toEqual({ permitted: false, reason: 'history_minute_unavailable' })
+    expect(isUx1cMinuteRequestPermitted('none', null, 'strict_pit')).toEqual({ permitted: false, reason: 'history_minute_unavailable' })
+    expect(isUx1cMinuteRequestPermitted('none', null, 'display_compat')).toEqual({ permitted: true, reason: null })
+    expect(isUx1cMinuteRequestPermitted('none', null, null)).toEqual({ permitted: true, reason: null })
+  })
 })
 
 describe('双哈希隔离（缺失严格 null，禁空串禁互填）', () => {
@@ -208,21 +225,34 @@ describe('事件证据锚点（B-02 6 元组门禁 + 跨日 stale）', () => {
   }
 
   it('6 元组齐全合法 → ready 且坐标可用', () => {
-    expect(classifyUx1cEventAnchor(validAnchor, { viewAsOf: '2026-12-31' })).toMatchObject({ status: 'ready' })
-    expect(classifyUx1cEventAnchor(validAnchor, { viewAsOf: null })).toMatchObject({ status: 'ready' })
+    expect(classifyUx1cEventAnchor(validAnchor, { symbol: '600000.SH', viewAsOf: '2026-12-31' })).toMatchObject({ status: 'ready' })
+    expect(classifyUx1cEventAnchor(validAnchor, { symbol: '600000.SH', viewAsOf: null })).toMatchObject({ status: 'ready' })
+  })
+
+  it('异标锚点拒绝绘制：000001.SZ 锚点在 600519.SH 视图 → unavailable symbol_mismatch，不猜坐标', () => {
+    const mismatched = classifyUx1cEventAnchor({ ...validAnchor, symbol: '000001.SZ' }, { symbol: '600519.SH', viewAsOf: null })
+    expect(mismatched.status).toBe('unavailable')
+    if (mismatched.status === 'unavailable') expect(mismatched.reason_code).toBe('symbol_mismatch')
+    expect(mismatched.target).toBeNull()
+  })
+
+  it('bar_time 日期段与视图 as_of 跨日不一致 → stale 过期提示', () => {
+    const staleBarTime = classifyUx1cEventAnchor({ ...validAnchor, bar_time: '2026-12-30 14:55:00' }, { symbol: '600000.SH', viewAsOf: '2026-12-31' })
+    expect(staleBarTime.status).toBe('stale')
+    expect(staleBarTime.target).toBeNull()
   })
 
   it('缺 source_snapshot_hash / 拿 bar_data_hash 冒充 → unavailable，绝不猜坐标', () => {
-    const missing = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null }, { viewAsOf: '2026-12-31' })
+    const missing = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null }, { symbol: '600000.SH', viewAsOf: '2026-12-31' })
     expect(missing.status).toBe('unavailable')
     expect(missing.target).toBeNull()
-    const impostor = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null, bar_data_hash: 'b'.repeat(64) }, { viewAsOf: '2026-12-31' })
+    const impostor = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null, bar_data_hash: 'b'.repeat(64) }, { symbol: '600000.SH', viewAsOf: '2026-12-31' })
     expect(impostor.status).toBe('unavailable')
     if (impostor.status === 'unavailable') expect(impostor.reason_code).toBe('bar_data_hash_not_accepted')
   })
 
   it('6 元组合法但 as_of 与视图跨日不一致 → stale 过期提示（不猜坐标）', () => {
-    const stale = classifyUx1cEventAnchor(validAnchor, { viewAsOf: '2026-12-30' })
+    const stale = classifyUx1cEventAnchor(validAnchor, { symbol: '600000.SH', viewAsOf: '2026-12-30' })
     expect(stale.status).toBe('stale')
     expect(stale.target).toBeNull()
   })

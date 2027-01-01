@@ -105,6 +105,17 @@ describe('UX-1C 开关：显式 0 永久优先与跨标签同步', () => {
     expect(store.data[CHART_V9_LOCAL_STORAGE_KEY]).toBeUndefined()
   })
 
+  it('?chart_ws=0 显式关闭压过 session 预览与 localStorage 偏好（hook 层联动）', async () => {
+    const store = makeMemStore({ [CHART_V9_LOCAL_STORAGE_KEY]: '1' })
+    window.sessionStorage.setItem('tf-ui-v9-chart-workspace-tab-preview', '1')
+    const first = await renderFresh('?chart_ws=0', store.api)
+    expect(first.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await first.unmount()
+    const second = await renderFresh('?chart_ws=1&chart_ws=0', store.api)
+    expect(second.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await second.unmount()
+  })
+
   it('?ux_preview=1 与 tf-ux-1b-theme 不得隐式打开图表工作区', async () => {
     const store = makeMemStore()
     const first = await renderFresh('?ux_preview=1', store.api)

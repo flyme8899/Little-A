@@ -169,7 +169,7 @@ export function Ux1cCandleChart({
       aria-label="K线主图（只读）"
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={() => onPointerCancelReset()}
+      onPointerUp={() => onCrosshairChange(null)}
       onPointerCancel={handlePointerCancel}
     >
       {bars.map((bar, i) => (
@@ -198,13 +198,14 @@ export function Ux1cCandleChart({
       {eventMarkers.map((marker, i) => {
         const barIndex = bars.findIndex(bar => bar.time.slice(0, 10) === marker.time.slice(0, 10))
         if (barIndex < 0) return null
+        const leftPct = Math.max(0, Math.min(98, barIndex * widthPct + widthPct / 2 - 2))
         return (
           <div
             key={`marker-${i}`}
             data-testid="ux1c-event-marker"
             style={{
               position: 'absolute',
-              left: `${barIndex * widthPct + widthPct / 2 - 2}%`,
+              left: `${leftPct}%`,
               top: 0,
               width: 4,
               height: 6,

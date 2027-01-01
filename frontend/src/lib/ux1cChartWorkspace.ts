@@ -49,10 +49,11 @@ export function readUx1cWorkspaceUrlParam(search: string): boolean | null {
   return null
 }
 
-/** 仅剥离 UX-1C 两个显式 URL 参数，保留 pathname 之外其它 query 与 hash。 */
+/** 仅剥离 UX-1C 两个显式 URL 参数与既有 chart_ws，保留 pathname 之外其它 query 与 hash。 */
 export function stripUx1cWorkspaceParams(search: string): string {
   const next = new URLSearchParams(search)
   for (const name of UX1C_CHART_WORKSPACE_URL_PARAMS) next.delete(name)
+  next.delete('chart_ws')
   const qs = next.toString()
   return qs ? `?${qs}` : ''
 }
@@ -60,7 +61,9 @@ export function stripUx1cWorkspaceParams(search: string): string {
 /**
  * UX-1C 图表工作区最终生效值（纯函数）：
  * 显式 `chart_workspace=0` / `tf-ui-v9-chart-workspace=0` 永久优先（false）；
- * 其次显式 `1`；否则回落既有 `chart_ws` > session 预览 > localStorage 偏好 > 默认 false。
+ * 其次显式 `1`；再次既有 `chart_ws`（与 chartV9 同严格字面量语义，URL 显式值压过
+ * session 预览与本地偏好，多值时任一 '0' 即 false）；否则回落
+ * session 预览 > localStorage 偏好 > 默认 false。
  * `localPref` / `sessionPreview` 由调用方注入（遵守 localStorage 集中存储 lint 规则）。
  */
 export function resolveUx1cChartWorkspaceEnabled(
@@ -70,14 +73,14 @@ export function resolveUx1cChartWorkspaceEnabled(
 ): boolean {
   const explicit = readUx1cWorkspaceUrlParam(search)
   if (explicit !== null) return explicit
+  // 既有开关 URL 参数 chart_ws（URL 显式值压过 session 预览；多值时任一 '0' 即 false）
+  const chartWsValues = new URLSearchParams(search).getAll('chart_ws')
+  if (chartWsValues.length > 0) {
+    if (chartWsValues.some(v => v === '0')) return false
+    if (chartWsValues.every(v => v === '1')) return true
+  }
   if (sessionPreview === '1') return true
   if (sessionPreview === '0') return false
-  // 既有开关 URL 参数 chart_ws=1|0（chartV9Flag 同款严格字面量语义）次优先
-  const chartWsValues = new URLSearchParams(search).getAll('chart_ws')
-  if (chartWsValues.length === 1) {
-    if (chartWsValues[0] === '1') return true
-    if (chartWsValues[0] === '0') return false
-  }
   return localPref === '1'
 }
 
@@ -204,12 +207,17 @@ export function classifyUx1cFetchError(error: unknown): Ux1cChartLoadState {
   return unavailableState('fetch_failed')
 }
 
-/** 分钟接口不接受 adjustment / as_of 查询参数的前置判定（不满足 → 本地 unavailable，0 发 HTTP）。 */
+/**
+ * 分钟接口不接受 adjustment / as_of 查询参数的前置判定（不满足 → 本地 unavailable，0 发 HTTP）。
+ * strict_pit 分钟契约不存在：shareAsofMode === 'strict_pit' 时同样本地 unavailable，0 发 HTTP。
+ */
 export function isUx1cMinuteRequestPermitted(
   adjustment: 'none' | 'forward',
   asOf: string | null,
+  shareAsofMode?: 'display_compat' | 'strict_pit' | null,
 ): { permitted: boolean; reason: Ux1cChartUnavailableReason | null } {
   if (adjustment !== 'none') return { permitted: false, reason: 'minute_adjustment_unsupported' }
+  if (shareAsofMode === 'strict_pit') return { permitted: false, reason: 'history_minute_unavailable' }
   // as_of 仅作为历史 `date` 查询口径使用（display_compat）；strict_pit 分钟契约不存在。
   void asOf
   return { permitted: true, reason: null }
@@ -375,11 +383,12 @@ export type Ux1cEventAnchorState =
 /**
  * 事件证据锚点校验：严格走 B-02 `resolveChartNavigationTarget` 6 元组；
  * 任一字段缺失/非法（含 source_snapshot_hash === null）→ unavailable（全中文，不猜坐标）；
+ * 6 元组合法但标的与当前视图不一致 → unavailable（异标锚点拒绝绘制，不猜坐标）；
  * 6 元组合法但 as_of（或 bar_time 日期段）与当前视图时点跨日不一致 → stale 过期提示。
  */
 export function classifyUx1cEventAnchor(
   input: unknown,
-  view: { readonly viewAsOf: string | null },
+  view: { readonly symbol: string; readonly viewAsOf: string | null },
 ): Ux1cEventAnchorState {
   const resolved = resolveChartNavigationTarget(input)
   if (resolved.status === 'unavailable') {
@@ -391,9 +400,18 @@ export function classifyUx1cEventAnchor(
     })
   }
   const target = resolved.target
+  // 异标锚点拒绝绘制：绝不把 A 标的锚点画到 B 标的主图上
+  if (target.symbol !== view.symbol) {
+    return Object.freeze({
+      status: 'unavailable',
+      reason_code: 'symbol_mismatch',
+      message_zh: '事件锚点标的不匹配，已拒绝绘制，未猜坐标。',
+      target: null,
+    })
+  }
   const anchorAsOf = target.as_of
   const anchorDate = target.bar_time.slice(0, 10)
-  if (view.viewAsOf !== null && anchorAsOf !== view.viewAsOf) {
+  if (view.viewAsOf !== null && (anchorAsOf !== view.viewAsOf || anchorDate !== view.viewAsOf)) {
     return Object.freeze({
       status: 'stale',
       message_zh: `${UX1C_STALE_REASON_MESSAGES_ZH.cross_day_stale}`,

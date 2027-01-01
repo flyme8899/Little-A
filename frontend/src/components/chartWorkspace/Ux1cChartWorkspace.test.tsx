@@ -493,3 +493,96 @@ describe('模块 D：28px 信息条 / 双哈希 / 中文文案', () => {
     expect((q('ux1c-crosshair-bar').textContent ?? '').startsWith('最新')).toBe(true)
   })
 })
+
+describe('R1 追加防线', () => {
+  it('默认 overlaySources：挂载后 monitor-rules 仅请求 1 次，无关重渲染不重拉（防 useEffect 循环）', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'], overlaySources: undefined })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const countAfterMount = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/monitor-rules')).length
+    expect(countAfterMount).toBe(1)
+    // 触发与叠加层 effect 依赖无关的重渲染（Space 锁定切换）：不得再次重拉
+    pressKey(' ')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const countAfterRerender = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/monitor-rules')).length
+    expect(countAfterRerender).toBe(1)
+  })
+
+  it('历史视图跨日观察计划：stale 计划保留渲染并带（跨日过期）标签，层状态显示过期', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      initialAsOf: '2026-12-31',
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        watchPlans: () => Promise.resolve({
+          plans: [
+            { plan_id: 'p-live', symbol: '600000.SH', price: 9.9, as_of: '2026-12-31', share_asof_mode: null, status: 'active' },
+            { plan_id: 'p-stale', symbol: '600000.SH', price: 8.8, as_of: '2026-12-30', share_asof_mode: null, status: 'active' },
+          ],
+        }),
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const labels = [...host.querySelectorAll('[data-testid="ux1c-overlay-line"]')].map(l => l.getAttribute('aria-label'))
+    expect(labels.some(t => t?.includes('p-live'))).toBe(true)
+    expect(labels.some(t => t?.includes('p-stale（跨日过期）'))).toBe(true)
+    expect(q('ux1c-layer-plans').textContent).toContain('过期')
+    expect(q('ux1c-layer-plans').textContent).toContain('其他交易日')
+  })
+
+  it('Space 锁定十字星：pointermove/pointerup 不改写不清零，pointercancel 复位', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'] })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const chart = q('ux1c-candle-chart') as HTMLElement
+    chart.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1000, bottom: 200, width: 1000, height: 200, x: 0, y: 0, toJSON: () => ({}) } as DOMRect)
+    const fire = (type: string, clientX: number) => {
+      act(() => { chart.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX, clientY: 0 })) })
+    }
+    const barText = () => (q('ux1c-crosshair-bar').textContent ?? '')
+    fire('pointerdown', 100)
+    expect(barText().startsWith('选中')).toBe(true)
+    const lockedTime = barText()
+    pressKey(' ')
+    fire('pointermove', 900)
+    expect(barText()).toBe(lockedTime)
+    fire('pointerup', 900)
+    expect(barText()).toBe(lockedTime)
+    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).not.toBeNull()
+    fire('pointercancel', 900)
+    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).toBeNull()
+    expect(barText().startsWith('最新')).toBe(true)
+  })
+
+  it('ArrowDown 切票后焦点精准移至新选中行按钮', async () => {
+    await renderWorkspace({ symbols: ['A', 'B', 'C'] })
+    pressKey('ArrowDown')
+    expect(document.activeElement).toBe(host.querySelector('[data-testid="ux1c-symbol-row"][data-row-index="1"]'))
+    pressKey('ArrowUp')
+    expect(document.activeElement).toBe(host.querySelector('[data-testid="ux1c-symbol-row"][data-row-index="0"]'))
+  })
+
+  it('非法 asOf（2024-02-30）下周K：0 发 HTTP（rollup/daily 均被 chart_state 门禁拦下）', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2024-02-30' })
+    pressKey('6')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const klineCalls = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/'))
+    expect(klineCalls.length).toBe(0)
+    expect(q('ux1c-unavailable-note').textContent!.length).toBeGreaterThan(0)
+  })
+
+  it('异标事件锚点拒画：000001.SZ 锚点不得画在 600000.SH 主图', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        eventAnchors: () => Promise.resolve({
+          anchors: [
+            { symbol: '000001.SZ', bar_time: '2026-12-25 10:00:00', adjustment: 'none', as_of: null, source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+          ],
+        }),
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(0)
+    expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
+  })
+})
