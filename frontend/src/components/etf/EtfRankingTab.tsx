@@ -1,5 +1,7 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
+import { buildEtfDrawerInput } from '@/components/ux/decisionDrawer/entryAdapters'
 import type { EtfRankingItem, EtfSortBy, EtfSortOrder } from '@/lib/api/etfCenter'
 import { etfCenterApi } from '@/lib/api/etfCenter'
 import { cn } from '@/lib/cn'
@@ -219,7 +221,7 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
               </thead>
               <tbody>
                 {items.map(item => (
-                  <DesktopRow key={item.symbol} item={item} period={period} selected={selectedCodes.includes(item.symbol)} onToggle={() => onToggleCompare(item.symbol)} />
+                  <DesktopRow key={item.symbol} item={item} period={period} selected={selectedCodes.includes(item.symbol)} onToggle={() => onToggleCompare(item.symbol)} fallbackAsOf={data?.kline_as_of_trade_date ?? data?.as_of_trade_date ?? null} fetching={query.isFetching} />
                 ))}
               </tbody>
             </table>
@@ -237,6 +239,8 @@ export function EtfRankingTab({ selectedCodes, onToggleCompare }: EtfRankingTabP
                 onExpand={() => setExpandedCode(prev => (prev === item.symbol ? null : item.symbol))}
                 selected={selectedCodes.includes(item.symbol)}
                 onToggle={() => onToggleCompare(item.symbol)}
+                fallbackAsOf={data?.kline_as_of_trade_date ?? data?.as_of_trade_date ?? null}
+                fetching={query.isFetching}
               />
             ))}
           </div>
@@ -283,7 +287,27 @@ function ArticleCell({ item, period, className = '' }: { item: EtfRankingItem; p
   )
 }
 
-function DesktopRow({ item, period, selected, onToggle }: { item: EtfRankingItem; period: WindowPeriod; selected: boolean; onToggle: () => void }) {
+function EtfDecisionButton({ item, fallbackAsOf, pending, mobile }: { item: EtfRankingItem; fallbackAsOf: string | null; pending: boolean; mobile?: boolean }): ReactNode {
+  const { enabled, openDrawer } = useDecisionDrawer()
+  const input = buildEtfDrawerInput(item, { kline_as_of_trade_date: fallbackAsOf })
+  if (!enabled || !input) return null
+  const title = pending ? 'ETF 数据正在加载或刷新，请稍候' : '打开个股决策抽屉'
+  return (
+    <button
+      type="button"
+      className="ml-2 rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent disabled:opacity-50"
+      data-testid={mobile ? `ux2-etf-drawer-mobile-${item.symbol}` : `ux2-etf-drawer-${item.symbol}`}
+      aria-label={`打开 ${item.symbol} 决策抽屉`}
+      disabled={pending}
+      title={title}
+      onClick={e => openDrawer(input, e.currentTarget)}
+    >
+      决策
+    </button>
+  )
+}
+
+function DesktopRow({ item, period, selected, onToggle, fallbackAsOf, fetching }: { item: EtfRankingItem; period: WindowPeriod; selected: boolean; onToggle: () => void; fallbackAsOf: string | null; fetching: boolean }) {
   const ex = item.exchange_reported_shares
   const chg = pickExchangeChange(item, period)
   const inflow = pickDerivedInflowYi(item, period)
@@ -292,7 +316,10 @@ function DesktopRow({ item, period, selected, onToggle }: { item: EtfRankingItem
     <tr className="border-b border-border/40 hover:bg-elevated/30">
       <td className="px-2 py-2">
         <div className="font-medium text-foreground">{item.name || item.symbol}</div>
-        <div className="font-mono text-[11px] text-muted">{item.symbol}{item.category ? ` · ${item.category}` : ''}</div>
+        <div className="font-mono text-[11px] text-muted">
+          {item.symbol}{item.category ? ` · ${item.category}` : ''}
+          <EtfDecisionButton item={item} fallbackAsOf={fallbackAsOf} pending={fetching} />
+        </div>
         {dateDiff && <div className="text-[10px] text-warning">日期不同（行情 {item.kline_trade_date} / 份额 {ex.as_of_trade_date}）</div>}
       </td>
       <td className="px-2 py-2 text-right font-mono tabular-nums">{formatUnsigned(item.close, 3)}</td>
@@ -332,10 +359,11 @@ function CompareCheckbox({ code, selected, onToggle }: { code: string; selected:
 }
 
 function MobileRankCard({
-  item, period, sortBy, expanded, onExpand, selected, onToggle,
+  item, period, sortBy, expanded, onExpand, selected, onToggle, fallbackAsOf, fetching,
 }: {
   item: EtfRankingItem; period: WindowPeriod; sortBy: EtfSortBy
   expanded: boolean; onExpand: () => void; selected: boolean; onToggle: () => void
+  fallbackAsOf: string | null; fetching: boolean
 }) {
   const ex = item.exchange_reported_shares
   const chg = pickExchangeChange(item, period)
@@ -392,6 +420,7 @@ function MobileRankCard({
         <button type="button" onClick={onExpand} aria-expanded={expanded} className="min-h-[44px] text-xs text-accent">
           {expanded ? '收起明细' : '明细与缺失原因'}
         </button>
+        <EtfDecisionButton item={item} fallbackAsOf={fallbackAsOf} pending={fetching} mobile />
       </div>
       {expanded && (
         <div className="space-y-1 pb-1 text-[11px] text-muted">

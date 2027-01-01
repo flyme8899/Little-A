@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo, useContext } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -17,6 +17,9 @@ import { useAdjFactorSyncGate } from '@/components/AdjFactorSyncGate'
 import { STAGE_LABELS } from '@/components/data/ActiveJobCard'
 import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
+import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
+import { useUx3CockpitFlag } from '@/lib/ux3CockpitFlag'
+import { TodayCockpitPanel } from '@/components/ux/ux3/TodayCockpitPanel'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type WidgetCtx } from '@/components/dashboard/registry'
@@ -27,6 +30,8 @@ type PreviewSource = 'gain' | 'loss' | 'amount' | 'active' | 'concept' | 'indust
 
 export function Dashboard() {
   const qc = useQueryClient()
+  const uiV9LocalStore = useContext(UiV9LocalStoreContext)
+  const ux3Cockpit = useUx3CockpitFlag(uiV9LocalStore)
   const [selectedDate, setSelectedDate] = useState<string | undefined>()
   const [manualFetching, setManualFetching] = useState(false)
   const [previewStock, setPreviewStock] = useState<{
@@ -303,6 +308,8 @@ export function Dashboard() {
 
       {/* 市场宽度(R3) 风控提醒: 低档醒目 / 中档弱提示 / 高档与无数据不渲染 */}
       <BreadthBanner />
+
+      {ux3Cockpit.enabled && <TodayCockpitPanel />}
 
       <DashboardGrid ctx={widgetCtx} items={dashItems} onItemsChange={setDashItems} editing={dashEditing} />
 
