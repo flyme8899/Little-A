@@ -496,11 +496,42 @@ export function parseUx1cFiniteNumber(value: unknown): number | null {
   return null
 }
 
-// ===== 事件锚点按周期精确匹配（P3-6） =====
+// ===== 事件锚点按周期精确匹配（P3-6 + P3-2 分钟时间戳规范化） =====
+
+/**
+ * 分钟时间戳规范化（P3-2）：兼容空格与 'T' 分隔、有无秒数、带 Z / +08:00 / 合法时区偏移；
+ * 带时区一律换算为 Asia/Shanghai（+08:00）口径；无时区按 CST 本地分钟处理。
+ * 输出 'YYYY-MM-DD HH:MM'；非法时间返回 null。
+ */
+export function ux1cNormalizeMinuteStamp(raw: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(raw.trim())
+  if (!m) return null
+  const [, y, mo, d, hh, mm] = m
+  const tz = m[7]
+  const p = (n: number): string => String(n).padStart(2, '0')
+  // 无时区：按 CST 本地分钟处理，原样输出（不偏移）
+  if (!tz) {
+    return `${y}-${mo}-${d} ${hh}:${mm}`
+  }
+  let utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm))
+  if (tz === 'Z' || tz === '+00:00' || tz === '+0000') {
+    // UTC → CST +8h（下方统一 +8）
+  } else {
+    const sign = tz[0] === '+' ? 1 : -1
+    const digits = tz.slice(1).replace(':', '')
+    const offsetMin = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))
+    if (!Number.isFinite(offsetMin)) return null
+    utcMs -= sign * offsetMin * 60000
+  }
+  // 带时区：换算为 CST（+8h）
+  const cst = new Date(utcMs + 8 * 3600000)
+  if (Number.isNaN(cst.getTime())) return null
+  return `${cst.getUTCFullYear()}-${p(cst.getUTCMonth() + 1)}-${p(cst.getUTCDate())} ${p(cst.getUTCHours())}:${p(cst.getUTCMinutes())}`
+}
 
 /**
  * 事件锚点在主图 bars 中的精确落点：
- * - 1m：精确匹配 YYYY-MM-DD HH:MM（绝不把 14:59 画到 09:30）；
+ * - 1m：分钟时间戳规范化后精确匹配 YYYY-MM-DD HH:MM（CST 口径，绝不把 14:59 画到 09:30）；
  * - day：匹配日历日期；
  * - week/month：匹配 [startTime, endTime] 周期区间（真实 first_bar_time/last_bar_time）。
  * 匹配不到返回 -1（调用方不绘制并提示）。
@@ -512,8 +543,12 @@ export function ux1cMarkerBarIndex(
 ): number {
   if (bars.length === 0) return -1
   if (interval === '1m') {
-    const key = markerTime.slice(0, 16)
-    return bars.findIndex(bar => bar.time.slice(0, 16) === key)
+    const key = ux1cNormalizeMinuteStamp(markerTime)
+    if (key === null) return -1
+    return bars.findIndex((bar) => {
+      const barKey = ux1cNormalizeMinuteStamp(bar.time)
+      return barKey !== null && barKey === key
+    })
   }
   if (interval === 'day') {
     const key = markerTime.slice(0, 10)
@@ -525,4 +560,33 @@ export function ux1cMarkerBarIndex(
     const end = (bar.endTime ?? bar.time).slice(0, 10)
     return start.length === 10 && end.length === 10 && start <= day && day <= end
   })
+}
+
+// ===== 历史日 K 日期区间（P2-2：start_date 以 as_of 为终点安全回推 6 个月） =====
+
+/** 月份安全回推：月底不跨月溢出（2026-08-31 回推 6 个月 → 2026-02-28）。 */
+export function ux1cShiftMonthsBack(date: string, months: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+  if (!m) return date
+  let year = Number(m[1])
+  let month = Number(m[2]) - months
+  const day = Number(m[3])
+  while (month <= 0) {
+    month += 12
+    year -= 1
+  }
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  const safeDay = Math.min(day, daysInMonth)
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return `${year}-${p(month)}-${p(safeDay)}`
+}
+
+/**
+ * 日 K 查询区间（P2-2）：
+ * - 历史 display_compat（asOf 合法）：endDate=asOf，startDate 以 as_of 为终点安全回推 6 个月（start<end，绝不倒挂）；
+ * - 实时态（无 asOf）：以 todayCst 为终点前推 6 个月。
+ */
+export function computeUx1cDailyDateRange(asOf: string | null, todayCst: string): { start: string; end: string } {
+  const end = asOf ?? todayCst
+  return { start: ux1cShiftMonthsBack(end, 6), end }
 }

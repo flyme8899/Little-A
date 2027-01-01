@@ -9,6 +9,7 @@ import { isSseMergeAllowedForKey } from '@/lib/useQuoteStream'
 import { shouldPersistQuery } from '@/lib/queryPersist'
 import { buildKlineRollupQueryKey, buildKlineQueryKey } from '@/api/kline'
 import { Ux1cChartWorkspace } from './Ux1cChartWorkspace'
+import { LaCrosshairBar, ux1cCompactMinuteTime, ux1cCompactStamp, ux1cCompactVolume } from './LaCrosshairBar'
 
 // ===== 传输层 mock：全部 HTTP 行为由 requestMock 集中控制（0 真网络） =====
 vi.mock('@/lib/api/core', async (importOriginal) => {
@@ -124,6 +125,27 @@ function pressKey(key: string, init: Partial<KeyboardEventInit> = {}) {
   act(() => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
   })
+}
+
+// ===== LaCrosshairBar 独立渲染工具（P3-4②③ 压缩断言） =====
+let barHost: HTMLDivElement | null = null
+let barRoot: Root | null = null
+function renderBar(datum: Parameters<typeof LaCrosshairBar>[0]['datum']): HTMLDivElement {
+  if (!barHost) {
+    barHost = document.createElement('div')
+    document.body.append(barHost)
+    barRoot = createRoot(barHost)
+  }
+  act(() => { barRoot!.render(createElement(LaCrosshairBar, { datum, isLive: true })) })
+  return barHost.firstElementChild as HTMLDivElement
+}
+function cleanupBar(): void {
+  if (barRoot) {
+    act(() => { barRoot!.unmount() })
+    barHost?.remove()
+    barRoot = null
+    barHost = null
+  }
 }
 
 beforeEach(() => {
@@ -562,7 +584,8 @@ describe('R1 追加防线', () => {
   })
 
   it('非法 asOf（2024-02-30）下周K：0 发 HTTP（rollup/daily 均被 chart_state 门禁拦下）', async () => {
-    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2024-02-30' })
+    // overlaySources=undefined → 默认预警线源接真实 /api/monitor-rules，验证叠加层同步阻断
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2024-02-30', overlaySources: undefined })
     pressKey('6')
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     const klineCalls = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/'))
@@ -738,23 +761,31 @@ describe('R2（Grok R1 15 项）追加防线', () => {
   })
 
   it('P3-4 切票同步清空 eventAnchorNotice', async () => {
+    let anchorCalls = 0
     await renderWorkspace({
       symbols: ['600000.SH', '000001.SZ'],
       overlaySources: {
         alertLines: () => Promise.resolve({ lines: [] }),
-        eventAnchors: (symbol: string) => Promise.resolve({
-          anchors: symbol === '600000.SH'
-            ? [
+        eventAnchors: (_symbol: string) => {
+          anchorCalls += 1
+          if (anchorCalls === 1) {
+            return Promise.resolve({
+              anchors: [
                 { symbol: '600000.SH', bar_time: '2026-12-26 10:00:00', adjustment: 'none', as_of: '2026-12-26', source_snapshot_hash: null, rule_version: 'v1' },
-              ]
-            : [],
-        }),
+              ],
+            })
+          }
+          // 切票后的新数据源尚未返回：旧提示必须已立即清空
+          return new Promise<{ anchors: unknown[] }>(() => {})
+        },
       },
     })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(anchorCalls).toBe(1)
     expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
     pressKey('ArrowDown')
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(anchorCalls).toBe(2)
     expect(host.querySelector('[data-testid="ux1c-event-anchor-notice"]')).toBeNull()
   })
 
@@ -776,5 +807,116 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     // 仅 09:31 精确匹配绘制；09:35 不存在对应分钟 → 拒绝绘制（绝不把 09:35 画到 09:30）
     expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
     expect(q('ux1c-event-unmatched-note').textContent).toContain('未落在当前视图周期内')
+  })
+})
+
+describe('R3（Grok R2 2 P2 + 4 P3）追加防线', () => {
+  it('P2-2 start_date 以 as_of 为终点安全回推 6 个月（不倒挂，月底不溢出）', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2026-06-01' })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const lastDaily = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily?')).at(-1)![0] as string
+    expect(lastDaily).toContain('start_date=2025-12-01')
+    expect(lastDaily).toContain('end_date=2026-06-01')
+    const start = lastDaily.match(/start_date=([\d-]+)/)![1]
+    const end = lastDaily.match(/end_date=([\d-]+)/)![1]
+    expect(start < end).toBe(true)
+
+    // 同一实例上通过 as_of 输入框切换到月底日期（组件状态保持，验证月底回推）
+    const asOfInput = q('ux1c-asof-input') as HTMLInputElement
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+      setter.call(asOfInput, '2026-08-31')
+      asOfInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    await waitFor(() => requestMock.mock.calls.some(([url]) => String(url).includes('start_date=2026-02-28')))
+    const lastDaily2 = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily?')).at(-1)![0] as string
+    expect(lastDaily2).toContain('start_date=2026-02-28')
+    expect(lastDaily2).toContain('end_date=2026-08-31')
+  })
+
+  it('P3-1 strict_pit：主图与默认叠加层严格 0 发任何 HTTP + 阻断中文文案', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2026-12-25', initialShareAsofMode: 'strict_pit' })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(requestMock.mock.calls.length).toBe(0)
+    expect(q('ux1c-layer-alerts').textContent).toContain('严格时点模式已阻断实时预警规则请求')
+  })
+
+  it('P3-3 ①首帧归属门控：外部换票后首帧旧叠加线/旧锚点提示/旧层状态均不出现', async () => {
+    const deferredAlert = makeDeferred<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }>()
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => deferredAlert.promise,
+        eventAnchors: () => Promise.resolve({
+          anchors: [
+            { symbol: '600000.SH', bar_time: '2026-12-26 10:00:00', adjustment: 'none', as_of: '2026-12-26', source_snapshot_hash: null, rule_version: 'v1' },
+          ],
+        }),
+      },
+    })
+    deferredAlert.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(q('ux1c-event-anchor-notice')).not.toBeNull()
+    // 先隐藏叠加层（叠加层 effect 短路，不清状态），再外部换票：归属门控必须让旧状态在首帧即不可见
+    pressKey('E')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ['/chart'] },
+            createElement(Ux1cChartWorkspace, {
+              enabled: true,
+              symbols: ['000001.SZ'],
+              overlaySources: {
+                alertLines: (): Promise<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }> => new Promise(() => {}),
+                eventAnchors: (): Promise<{ anchors: unknown[] }> => new Promise(() => {}),
+              },
+            }),
+          ),
+        ),
+      )
+    })
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
+    expect(host.querySelector('[data-testid="ux1c-event-anchor-notice"]')).toBeNull()
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('预警线 下穿')
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('正常')
+  })
+
+  it('P3-4 ②时间压缩：周/月区间压 MM-DD~MM-DD，aria-label 保留完整原文', () => {
+    const datum = {
+      time: '2026-12-08 09:30:00',
+      startTime: '2026-12-08 09:30:00',
+      endTime: '2026-12-12 15:00:00',
+      open: 1688.88, high: 1690, low: 1680.5, close: 1688.88, volume: 123456789,
+    }
+    const el = renderBar(datum)
+    expect(el.textContent).toContain('12-08~12-12')
+    const label = el.getAttribute('aria-label') ?? ''
+    expect(label).toContain('2026-12-08 09:30:00 ~ 2026-12-12 15:00:00')
+    expect(label).toContain('开 1688.88')
+    expect(label).toContain('收 1688.88')
+    expect(label).toContain('量 123456789')
+    expect(ux1cCompactMinuteTime('2026-12-31 09:30:00')).toBe('09:30')
+    expect(ux1cCompactStamp('2026-12-25')).toBe('12-25')
+    cleanupBar()
+  })
+
+  it('P3-4 ③成交量压缩：123456→12.3万、123456789→1.23亿，aria-label 保留原文', () => {
+    expect(ux1cCompactVolume(123456)).toBe('12.3万')
+    expect(ux1cCompactVolume(123456789)).toBe('1.23亿')
+    const el = renderBar({ time: '2026-12-25', open: 10.21, high: 10.5, low: 10, close: 10.21, volume: 123456 })
+    expect(el.textContent).toContain('12.3万')
+    expect(el.getAttribute('aria-label')).toContain('量 123456')
+    const el2 = renderBar({ time: '2026-12-25', open: 10.21, high: 10.5, low: 10, close: 10.21, volume: 123456789 })
+    expect(el2.textContent).toContain('1.23亿')
+    expect(el2.getAttribute('aria-label')).toContain('量 123456789')
+    cleanupBar()
+    cleanupBar()
   })
 })

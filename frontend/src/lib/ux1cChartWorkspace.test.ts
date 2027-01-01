@@ -21,7 +21,10 @@ import {
   stripUx1cWorkspaceParams,
   ux1cIntervalCapability,
   ux1cMarkerBarIndex,
+  ux1cNormalizeMinuteStamp,
   ux1cSupportedEndpoint,
+  computeUx1cDailyDateRange,
+  ux1cShiftMonthsBack,
 } from './ux1cChartWorkspace'
 import { UX1C_UNAVAILABLE_REASON_MESSAGES_ZH } from './ux1cChartWorkspace'
 
@@ -383,5 +386,43 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     expect(ux1cMarkerBarIndex(rangeBars, '2026-12-03 10:00:00', 'week')).toBe(0)
     expect(ux1cMarkerBarIndex(rangeBars, '2026-12-12 15:00:00', 'month')).toBe(1)
     expect(ux1cMarkerBarIndex(rangeBars, '2026-12-06', 'week')).toBe(-1)
+  })
+
+  it('P3-2 分钟时间戳规范化：T 与空格同分钟命中，Z 时区换算 CST 命中，非法返回 null', () => {
+    // T vs 空格：同一分钟
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:30:00')).toBe('2026-12-30 10:30')
+    expect(ux1cNormalizeMinuteStamp('2026-12-30 10:30:00')).toBe('2026-12-30 10:30')
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:30')).toBe('2026-12-30 10:30')
+    // Z（UTC）→ CST +08:00：02:30Z = 10:30 CST
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T02:30:00Z')).toBe('2026-12-30 10:30')
+    // 显式 +08:00 / -05:00 偏移换算
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T10:30:00+08:00')).toBe('2026-12-30 10:30')
+    expect(ux1cNormalizeMinuteStamp('2026-12-30T21:30:00-05:00')).toBe('2026-12-31 10:30')
+    // 无时区按 CST 本地分钟处理
+    expect(ux1cNormalizeMinuteStamp('2026-12-30 23:59')).toBe('2026-12-30 23:59')
+    // 非法时间
+    expect(ux1cNormalizeMinuteStamp('2026-12-30')).toBeNull()
+    expect(ux1cNormalizeMinuteStamp('not-a-time')).toBeNull()
+  })
+
+  it('P3-2 ux1cMarkerBarIndex 混合时间戳格式：T 分隔/UTC Z 均与空格分钟命中绘制', () => {
+    // 后端分钟序列化 T 分隔 vs 事件空格分隔：同分钟命中
+    const tBars = [{ time: '2026-12-30T10:30:00', open: 1, high: 1, low: 1, close: 1, volume: 1 }]
+    expect(ux1cMarkerBarIndex(tBars, '2026-12-30 10:30:00', '1m')).toBe(0)
+    // UTC Z 与 CST 空格同一分钟命中
+    const zBars = [{ time: '2026-12-30T02:30:00Z', open: 1, high: 1, low: 1, close: 1, volume: 1 }]
+    expect(ux1cMarkerBarIndex(zBars, '2026-12-30 10:30:00', '1m')).toBe(0)
+    // 不存在分钟仍未匹配不绘制
+    expect(ux1cMarkerBarIndex(minuteBars, '2026-12-31 09:45:00', '1m')).toBe(-1)
+  })
+
+  it('P2-2 computeUx1cDailyDateRange：as_of 终点安全回推 6 个月（start<end 不倒挂，月底不溢出）', () => {
+    expect(computeUx1cDailyDateRange('2026-06-01', '2027-01-01')).toEqual({ start: '2025-12-01', end: '2026-06-01' })
+    // 月底安全：2026-08-31 回推 6 个月 → 2026-02-28（不溢出为 03-03）
+    expect(ux1cShiftMonthsBack('2026-08-31', 6)).toBe('2026-02-28')
+    expect(computeUx1cDailyDateRange('2026-08-31', '2027-01-01')).toEqual({ start: '2026-02-28', end: '2026-08-31' })
+    // 实时态无 asOf：以 todayCst 为终点前推 6 个月
+    const live = computeUx1cDailyDateRange(null, '2027-01-01')
+    expect(live).toEqual({ start: '2026-07-01', end: '2027-01-01' })
   })
 })

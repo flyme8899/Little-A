@@ -14,7 +14,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { buildMonitorPriceLines } from '@/lib/price-alerts'
-import { getDefaultRange } from '@/components/StockDailyKChart'
 import { parseChartStateV1, type ChartStateV1 } from '@/lib/chartStateV1'
 import type { KlinePitRequestContext } from '@/api/kline'
 import {
@@ -35,6 +34,7 @@ import {
   ux1cIntervalCapability,
   ux1cMarkerBarIndex,
   ux1cSupportedEndpoint,
+  computeUx1cDailyDateRange,
   UX1C_STALE_REASON_MESSAGES_ZH,
   type Ux1cChartLoadState,
   type Ux1cEventAnchorState,
@@ -83,6 +83,9 @@ interface Ux1cLayerState {
 }
 
 const READY_LAYER: Ux1cLayerState = { status: 'ready', message_zh: '' }
+
+/** P3-1：strict_pit 严格时点回放阻断实时叠加数据请求的统一中文文案。 */
+const UX1C_STRICT_PIT_BLOCKED_ZH = '严格时点模式已阻断实时预警规则请求'
 
 function layerFromLoadState(state: Ux1cChartLoadState): Ux1cLayerState {
   if (state.kind === 'ready' || state.kind === 'loading') return READY_LAYER
@@ -235,16 +238,17 @@ export function Ux1cChartWorkspace({
   // chart_state 解析失败（如非法 as_of）时不携带 PIT 上下文构造查询键，杜绝渲染期抛错；查询已被 enabled 门禁拦下 0 发 HTTP
   const effectivePitContext = chartStateResult.ok ? pitContext : null
 
-  const dateRange = useMemo(() => getDefaultRange(), [])
-
   // ===== P2-1 历史日 K 防未来数据泄露 =====
   // strict_pit 下历史日K本地拦截 0 发 HTTP；display_compat 下 end_date 严格设为 asOf。
   const dailyHistoryStrictPitBlocked = endpoint === 'daily' && asOf !== null && shareAsofMode === 'strict_pit'
-  const dailyRange = useMemo(() => (
-    endpoint === 'daily' && asOf !== null && shareAsofMode !== 'strict_pit' && chartStateResult.ok
-      ? { start: dateRange.start, end: asOf }
-      : dateRange
-  ), [endpoint, asOf, shareAsofMode, chartStateResult.ok, dateRange])
+  // P2-2：日 K 区间统一经 computeUx1cDailyDateRange——历史 end=asOf、start 安全回推 6 个月（start<end 不倒挂）；
+  // 实时态无 asOf 以今日（Asia/Shanghai）为终点前推 6 个月
+  const dailyAsOf = chartStateResult.ok && !dailyHistoryStrictPitBlocked ? asOf : null
+  const todayCst = useMemo(() => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }), [])
+  const dailyRange = useMemo(
+    () => computeUx1cDailyDateRange(dailyAsOf, todayCst),
+    [dailyAsOf, todayCst],
+  )
 
   // ===== 主图查询（kline 族不在持久化白名单 → shouldPersistQuery 恒 false） =====
   const dailyQuery = useQuery({
@@ -343,7 +347,7 @@ export function Ux1cChartWorkspace({
   const overlayAbortRef = useRef<AbortController | null>(null)
   const committedRowRef = useRef<{ rowIndex: number; symbol: string }>({ rowIndex: symbolIndex, symbol })
   /** P2-3：叠加层可见数据所属唯一行上下文 owner（渲染前校验，杜绝外部替换 symbols 残留）。 */
-  const overlayOwnerRef = useRef<{ rowIndex: number; symbol: string } | null>({ rowIndex: symbolIndex, symbol })
+  const overlayOwnerRef = useRef<{ rowIndex: number; symbol: string; interval: Ux1cWorkspaceInterval; asOf: string | null; shareAsofMode: 'display_compat' | 'strict_pit' | null } | null>({ rowIndex: symbolIndex, symbol, interval, asOf, shareAsofMode })
 
   const selectSymbolRow = useCallback((nextIndex: number) => {
     if (nextIndex < 0 || nextIndex >= symbols.length) return
@@ -379,9 +383,10 @@ export function Ux1cChartWorkspace({
   }, [symbolIndex])
 
   // P2-3/P3-4：上下文变化（symbols/symbolIndex/asOf）立即同步清空叠加层可见状态
-  //（覆盖叠加层 effect 被短路的情况，如 overlaysVisible=false 或非法 as_of），0 残留
+  //（覆盖叠加层 effect 被短路的情况，如 overlaysVisible=false 或非法 as_of），0 残留；
+  // P3-3：owner 立即失效，首帧渲染门控随即生效，旧提示/旧状态绝不闪出
   useEffect(() => {
-    overlayOwnerRef.current = { rowIndex: symbolIndex, symbol }
+    overlayOwnerRef.current = null
     setAlertLayer(READY_LAYER)
     setPlansLayer(READY_LAYER)
     setEventsLayer(READY_LAYER)
@@ -393,6 +398,21 @@ export function Ux1cChartWorkspace({
 
   // ===== 模块 C：三类叠加层独立 fail-closed 拉取（overlaysVisible=false 零请求） =====
   useEffect(() => {
+    // P3-1：strict_pit 严格时点回放不拉当前态实时叠加数据（默认预警规则等）——0 发任何 HTTP
+    if (shareAsofMode === 'strict_pit') {
+      overlayAbortRef.current?.abort()
+      overlayAbortRef.current = null
+      overlayOwnerRef.current = { rowIndex: symbolIndex, symbol, interval, asOf, shareAsofMode }
+      seqRef.current += 1
+      setAlertLayer({ status: 'unavailable', message_zh: UX1C_STRICT_PIT_BLOCKED_ZH })
+      setPlansLayer({ status: 'unavailable', message_zh: UX1C_STRICT_PIT_BLOCKED_ZH })
+      setEventsLayer({ status: 'unavailable', message_zh: UX1C_STRICT_PIT_BLOCKED_ZH })
+      setAlertLines([])
+      setPlanLines([])
+      setEventMarkers([])
+      setEventAnchorNotice('')
+      return
+    }
     // P3-8：非法 as_of 同步阻断叠加层请求（0 发 /api/monitor-rules 等）
     if (!enabled || !overlaysVisible || !symbol || !chartStateResult.ok) return
     overlayAbortRef.current?.abort()
@@ -401,7 +421,7 @@ export function Ux1cChartWorkspace({
     // 同时 P2-3/P3-4 立即同步清空全部叠加层可见状态（0 残留）
     seqRef.current += 1
     committedRowRef.current = { rowIndex: symbolIndex, symbol }
-    overlayOwnerRef.current = { rowIndex: symbolIndex, symbol }
+    overlayOwnerRef.current = { rowIndex: symbolIndex, symbol, interval, asOf, shareAsofMode }
     setAlertLines([])
     setPlanLines([])
     setEventMarkers([])
@@ -482,7 +502,7 @@ export function Ux1cChartWorkspace({
     return () => {
       controller.abort()
     }
-  }, [enabled, overlaysVisible, symbol, symbolIndex, asOf, overlaySources, chartStateResult.ok])
+  }, [enabled, overlaysVisible, symbol, symbolIndex, asOf, overlaySources, chartStateResult.ok, shareAsofMode, interval])
 
   // ===== 模块 A：受控快捷键（防抢焦点红线；OFF 态零监听） =====
   useEffect(() => {
@@ -532,24 +552,32 @@ export function Ux1cChartWorkspace({
   // ===== 渲染数据 =====
   const bars: Ux1cCandleDatum[] = mappedBars.bars
 
-  // P2-3：渲染前校验叠加层可见数据 owner（外部替换 symbols / asOf 变化时 0 残留）
-  const overlayOwner = overlayOwnerRef.current
-  const overlayOwnerMatches = overlayOwner !== null
-    && overlayOwner.rowIndex === symbolIndex
-    && overlayOwner.symbol === symbol
+  // P2-3 + P3-3：渲染期统一归属门控（与 overlayOwnerRef 精确比对全部上下文维度）
+  // 外部换票 / 周期 / asOf / 复权口径变化后的首帧：叠加线、锚点提示、层状态文案一律空/中立态
+  const isOverlayOwnedByCurrentContext = useMemo(() => {
+    const owner = overlayOwnerRef.current
+    return owner !== null
+      && owner.rowIndex === symbolIndex
+      && owner.symbol === symbol
+      && owner.interval === interval
+      && owner.asOf === asOf
+      && owner.shareAsofMode === shareAsofMode
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- overlayOwnerRef 为 ref，随归属 effect 内 setState 触发的重渲染自然刷新
+  }, [symbolIndex, symbol, interval, asOf, shareAsofMode, alertLines, planLines, eventMarkers])
   // useMemo 包裹（lint：避免条件数组每渲染新引用导致下游 useMemo 依赖抖动）
   const shownAlertLines = useMemo(
-    () => (overlayOwnerMatches ? alertLines : []),
-    [overlayOwnerMatches, alertLines],
+    () => (isOverlayOwnedByCurrentContext ? alertLines : []),
+    [isOverlayOwnedByCurrentContext, alertLines],
   )
   const shownPlanLines = useMemo(
-    () => (overlayOwnerMatches ? planLines : []),
-    [overlayOwnerMatches, planLines],
+    () => (isOverlayOwnedByCurrentContext ? planLines : []),
+    [isOverlayOwnedByCurrentContext, planLines],
   )
   const shownEventMarkers = useMemo(
-    () => (overlayOwnerMatches ? eventMarkers : []),
-    [overlayOwnerMatches, eventMarkers],
+    () => (isOverlayOwnedByCurrentContext ? eventMarkers : []),
+    [isOverlayOwnedByCurrentContext, eventMarkers],
   )
+  const shownEventAnchorNotice = isOverlayOwnedByCurrentContext ? eventAnchorNotice : ''
 
   const rollupData = rollupQuery.data as { has_provisional_bar?: boolean; provisional_notice?: string | null } | undefined
   const showProvisionalBadge = endpoint === 'rollup'
@@ -594,8 +622,9 @@ export function Ux1cChartWorkspace({
   const staleZh = chartLoadState.kind === 'stale' ? chartLoadState.message_zh : ''
   const emptyZh = chartLoadState.kind === 'empty' ? chartLoadState.message_zh : ''
 
-  // P3-3：叠加层空数组显示独立中文空标签，不显示「正常」
+  // P3-3：叠加层空数组显示独立中文空标签，不显示「正常」；归属不匹配时渲染中立态（首帧不闪旧状态）
   const layerBadge = (layer: Ux1cLayerState, name: string, emptyLabel: string, hasData: boolean): string => {
+    if (!isOverlayOwnedByCurrentContext) return `${name}：—`
     if (layer.status === 'ready') return hasData ? `${name}：正常` : `${name}：${emptyLabel}`
     if (layer.status === 'stale') return `${name}：过期 — ${layer.message_zh}`
     return `${name}：不可用 — ${layer.message_zh}`
@@ -735,8 +764,8 @@ export function Ux1cChartWorkspace({
           <div data-testid="ux1c-layer-alerts">{layerBadge(alertLayer, '预警线', '暂无预警', shownAlertLines.length > 0)}</div>
           <div data-testid="ux1c-layer-plans">{layerBadge(plansLayer, '观察计划位', '暂无观察计划', shownPlanLines.length > 0)}</div>
           <div data-testid="ux1c-layer-events">{layerBadge(eventsLayer, '事件证据锚点', '暂无事件锚点', shownEventMarkers.length > 0)}</div>
-          {eventAnchorNotice ? <div data-testid="ux1c-event-anchor-notice">{eventAnchorNotice}</div> : null}
-          {unmatchedAnchorCount > 0 ? (
+          {shownEventAnchorNotice ? <div data-testid="ux1c-event-anchor-notice">{shownEventAnchorNotice}</div> : null}
+          {isOverlayOwnedByCurrentContext && unmatchedAnchorCount > 0 ? (
             <div data-testid="ux1c-event-unmatched-note" role="status">
               {`${unmatchedAnchorCount} 条事件锚点未落在当前视图周期内，已拒绝绘制，未猜坐标。`}
             </div>
