@@ -28,7 +28,7 @@ describe('OverlayRootProvider Portal 主题同步防串主题', () => {
     const render = (theme: 'dark' | 'light') => {
       act(() => {
         root.render(
-          <OverlayRootProvider theme={theme}>
+          <OverlayRootProvider theme={theme} enabled={true}>
             <span data-la-shell="true" data-la-theme={theme}>主容器</span>
             <PortalProbe><span data-testid="portal-pill">浮层</span></PortalProbe>
           </OverlayRootProvider>,

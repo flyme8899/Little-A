@@ -510,6 +510,7 @@ export function Layout() {
     [etfDerivedEnabled, newsDerivedEnabled],
   )
   const [commandOpen, setCommandOpen] = useState(false)
+  const [ux1bThemeState, setUx1bThemeState] = useState<{ enabled: boolean; mode: 'dark' | 'light' } | null>(null)
   useEffect(() => { if (!masterUxEnabled) setCommandOpen(false) }, [masterUxEnabled])
   const exitMasterPreview = () => {
     setCommandOpen(false)
@@ -607,6 +608,12 @@ export function Layout() {
   // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
   const streamStatus = useQuoteStreamStatus()
   const streamDataStatus = useQuoteStreamDataStatus()
+  const ux1bActive = ux1bThemeState?.enabled === true
+  const ux1bMode = ux1bThemeState?.mode ?? 'dark'
+  // 仅在客户端挂载后按用户已有显式设置计算 UX-1B 主题；OFF 态 0 写入、0 主题属性。
+  useEffect(() => {
+    setUx1bThemeState({ enabled: ux1bTheme.enabled, mode: ux1bTheme.mode })
+  }, [ux1bTheme.enabled, ux1bTheme.mode])
   const ux1bDataStatus = deriveFreshnessStatus({
     as_of: null,
     hasValidData: false,
@@ -765,8 +772,8 @@ export function Layout() {
     <UiV9LocalStoreContext.Provider value={uiV9LocalStore}>
     <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
     <div
-      className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bTheme.enabled && 'la-ux-scope')}
-      data-la-theme={ux1bTheme.enabled ? ux1bTheme.mode : undefined}
+      className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope')}
+      data-la-theme={ux1bActive ? ux1bMode : undefined}
       data-la-shell={ux1bTheme.enabled ? 'true' : undefined}
       style={{ gridTemplateColumns: isDesktop && !overlayPreview ? (navState === 'expanded' ? '14rem 1fr' : navState === 'rail' ? '3.5rem 1fr' : '0 1fr') : '1fr' }}
     >
@@ -1234,12 +1241,12 @@ export function Layout() {
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
         className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || showUxSceneTree) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
-        style={ux1bTheme.enabled ? { scrollPaddingBlockStart: 'var(--la-topbar-min-height)' } : undefined}
+        style={ux1bActive ? { scrollPaddingBlockStart: 'var(--la-topbar-min-height)' } : undefined}
       >
-        {ux1bTheme.enabled && (
+        {ux1bActive && (
           <div className="la-top-status-bar" style={{ position: 'sticky', top: 0, zIndex: 30 }}>
             <LaTopStatusBarBridge
-              theme={ux1bTheme.mode}
+              theme={ux1bMode}
               onToggleTheme={ux1bTheme.setMode}
               onOpenCommandPalette={() => setCommandOpen(true)}
               onDisableThemePreview={ux1bTheme.disableTheme}
@@ -1325,17 +1332,28 @@ export function Layout() {
         : uiV9Enabled
           ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
           : null}
-      {ux1bTheme.enabled && (
-        <OverlayRootProvider theme={ux1bTheme.mode}>
+      {ux1bActive && (
+        <LaTopStatusBarBridge
+          theme={ux1bMode}
+          onToggleTheme={ux1bTheme.setMode}
+          onOpenCommandPalette={() => setCommandOpen(true)}
+          onDisableThemePreview={ux1bTheme.disableTheme}
+          sourceAsOf={null}
+          dataStatus={ux1bDataStatus}
+          stale={false}
+        />
+      )}
+      <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive}>
+        {masterUxEnabled && (
           <CommandPaletteOverlayBridge
             open={commandOpen}
             onOpenChange={setCommandOpen}
             localStore={uiV9LocalStore}
             onBeforeOpen={() => setDrawerOpen(false)}
           />
-        </OverlayRootProvider>
-      )}
-      {masterUxEnabled && !ux1bTheme.enabled && (
+        )}
+      </OverlayRootProvider>
+      {masterUxEnabled && !ux1bActive && (
         <UxCommandPaletteHost
           open={commandOpen}
           onOpenChange={setCommandOpen}
