@@ -81,6 +81,8 @@ _INCREMENT_MIN_COVERAGE = 0.9
 _GAP_TOLERANCE_BARS = 3
 # 同一标的两次定向补拉的最小间隔 (秒): 防停牌/源头限流时每 6s 重复打批量接口。
 _CATCHUP_RETRY_INTERVAL_S = 60.0
+# 零行缺失股连续 2 次确认未返回后的有限 TTL (秒): TTL 到期自动复查, 源恢复后不会永久漏补。
+_MISSING_RECHECK_TTL_S = 180.0
 # 开盘首根容忍最晚时间 (09:30 后 4 分钟, 兼容 bar_start=09:30 与 bar_end=09:31 口径):
 # 首根晚于该时刻且未经全日定向核实 → 可能存在开盘以来前段缺口。
 _LEADING_FIRST_BAR_LATEST_HM = (9, 34)
@@ -143,7 +145,8 @@ class MinuteRefreshService:
         self._confirmed_symbols: list[str] | None = None  # 全量修复确认/维表恢复的确认范围
         self._coverage_gaps: set[str] = set()  # 上轮补拉后仍未消除覆盖缺口的标的
         self._verified_leading: dict[str, datetime] = {}  # 已全日核实过的前段缺口 (标的 → 核实后首根时间)
-        self._verified_missing: set[str] = set()  # 已全日核实过"本地完全无行"的标的 (当日不再重复空探)
+        self._verified_missing: dict[str, float] = {}  # 标的 → 零行核实有效期截止 epoch 秒 (有限 TTL)
+        self._missing_empty_strikes: dict[str, int] = {}  # 零行连续空确认计数 (防单块偶发失败误标)
         self._catchup_throttle: dict[str, float] = {}  # 标的 → 上次定向补拉尝试的北京时间 epoch 秒
         self._disk_pairs: tuple[date, tuple[int, int, int, int, int], pl.DataFrame] | None = None
         self._disk_stats_cache: tuple[date, tuple[int, int, int, int, int], dict[str, tuple[datetime, datetime, int]]] | None = None
@@ -159,7 +162,8 @@ class MinuteRefreshService:
         self._confirmed_symbols = None
         self._coverage_gaps = set()
         self._verified_leading = {}
-        self._verified_missing = set()
+        self._verified_missing = {}
+        self._missing_empty_strikes = {}
         self._catchup_throttle = {}
         self._disk_pairs = None
         self._disk_stats_cache = None
@@ -379,8 +383,11 @@ class MinuteRefreshService:
 
     @staticmethod
     def _fresh_after() -> datetime:
-        """新鲜尾根截止时刻: now 整分钟 - 3 分钟; 午休 (11:30..13:00) 锚定 11:27, 跨午休扣 90 分钟。"""
+        """新鲜尾根截止时刻: 午休锚定 11:27, 收盘后锚定 14:57, 其余为 now 整分钟 - 3 分钟。"""
         now = cn_now().replace(tzinfo=None, second=0, microsecond=0)
+        close_time = now.replace(hour=15, minute=0)
+        if now >= close_time:
+            return close_time - timedelta(minutes=_REPAIR_LAG_MINUTES)
         lunch_start = now.replace(hour=11, minute=30)
         if lunch_start <= now < now.replace(hour=13, minute=0):
             return lunch_start - timedelta(minutes=_REPAIR_LAG_MINUTES)
@@ -414,17 +421,33 @@ class MinuteRefreshService:
                     latest[s] = hi
         return latest
 
+    def _reset_day_tracking_state(self) -> None:
+        """清空仅属于当前交易日的内存跟踪状态 (换日/换仓库/跨日重置共用)。"""
+        self._active_symbols = {}
+        self._confirmed_symbols = None
+        self._coverage_gaps = set()
+        self._verified_leading = {}
+        self._verified_missing = {}
+        self._missing_empty_strikes = {}
+        self._catchup_throttle = {}
+        self._disk_pairs = None
+        self._disk_stats_cache = None
+
+    def _active_verified_missing(self, now_ts: float) -> set[str]:
+        """返回当前仍在 TTL 有效期内的零行核实标的集合, 并清理已过期条目。"""
+        expired = [s for s, exp in self._verified_missing.items() if exp <= now_ts]
+        for s in expired:
+            del self._verified_missing[s]
+        return set(self._verified_missing)
+
     def _restore_active_from_today(self) -> None:
         """重启/换日后从当日落盘分区恢复活跃标的及各自最新时间 (停牌股无当日行, 不会混入)。"""
         day = cn_today()
         if self._active_day == day and self._active_symbols:
             return
         if self._active_day != day:
-            self._confirmed_symbols = None
-            self._coverage_gaps = set()
-            self._verified_leading = {}
-            self._verified_missing = set()
-            self._catchup_throttle = {}
+            # 换日必须连同前一日活跃股与当日磁盘统计缓存一并清空, 避免跨日继承旧活跃池触发多余全量
+            self._reset_day_tracking_state()
         self._active_day = day
         disk_latest = {s: hi for s, (_lo, hi, _n) in self._today_disk_stats().items()}
         merged = dict(self._active_symbols)
@@ -445,11 +468,8 @@ class MinuteRefreshService:
     def _record_active(self, df: pl.DataFrame, day: date) -> None:
         """用本轮响应里当日的标的最新分钟时间更新活跃池。"""
         if self._active_day != day:
+            self._reset_day_tracking_state()
             self._active_day = day
-            self._active_symbols = {}
-            self._verified_leading = {}
-            self._verified_missing = set()
-            self._catchup_throttle = {}
         if df.is_empty() or "symbol" not in df.columns or "datetime" not in df.columns:
             return
         today = df.filter(pl.col("datetime").dt.date() == day)
@@ -504,8 +524,8 @@ class MinuteRefreshService:
                 return "full"
             scope_n = len(self._confirmed_symbols or ()) or len(self._active_symbols) or len(latest)
             lagging_n = len(self._lagging_active_symbols() | self._coverage_gaps)
-            # lagging_n == 0: 活跃标的按交易时间全部新鲜 (午休刚结束 / 秒级墙钟差超 3 分钟), 不打脉冲
-            if lagging_n == 0 or (scope_n and (1.0 - lagging_n / scope_n) >= _INCREMENT_MIN_COVERAGE):
+            # 精确整数比较 <10% 走增量, >=10% 走全量 (与 docstring 口径一致, 消除浮点边界误差)
+            if lagging_n == 0 or (scope_n and lagging_n * 10 < scope_n):
                 return "increment"
             return "full"
         return "increment"
@@ -531,14 +551,16 @@ class MinuteRefreshService:
             s for s, (lo, hi, n) in stats.items()
             if self._symbol_needs_catchup(s, lo, hi, n)
         }
-        # 本会话已活跃但当轮完全未报出且磁盘无当日行的标的, 一并定向补拉
+        now_ts = cn_now().timestamp()
+        active_missing = self._active_verified_missing(now_ts)
+        # 本会话已活跃但当轮完全未报出且磁盘无当日行的标的, 一并定向补拉 (TTL 内已核实的除外)
         active_today = set(self._active_symbols) if self._active_day == cn_today() else set()
-        targets.update((active_today - set(stats) - self._verified_missing) - inc_symbols)
-        # 确认范围内本地完全无当日行且增量也未返回的标的 (如重启前首轮拉取失败): 占比 ≤10% 时
-        # 每只标的当日至多一次全日定向核实 (停牌股核实一次后入 _verified_missing, 不重复打源)。
+        targets.update((active_today - set(stats) - active_missing) - inc_symbols)
+        # 确认范围内本地完全无当日行且增量也未返回的标的 (如重启前首轮拉取失败): 不超过 10% 整数预算时
+        # 触发两段确认定向核实 (连续空返 ≥2 次才入有限 TTL 的 _verified_missing)。
         expected = set(self._confirmed_symbols or ())
-        missing_all = expected - set(stats) - self._verified_missing
-        budget = max(1, int(len(expected) * (1 - _INCREMENT_MIN_COVERAGE))) if expected else 0
+        missing_all = expected - set(stats) - active_missing
+        budget = max(1, len(expected) // 10) if expected else 0
         if stats and missing_all and len(missing_all) <= budget:
             targets.update(missing_all - inc_symbols)
         return targets
@@ -591,8 +613,10 @@ class MinuteRefreshService:
             )
         stats = self._pair_stats(pairs)
         inc_symbols = set(today_df["symbol"].cast(pl.Utf8).unique().to_list()) if not today_df.is_empty() else set()
-        # 增量新出现的标的立即解除空集核实登记, 允许正常跟踪其前段/覆盖状态
-        self._verified_missing.difference_update(inc_symbols)
+        # 增量新出现的标的立即从 _verified_missing 与 strikes 双清, 恢复正常跟踪
+        for s in inc_symbols:
+            self._verified_missing.pop(s, None)
+            self._missing_empty_strikes.pop(s, None)
         targets = self._catchup_targets_from_stats(stats, inc_symbols)
         if not targets:
             return df, 0, set()
@@ -603,9 +627,21 @@ class MinuteRefreshService:
             else pl.DataFrame()
         )
         extra_stats = self._pair_stats(extra_today)
-        # 仅在补拉请求实际发出且有请求计数时登记空集核实, 漏回或请求失败的股票不被误拉黑
-        if extra_req > 0:
-            self._verified_missing.update(attempted - set(stats) - set(extra_stats))
+        # 补拉返回了当日数据的标的也从两集合清除 (恢复数据即时解除历史零行标记)
+        for s in extra_stats:
+            self._verified_missing.pop(s, None)
+            self._missing_empty_strikes.pop(s, None)
+        # 整批空返回 (extra_req==0 或当日数据为空, 含 TickFlow burst 失败仍报非零请求数) 不计 strike 不标零行;
+        # 仅部分返回中零行未回的标的走两段确认: 首次只记 strike 保留缺口, 连续 ≥2 次才给 180s 有限 TTL
+        if extra_req > 0 and not extra_today.is_empty():
+            now_ts = cn_now().timestamp()
+            for s in attempted - set(stats) - set(extra_stats):
+                strikes = self._missing_empty_strikes.get(s, 0) + 1
+                if strikes >= 2:
+                    self._verified_missing[s] = now_ts + _MISSING_RECHECK_TTL_S
+                    self._missing_empty_strikes.pop(s, None)
+                else:
+                    self._missing_empty_strikes[s] = strikes
         if extra_today.is_empty():
             return df, extra_req, attempted
         # 已做全日补拉核实: 仅对补拉实际返回了当日数据的股票以合并后首根时间登记
@@ -707,26 +743,32 @@ class MinuteRefreshService:
                 self._coverage_gaps = set()
             else:
                 post_stats = self._today_disk_stats()
-                self._coverage_gaps = {
+                bar_gaps = {
                     s for s, (lo, hi, n) in post_stats.items()
                     if self._symbol_needs_catchup(s, lo, hi, n)
-                } | (
-                    {s for s in attempted if s not in post_stats and s not in self._verified_missing}
-                    if mode == "increment" else set()
-                )
+                }
+                missing_unconfirmed: set[str] = set()
+                if mode == "increment":
+                    now_ts = cn_now().timestamp()
+                    active_missing = self._active_verified_missing(now_ts)
+                    # 本轮 attempted 与上轮遗留仍在缺口集中的未落盘标的: 节流/单轮失败期间如实保留
+                    missing_unconfirmed = (
+                        (attempted | self._coverage_gaps) - set(post_stats) - active_missing
+                    )
+                self._coverage_gaps = bar_gaps | missing_unconfirmed
 
-        self._state.rounds += 1
-        self._state.last_round_at = time.time()
-        self._state.last_round_ms = (time.perf_counter() - t0) * 1000
-        self._state.last_rows = written
-        self._state.last_mode = mode
-        self._state.last_error = None
-        logger.info(
-            "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
-            "落盘 %.0fms (%d 行), 总计 %.0fms",
-            mode_label, self._state.rounds, fetch_ms, self._state.last_requests,
-            self._state.last_symbols, write_ms, written, self._state.last_round_ms,
-        )
+            self._state.rounds += 1
+            self._state.last_round_at = time.time()
+            self._state.last_round_ms = (time.perf_counter() - t0) * 1000
+            self._state.last_rows = written
+            self._state.last_mode = mode
+            self._state.last_error = None
+            logger.info(
+                "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
+                "落盘 %.0fms (%d 行), 总计 %.0fms",
+                mode_label, self._state.rounds, fetch_ms, self._state.last_requests,
+                self._state.last_symbols, write_ms, written, self._state.last_round_ms,
+            )
 
     def _record_raw_day_sidecar(self, df: pl.DataFrame, written: int) -> None:
         """minute_refresh 落盘的是原始口径分钟: 成功写入当日分区后原子写 sidecar,

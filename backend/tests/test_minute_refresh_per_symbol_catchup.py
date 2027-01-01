@@ -997,13 +997,23 @@ def test_precheck_3b_partial_batch_omits_symbol_not_marked_verified_and_retries(
 
 
 def test_precheck_3c_inc_symbols_clear_verified_missing_flag(make_env):
-    """曾被 _verified_missing 标记的标的一旦在增量 inc_symbols 出现, 立即解除该标记。"""
+    """当日初始化后写入 TTL 内 _verified_missing, 下一轮增量含 C 时立即双清 _verified_missing 与 strikes。"""
     env = make_env("custom")
-    env.seed(_bars(POOL20, _hm_minutes((9, 31), (10, 5))), convention="bar_end")
-    env.svc._verified_missing.add(C)
-    env.server.symbols = [*POOL20, C]
+    # C 本地磁盘已齐至 10:05 (无前段/尾根缺口), 且增量持续返回 C: 第 2 轮 C 不会进 batch 补拉 (排除 extra_stats 清除旁路)
+    seed_syms = [*POOL20, C]
+    env.seed(_bars(seed_syms, _hm_minutes((9, 31), (10, 5))), convention="bar_end")
+    env.server.symbols = list(seed_syms)
+    # 先运行第 1 轮完成当日初始化 (_active_day == DAY), 避免初始化清空预设标记造成空转
+    env.run_at(10, 5)
+    assert env.svc._active_day == DAY
+    future_ts = env.clock.now.timestamp() + 180.0
+    env.svc._verified_missing[C] = future_ts
+    env.svc._missing_empty_strikes[C] = 1
+    assert C in env.svc._active_verified_missing(env.clock.now.timestamp())
+    # 第 2 轮增量含 C (inc_symbols 含 C), 但 C 覆盖完整无需定向补拉 (走纯 inc_symbols 清除路径)
     env.run_at(10, 6)
     assert C not in env.svc._verified_missing
+    assert C not in env.svc._missing_empty_strikes
 
 
 @pytest.mark.parametrize("hole_kind", ["tail_lag", "interior_hole"], ids=["tail_lag", "interior_hole"])
@@ -1116,3 +1126,311 @@ def test_precheck_3d_missing_zero_row_symbol_extra_req_zero_not_added_verified_m
     assert attempts == [[C], [C]]
     assert len(env.times_of(C)) >= 30
     assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)
+
+
+# ---------------------------------------------------------------------------
+# Grok R1 2 P1 + 3 P3 清零回归测试 (PR #356 R2)
+# ---------------------------------------------------------------------------
+
+
+def _monday_bar_df(symbols: list[str], day: date, upto_hm: tuple[int, int],
+                   first_trade_hm: tuple[int, int] = (9, 31), limit: int | None = None) -> pl.DataFrame:
+    start = datetime(day.year, day.month, day.day, first_trade_hm[0], first_trade_hm[1])
+    end = datetime(day.year, day.month, day.day, upto_hm[0], upto_hm[1])
+    moments = []
+    cur = start
+    while cur <= end:
+        moments.append(cur)
+        cur += timedelta(minutes=1)
+    if limit is not None:
+        moments = moments[-limit:]
+    return _bars(symbols, moments)
+
+
+@pytest.mark.parametrize("case", ["late4", "halt18"], ids=["4of20_late_to_0934", "18of20_suspended"])
+def test_r2_p1_1_cross_day_resident_matches_fresh_service(make_env, monkeypatch, case):
+    """常驻服务不重启跨交易日: 仅周一首轮 full, 后续全 increment, 与全新实例化对照服务完全一致。"""
+    env_res = make_env("tickflow", start_h=10, start_m=5)
+    # 周五盘中先跑 2 轮, 使常驻 svc 内存中确实留有 20 只前一日活跃股
+    env_res.run_at(10, 5)
+    env_res.run_at(10, 6)
+    assert env_res.svc._active_day == DAY
+    assert len(env_res.svc._active_symbols) == 20
+
+    monday = date(2026, 12, 7)  # 周一
+    assert monday.weekday() == 0
+    schedule = [(9, 31, 0), (9, 31, 6), (9, 32, 0), (9, 33, 0), (9, 34, 0)]
+    late_syms = set(POOL20[:4])
+
+    def make_monday_fake(counter: dict):
+        def _moments_for(s: str, hm: tuple[int, int]) -> list[datetime]:
+            first = (9, 34) if (case == "late4" and s in late_syms) else (9, 31)
+            if hm < first:
+                return []
+            return _monday_bar_df([s], monday, hm, first_trade_hm=first)["datetime"].to_list()
+
+        def fake_inc(*a, **k):
+            counter["inc"] += 1
+            now_naive = env_clock_holder[0].now.replace(tzinfo=None)
+            hm = (now_naive.hour, now_naive.minute)
+            frames = []
+            for s in POOL20:
+                if case == "halt18" and s not in POOL20[:2]:
+                    continue  # 18 只全天停牌无成交
+                ms = _moments_for(s, hm)
+                if ms:
+                    frames.append(_bars([s], ms[-3:]))
+            df = pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+            return df, 1
+
+        def fake_burst(symbols, capset, **k):
+            counter["burst_syms"].append(list(symbols))
+            now_naive = env_clock_holder[0].now.replace(tzinfo=None)
+            hm = (now_naive.hour, now_naive.minute)
+            frames = []
+            for s in symbols:
+                if case == "halt18" and s not in POOL20[:2]:
+                    continue
+                ms = _monday_bar_df(
+                    [s], monday, hm,
+                    first_trade_hm=((9, 34) if (case == "late4" and s in late_syms) else (9, 31)),
+                )
+                if not ms.is_empty():
+                    frames.append(ms)
+            return (pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()), max(1, len(symbols) // 200)
+
+        return fake_inc, fake_burst
+
+    # 1) 常驻不重启服务跨日跑到周一
+    env_clock_holder = [env_res.clock]
+    c_res = {"inc": 0, "burst_syms": []}
+    fi, fb = make_monday_fake(c_res)
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", fi)
+    monkeypatch.setattr(kline_sync, "fetch_intraday_full_market_burst", fb)
+    res_modes = []
+    for h, m, s in schedule:
+        env_res.clock.now = datetime(monday.year, monday.month, monday.day, h, m, s, tzinfo=CN_TZ)
+        env_res.svc._run_round()
+        res_modes.append(env_res.svc.status()["last_mode"])
+    def monday_bars_of(env, sym):
+        part = env.data_dir / "kline_minute" / f"date={monday.isoformat()}" / "part.parquet"
+        if not part.exists():
+            return []
+        df = pl.read_parquet(part)
+        return sorted(df.filter(pl.col("symbol") == sym)["datetime"].to_list())
+
+    res_final = {sym: monday_bars_of(env_res, sym) for sym in POOL20 if monday_bars_of(env_res, sym)}
+
+    # 2) 全新实例化对照服务直接在周一跑同一时刻表 (独立 tmp 目录)
+    env_ref = make_env("tickflow", start_h=9, start_m=31)
+    env_clock_holder[0] = env_ref.clock
+    c_ref = {"inc": 0, "burst_syms": []}
+    fi2, fb2 = make_monday_fake(c_ref)
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", fi2)
+    monkeypatch.setattr(kline_sync, "fetch_intraday_full_market_burst", fb2)
+    ref_modes = []
+    for h, m, s in schedule:
+        env_ref.clock.now = datetime(monday.year, monday.month, monday.day, h, m, s, tzinfo=CN_TZ)
+        env_ref.svc._run_round()
+        ref_modes.append(env_ref.svc.status()["last_mode"])
+    ref_final = {sym: monday_bars_of(env_ref, sym) for sym in POOL20 if monday_bars_of(env_ref, sym)}
+
+    assert res_modes[0] == "full"
+    assert res_modes[1:] == ["increment"] * 4, f"跨日后续轮次未全走增量: {res_modes}"
+    assert res_modes == ref_modes
+    assert res_final == ref_final
+    # 后续无任何额外全量 burst 请求
+    assert len(c_res["burst_syms"]) == 1 and set(c_res["burst_syms"][0]) == set(POOL20)
+    if case == "late4":
+        assert min(res_final[POOL20[0]]) == datetime(2026, 12, 7, 9, 34)
+    else:
+        assert set(res_final) == set(POOL20[:2])
+
+
+def _patch_tickflow_catchup_partial(client, fail_symbols: set[str], fail_state: dict):
+    """包装真实 _Klines.intraday_batch: 含 fail_symbols 中标的且开关打开时抛错 (burst 内重试仍失败)。"""
+    real = client.klines.intraday_batch
+
+    def wrapped(symbols, count=300, **kw):
+        syms = list(symbols)
+        fail_state.setdefault("attempts", []).append(list(syms))
+        if fail_state.get("fail_on", set()) & set(syms):
+            raise RuntimeError("simulated tickflow chunk failure")
+        return real(symbols, count=count, **kw)
+
+    client.klines.intraday_batch = wrapped
+    return wrapped
+
+
+def test_r2_p1_2a_tickflow_whole_batch_failure_extra_req_gt0_no_permanent_blacklist(make_env, monkeypatch):
+    """真实 fetch_intraday_full_market_burst 整批失败 (返回非零请求数) → C 不入 _verified_missing, 恢复后补齐。"""
+    env = make_env("tickflow", start_h=10, start_m=2)
+    # C 本地 0 行且增量漏报; 其余 20 只本地已齐至 10:02
+    env.seed(env.server.full_df(POOL20, up_to=datetime(2026, 12, 4, 10, 2)), convention="bar_end")
+    env.repo._symbols = [*POOL20, C]
+    env.server.omit_in_universe = {C}
+
+    client = env.server.client()
+    fs = {"fail_on": {C}, "attempts": []}
+    _patch_tickflow_catchup_partial(client, {C}, fs)
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+
+    # 首轮 10:03:00: C 唯一零行缺失股被定向补拉, 真实 burst 首拉+重试均抛错, 返回空 df 但 requests=2 (>0)
+    env.run_at(10, 3)
+    assert C not in env.svc._verified_missing, "burst 整批空返回仍把 C 写进了 _verified_missing"
+    assert C not in env.svc._missing_empty_strikes
+    assert env.svc.status()["coverage_gaps"] >= 1
+    assert len([a for a in fs["attempts"] if a == [C]]) == 2  # 真实 burst 单次重试发生 (2 次尝试)
+
+    # 6s 节流窗口内即便源已恢复也不重打, 但缺口仍保留
+    fs["fail_on"] = set()
+    env.clock.set(10, 3, 6)
+    env.svc._run_round()
+    assert env.svc.status()["coverage_gaps"] >= 1
+
+    # 60s 节流过后源恢复 → 自动重试并补齐 C 全天 bar, coverage_gaps 归 0
+    env.run_at(10, 4)
+    assert env.times_of(C)
+    assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)
+    assert max(env.times_of(C)) == datetime(2026, 12, 4, 10, 4)
+    assert env.svc.status()["coverage_gaps"] == 0
+
+
+def test_r2_p1_2b_tickflow_partial_chunk_failure_two_strike_ttl_and_recheck(make_env, monkeypatch):
+    """部分分块失败 (D 成 C 败且 extra_today 非空): 首空返只记 strike, 连续 2 次入 180s TTL, 到期自动补齐。"""
+    d_sym = "300751.SZ"
+    env = make_env("tickflow", start_h=9, start_m=50, batch_size=1)
+    # 其余 20 只健康到 09:50; C 与 D 本地均 0 行且增量漏报
+    env.seed(env.server.full_df(POOL20, up_to=datetime(2026, 12, 4, 9, 50)), convention="bar_end")
+    env.repo._symbols = [*POOL20, C, d_sym]
+    env.server.omit_in_universe = {C, d_sym}
+
+    client = env.server.client()
+    real_batch_call = client.klines.intraday_batch
+    state = {"fail_c": True, "trunc_d": True, "c_attempts": 0}
+
+    def controlled_batch(symbols, count=300, **kw):
+        syms = list(symbols)
+        if syms == [C]:
+            state["c_attempts"] += 1
+            if state["fail_c"]:
+                raise RuntimeError("simulated C chunk failure")
+        df = real_batch_call(symbols, count=count, **kw)
+        if state["trunc_d"] and syms == [d_sym] and df and d_sym in df:
+            # D 所在分块成功但只返回截至 09:40 的数据 (模拟 D 09:40 后停牌): 截断列式 dict
+            keep = [
+                i for i, ts in enumerate(df[d_sym]["timestamp"])
+                if datetime.fromtimestamp(ts / 1000, tz=CN_TZ).replace(tzinfo=None) <= datetime(2026, 12, 4, 9, 40)
+            ]
+            return {d_sym: {k: [vals[i] for i in keep] for k, vals in df[d_sym].items()}}
+        return df
+
+    client.klines.intraday_batch = controlled_batch
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+
+    # ① 第 1 次部分返回 (10:00 前: 用 09:50:00): D 分块成功返回 09:31..09:40 (extra_today 非空), C 分块抛错
+    env.run_at(9, 50)
+    assert state["c_attempts"] == 2  # burst 首拉 + 单次重试
+    assert env.svc._missing_empty_strikes.get(C) == 1
+    assert C not in env.svc._verified_missing
+    assert C in env.svc._coverage_gaps and env.svc.status()["coverage_gaps"] >= 1
+
+    # ② 60s 后第 2 次部分返回 (09:51:00): D 尾根 09:40 仍滞后仍在 targets 且成功返回, C 再次失败 → strike 2 入 TTL
+    env.run_at(9, 51)
+    assert C in env.svc._verified_missing
+    assert abs(env.svc._verified_missing[C] - (env.clock.now.timestamp() + 180.0)) < 1e-6
+    assert d_sym not in env.svc._verified_missing and d_sym not in env.svc._missing_empty_strikes
+
+    # ③ 源在 09:53 (TTL 09:54 内) 已恢复 → TTL 内不重复探测 C
+    state["fail_c"] = False
+    state["trunc_d"] = False
+    attempts_before = state["c_attempts"]
+    env.run_at(9, 53)
+    assert state["c_attempts"] == attempts_before
+
+    # ④ 09:56 已过 180s TTL → 自动重试补齐 C, 最终 coverage_gaps 归 0
+    env.run_at(9, 56)
+    assert C not in env.svc._verified_missing
+    assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)
+    assert max(env.times_of(C)) == datetime(2026, 12, 4, 9, 56)
+    assert env.svc.status()["coverage_gaps"] == 0
+
+
+def test_r2_p1_2b_single_partial_omit_then_60s_retry_recovers(make_env, monkeypatch):
+    """单次部分漏回 (strike=1) 不拉黑: 60s 后第二次源恢复直接补齐, 无需等 TTL。"""
+    d_sym = "300751.SZ"
+    env = make_env("tickflow", start_h=10, start_m=2, batch_size=1)
+    env.seed(env.server.full_df(POOL20, up_to=datetime(2026, 12, 4, 10, 2)), convention="bar_end")
+    env.repo._symbols = [*POOL20, C, d_sym]
+    env.server.omit_in_universe = {C, d_sym}
+
+    client = env.server.client()
+    fs = {"fail_on": {C}, "attempts": []}
+    _patch_tickflow_catchup_partial(client, {C}, fs)
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+
+    env.run_at(10, 3)  # D 成 C 败: C strike=1
+    assert env.svc._missing_empty_strikes.get(C) == 1 and C not in env.svc._verified_missing
+    assert C in env.svc._coverage_gaps
+    fs["fail_on"] = set()
+    env.run_at(10, 4)  # 60s 后第二次直接成功
+    assert C not in env.svc._missing_empty_strikes and C not in env.svc._verified_missing
+    assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)
+    assert max(env.times_of(C)) == datetime(2026, 12, 4, 10, 4)
+    assert env.svc.status()["coverage_gaps"] == 0
+
+
+@pytest.mark.parametrize(
+    ("lag_n", "expected_mode"),
+    [(1, "increment"), (2, "full"), (3, "full")],
+    ids=["1of20_5pct_increment", "2of20_10pct_full", "3of20_15pct_full"],
+)
+def test_r2_p3_1_exact_10_percent_boundary(make_env, lag_n, expected_mode):
+    """20 标的池 1 只滞后 (5%) increment, 恰好 2 只 (10%) 与 3 只 (15%) full。"""
+    env = make_env("tickflow", start_h=10, start_m=5)
+    lag_syms = POOL20[:lag_n]
+    ok_syms = POOL20[lag_n:]
+    seed = pl.concat([
+        env.server.full_df(ok_syms, up_to=datetime(2026, 12, 4, 10, 5)),
+        env.server.full_df(lag_syms, up_to=datetime(2026, 12, 4, 9, 40)),
+    ])
+    env.seed(seed, convention="bar_end")
+    env.run_at(10, 6)
+    assert env.svc.status()["last_mode"] == expected_mode
+
+
+@pytest.mark.parametrize("kind", ["tickflow", "custom"])
+@pytest.mark.parametrize("bar_start", [False, True], ids=["bar_end", "bar_start"])
+def test_r2_p3_2_after_close_anchor_increment_zero_burst_zero_gaps(make_env, kind, bar_start):
+    """15:04 与 15:10 手动刷新完整收盘分区 (bar_end 至 15:00 / bar_start 至 14:59): increment 0 burst 0 缺口。"""
+    end_h, end_m = (14, 59) if bar_start else (15, 0)
+    grid = [x for x in _session_grid(bar_start=bar_start) if x <= datetime(2026, 12, 4, end_h, end_m)]
+    env = make_env(kind, start_h=15, start_m=4, bar_start=bar_start)
+    env.seed(_bars(POOL20, grid), convention="bar_start" if bar_start else "bar_end")
+    for h, m in ((15, 4), (15, 10)):
+        env.run_at(h, m)
+        assert env.svc.status()["last_mode"] == "increment"
+        assert env.server.batch_calls == []
+        if env.custom is not None:
+            assert env.custom.batch_requests == []
+        assert env.svc.status()["coverage_gaps"] == 0
+
+
+@pytest.mark.parametrize("bar_start", [False, True], ids=["bar_end", "bar_start"])
+def test_r2_p3_2_after_close_still_catches_real_1430_lagging_stock(make_env, bar_start):
+    """15:10 下 B 真实停在 14:30 仍被判滞后并定向补齐至收盘 (14:57 锚定不误伤正常收盘股)。"""
+    end_h, end_m = (14, 59) if bar_start else (15, 0)
+    full_grid = [x for x in _session_grid(bar_start=bar_start) if x <= datetime(2026, 12, 4, end_h, end_m)]
+    b_grid = [x for x in full_grid if x <= datetime(2026, 12, 4, 14, 30)]
+    others = [s for s in POOL20 if s != B]
+    env = make_env("tickflow", start_h=15, start_m=10, bar_start=bar_start)
+    env.seed(pl.concat([_bars(others, full_grid), _bars([B], b_grid)]), convention="bar_start" if bar_start else "bar_end")
+    env.server.omit_in_universe = {B}
+
+    env.run_at(15, 10)
+    assert env.svc.status()["last_mode"] == "increment"
+    assert env.server.batch_calls == [[B]]
+    got = set(env.times_of(B))
+    assert [x for x in full_grid if x not in got] == []
+    assert max(env.times_of(B)) == datetime(2026, 12, 4, end_h, end_m)
+    assert env.svc.status()["coverage_gaps"] == 0
