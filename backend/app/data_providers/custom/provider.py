@@ -1,13 +1,21 @@
 """Generic HTTP provider for custom market data sources."""
 from __future__ import annotations
 
+import base64
+import json
 import logging
+import math
 import os
+import threading
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit
 
 import httpx
 import polars as pl
@@ -45,6 +53,284 @@ _REQUIRED = {
 _PCT_FRACTION_MAX = 0.31
 
 _PCT_COLUMNS = ("change_pct", "amplitude", "turnover_rate")
+
+# ── 凭据脱敏（针对 Little-A-Stock 安全行为需求独立净室编写的自研实现） ──
+_MASK = "***"
+_QUERY_KEY_BLOCKLIST = frozenset({
+    "token", "access_token", "refresh_token", "api_key", "apikey", "api-key",
+    "key", "secret", "client_secret", "password", "passwd", "auth",
+    "sig", "signature", "credential", "ticket",
+})
+# 传输压缩与长度头：httpx 读出的 body 已解压，重建响应必须剥掉这些头避免二次解码
+_STRIP_TRANSPORT_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+# 文本扫描 URL 时的硬终止符：故意不含 () 与单引号，兼容密码/路径中的括号与引号
+_TEXT_URL_HARD_END = frozenset({'"', "<", ">", "`"})
+
+# 429 限流退避（参考 shy3130/tick-stock-panel 纯 MIT 文件 backend/app/data_providers/custom/provider.py）
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+_RATE_LIMIT_DEFAULT_WAIT_S = 2.0
+_RATE_LIMIT_MIN_WAIT_S = 0.2
+_RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+
+_DEC_WAIT_MIN = Decimal(str(_RATE_LIMIT_MIN_WAIT_S))
+_DEC_WAIT_MAX = Decimal(str(_RATE_LIMIT_MAX_SINGLE_WAIT_S))
+_DEC_WAIT_DEFAULT = Decimal(str(_RATE_LIMIT_DEFAULT_WAIT_S))
+_DEC_WAIT_BUDGET = Decimal(str(_RATE_LIMIT_MAX_WAIT_S))
+
+# 线程局部标记 + 常驻日志过滤器：仅在发起请求的本线程内屏蔽 httpx 全 URL INFO 日志
+_LOG_LOCAL = threading.local()
+_LOG_FILTER_GUARD = threading.Lock()
+_LOG_FILTER_READY = False
+
+
+def _httpx_record_allowed(record: logging.LogRecord) -> bool:
+    return not getattr(_LOG_LOCAL, "quiet_request", False)
+
+
+def _ensure_httpx_log_filter() -> None:
+    global _LOG_FILTER_READY
+    if not _LOG_FILTER_READY:
+        with _LOG_FILTER_GUARD:
+            if not _LOG_FILTER_READY:
+                logging.getLogger("httpx").addFilter(_httpx_record_allowed)
+                _LOG_FILTER_READY = True
+
+
+@contextmanager
+def _httpx_quiet_request() -> Iterator[None]:
+    _ensure_httpx_log_filter()
+    previous = getattr(_LOG_LOCAL, "quiet_request", False)
+    _LOG_LOCAL.quiet_request = True
+    try:
+        yield
+    finally:
+        _LOG_LOCAL.quiet_request = previous
+
+
+def _sensitive_name_set(extra_names: Iterable[str]) -> frozenset[str]:
+    extra = {str(n).strip().lower() for n in extra_names if n and str(n).strip()}
+    return frozenset(_QUERY_KEY_BLOCKLIST | extra)
+
+
+def _mask_raw_query(raw_query: str, names: frozenset[str]) -> str:
+    """按 & / 首个 = 切分原始 query，仅替换敏感键的值片段，非敏感片段逐字保留。"""
+    if not raw_query:
+        return raw_query
+    masked: list[str] = []
+    for piece in raw_query.split("&"):
+        key_raw, eq, _value = piece.partition("=")
+        if eq and unquote_plus(key_raw).strip().lower() in names:
+            masked.append(f"{key_raw}={_MASK}")
+        else:
+            masked.append(piece)
+    return "&".join(masked)
+
+
+def _mask_url_piece(token: str, names: frozenset[str]) -> str:
+    """用纯字符串切分遮蔽单个 http(s) URL token 的 userinfo 与 query，不依赖正则截断。"""
+    sep_at = token.find("://")
+    if sep_at < 0:
+        return token
+    prefix = token[: sep_at + 3]
+    rest = token[sep_at + 3 :]
+    auth_stop = len(rest)
+    for idx, ch in enumerate(rest):
+        if ch in "/?#" or ch.isspace() or ch in _TEXT_URL_HARD_END:
+            auth_stop = idx
+            break
+    authority = rest[:auth_stop]
+    _userinfo, at_sign, host_part = authority.rpartition("@")
+    safe_authority = f"{_MASK}@{host_part}" if at_sign else authority
+
+    tail = rest[auth_stop:]
+    before_frag, frag_sep, fragment = tail.partition("#")
+    path_part, q_sep, query_part = before_frag.partition("?")
+    out = prefix + safe_authority + path_part
+    if q_sep:
+        out += "?" + _mask_raw_query(query_part, names)
+    if frag_sep:
+        out += "#" + (_mask_raw_query(fragment, names) if "=" in fragment else fragment)
+    return out
+
+
+def _literal_secret_variants(secrets: Iterable[str]) -> list[str]:
+    variants: set[str] = set()
+    for raw in secrets:
+        if not isinstance(raw, str) or len(raw) < 3:
+            continue
+        candidates = (
+            raw,
+            unquote(raw),
+            quote(raw, safe=""),
+            quote_plus(raw, safe=""),
+            base64.b64encode(raw.encode("utf-8")).decode("ascii"),
+        )
+        for cand in candidates:
+            if len(cand) >= 3:
+                variants.add(cand)
+    return sorted(variants, key=len, reverse=True)
+
+
+def mask_url_credentials(url: str, extra_param_names: Iterable[str] = ()) -> str:
+    """遮蔽单个 URL 的 userinfo 与敏感查询参数值（独立纯函数）。"""
+    return _mask_url_piece(str(url), _sensitive_name_set(extra_param_names))
+
+
+def mask_sensitive_text(
+    text: str,
+    extra_param_names: Iterable[str] = (),
+    secret_values: Iterable[str] = (),
+) -> str:
+    """对任意文本先替换已知密钥变体，再用字符扫描遮蔽所有 URL 的 userinfo 与敏感 query。"""
+    names = _sensitive_name_set(extra_param_names)
+    out = str(text)
+    for variant in _literal_secret_variants(secret_values):
+        if variant in out:
+            out = out.replace(variant, _MASK)
+
+    lowered = out.lower()
+    total = len(out)
+    pos = 0
+    chunks: list[str] = []
+    while pos < total:
+        hit = lowered.find("http", pos)
+        if hit < 0:
+            chunks.append(out[pos:])
+            break
+        chunks.append(out[pos:hit])
+        tail = lowered[hit:]
+        if tail.startswith("https://"):
+            scheme_len = 8
+        elif tail.startswith("http://"):
+            scheme_len = 7
+        else:
+            chunks.append(out[hit : hit + 4])
+            pos = hit + 4
+            continue
+        end = hit + scheme_len
+        while end < total and not out[end].isspace() and out[end] not in _TEXT_URL_HARD_END:
+            end += 1
+        token = out[hit:end]
+        # 仅剥离比左括号多出的末尾右括号（成对括号保留，兼容路径 data(raw)）
+        while token.endswith(")") and token.count(")") > token.count("("):
+            token = token[:-1]
+        stripped_len = len(out[hit:end]) - len(token)
+        chunks.append(_mask_url_piece(token, names))
+        if stripped_len > 0:
+            chunks.append(out[end - stripped_len : end])
+        pos = end
+    return "".join(chunks)
+
+
+def _decimal_from_retry_value(raw: Any) -> Decimal | None:
+    """安全解析秒数或 RFC 7231 HTTP-date 为 Decimal；bool/NaN/inf/非法对象返回 None。"""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, Decimal):
+        return raw if raw.is_finite() else None
+    if isinstance(raw, int):
+        # Decimal(int) 直接精确构造，避免 float(10**400) 抛 OverflowError
+        return Decimal(raw)
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        return Decimal(str(raw))
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        dec = None
+    if dec is not None:
+        return dec if dec.is_finite() else None
+    try:
+        at = parsedate_to_datetime(text)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        delta = (at - datetime.now(UTC)).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return Decimal(str(delta)) if math.isfinite(delta) else None
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """429 建议等待秒数（Decimal 解析并裁剪到 [0.2, 30.0] 后以 float 返回）；非 429 为 None。"""
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 429:
+        return None
+    dec_wait: Decimal | None = None
+    headers = getattr(response, "headers", None)
+    raw_header: Any = None
+    if headers is not None:
+        raw_header = headers.get("Retry-After")
+        if raw_header is None and hasattr(headers, "items"):
+            for h_name, h_val in headers.items():
+                if str(h_name).lower() == "retry-after":
+                    raw_header = h_val
+                    break
+    if raw_header is not None:
+        dec_wait = _decimal_from_retry_value(raw_header)
+    if dec_wait is None:
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001 — 非 JSON 响应体安全回退默认等待
+            body = None
+        if isinstance(body, dict):
+            dec_wait = _decimal_from_retry_value(body.get("retry_after"))
+    if dec_wait is None:
+        dec_wait = _DEC_WAIT_DEFAULT
+    bounded = max(_DEC_WAIT_MIN, min(_DEC_WAIT_MAX, dec_wait))
+    return float(bounded)
+
+
+def _as_secret_literal(value: Any) -> str | None:
+    """把标量配置值转为非空且非短噪声的密钥字面量；过滤空串/bool/None/NaN/过短数字。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not isinstance(value, (str, int, float)):
+        return None
+    text = str(value)
+    if len(text.strip()) < 3:
+        return None
+    return text
+
+
+def _harvest_mapping_secrets(node: Any, names: frozenset[str], sink: list[str]) -> None:
+    """递归遍历嵌套 dict/list，收集敏感键名下的标量值。"""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_norm = str(k).strip().lower()
+            if key_norm in names:
+                lit = _as_secret_literal(v)
+                if lit is not None:
+                    sink.append(lit)
+                    if isinstance(v, str):
+                        dec = unquote(v)
+                        if dec != v:
+                            sink.append(dec)
+            if isinstance(v, (dict, list, tuple)):
+                _harvest_mapping_secrets(v, names, sink)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            if isinstance(item, (dict, list, tuple)):
+                _harvest_mapping_secrets(item, names, sink)
+
+
+def _mask_json_string_leaves(value: Any, redact_fn: Callable[[str], str]) -> Any:
+    """递归脱敏 JSON 中所有字符串值，数字/bool/None 原样保留（如 retry_after 数值）。"""
+    if isinstance(value, str):
+        return redact_fn(value)
+    if isinstance(value, dict):
+        return {k: _mask_json_string_leaves(v, redact_fn) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_json_string_leaves(v, redact_fn) for v in value]
+    return value
 
 
 def _normalize_pct_units(
@@ -137,19 +423,40 @@ class GenericHTTPProvider:
     def _request_rows_retry(
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1
     ) -> list[dict]:
-        """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
-        last: Exception | None = None
-        for attempt in range(retries + 1):
+        """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
+
+        429 独立配额最多重试 _RATE_LIMIT_MAX_RETRIES 次且累计等待用 Decimal 精确
+        核算严格 <= 60.0s；非 429 保持原 retries 次短退避，配额互不混用。
+        """
+        ordinary = 0
+        rate_retries = 0
+        rate_waited = Decimal("0")
+        while True:
             try:
                 return self._request_rows(
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time
                 )
-            except Exception as e:  # noqa: BLE001
-                last = e
-                if attempt < retries:
-                    time.sleep(1.0 * (attempt + 1))
-        assert last is not None
-        raise last
+            except Exception as e:
+                wait = _rate_limit_wait(e)
+                if wait is not None:
+                    wait_dec = Decimal(str(wait))
+                    if (
+                        rate_retries >= _RATE_LIMIT_MAX_RETRIES
+                        or rate_waited + wait_dec > _DEC_WAIT_BUDGET
+                    ):
+                        raise
+                    rate_retries += 1
+                    rate_waited += wait_dec
+                    logger.warning(
+                        "custom %s: 429 rate limited, retrying in %.2fs (%d/%d, total wait %.2fs)",
+                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES, float(rate_waited),
+                    )
+                    time.sleep(wait)
+                    continue
+                if ordinary >= retries:
+                    raise
+                ordinary += 1
+                time.sleep(1.0 * ordinary)
 
     def get_daily(
         self,
@@ -175,7 +482,7 @@ class GenericHTTPProvider:
                 failed.extend(chunk)
                 logger.warning(
                     "custom daily: batch %d/%d failed (%d symbols), skipped: %s",
-                    i + 1, len(chunks), len(chunk), e,
+                    i + 1, len(chunks), len(chunk), self._redact(str(e)),
                 )
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
@@ -215,7 +522,7 @@ class GenericHTTPProvider:
                 failed.extend(chunk)
                 logger.warning(
                     "custom adj_factor: batch %d/%d failed (%d symbols), skipped: %s",
-                    i + 1, len(chunks), len(chunk), e,
+                    i + 1, len(chunks), len(chunk), self._redact(str(e)),
                 )
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
@@ -479,9 +786,167 @@ class GenericHTTPProvider:
         else:
             request_kwargs["params"] = auth_params
             request_kwargs["json"] = body
-        resp = self._client.request(method, cfg.url, **request_kwargs)
-        resp.raise_for_status()
+        http_error: httpx.HTTPError | None = None
+        try:
+            with _httpx_quiet_request():
+                resp = self._client.request(method, cfg.url, **request_kwargs)
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            http_error = exc
+        # 在 except 块之外抛出：__cause__ 与 __context__ 均为 None，彻底无原始异常链
+        if http_error is not None:
+            raise self._redacted_error(http_error) from None
         return extract_rows(resp.json(), cfg.response_path)
+
+    def _extra_query_params(self) -> tuple[str, ...]:
+        param = self.config.auth.param
+        return (str(param),) if param else ()
+
+    def _secret_param_names(self) -> frozenset[str]:
+        return _sensitive_name_set(self._extra_query_params())
+
+    def _secret_values(self) -> tuple[str, ...]:
+        """收集 auth、URL userinfo/敏感 query、params 与嵌套 POST body 的全部密钥。"""
+        names = self._secret_param_names()
+        found: list[str] = []
+        auth = self.config.auth
+        for attr in ("value", "token"):
+            lit = _as_secret_literal(getattr(auth, attr, None))
+            if lit is not None:
+                found.append(lit)
+        if auth.token_env:
+            token = _token_from_env(auth.token_env)
+            lit = _as_secret_literal(token)
+            if lit is not None:
+                found.append(lit)
+
+        for ds in self.config.datasets.values():
+            raw_url = str(ds.url or "")
+            if "://" in raw_url:
+                try:
+                    parts = urlsplit(raw_url)
+                    netloc = parts.netloc
+                except ValueError:
+                    after_scheme = raw_url.split("://", 1)[1]
+                    netloc = after_scheme.split("/", 1)[0]
+                userinfo, at_mark, _host = netloc.rpartition("@")
+                if at_mark:
+                    u_raw, colon, p_raw = userinfo.partition(":")
+                    u_dec = unquote(u_raw)
+                    p_dec = unquote(p_raw) if colon else ""
+                    for piece in (u_raw, p_raw, u_dec, p_dec):
+                        lit = _as_secret_literal(piece)
+                        if lit is not None:
+                            found.append(lit)
+                    if colon:
+                        pair_text = f"{u_dec}:{p_dec}"
+                        lit = _as_secret_literal(pair_text)
+                        if lit is not None:
+                            found.append(lit)
+                        basic_b64 = base64.b64encode(pair_text.encode("utf-8")).decode("ascii")
+                        found.append(basic_b64)
+                        found.append("Basic " + basic_b64)
+            # URL query 中的敏感键值（防止在 body/非 URL 文本中原样回显）
+            query_raw = raw_url.partition("?")[2].partition("#")[0]
+            if query_raw:
+                for seg in query_raw.split("&"):
+                    k_raw, eq, v_raw = seg.partition("=")
+                    if eq and unquote_plus(k_raw).strip().lower() in names:
+                        for candidate in (unquote_plus(v_raw), v_raw):
+                            lit = _as_secret_literal(candidate)
+                            if lit is not None:
+                                found.append(lit)
+            _harvest_mapping_secrets(ds.params, names, found)
+            _harvest_mapping_secrets(ds.body, names, found)
+        return tuple(dict.fromkeys(found))
+
+    def _redact(self, text: str) -> str:
+        return mask_sensitive_text(text, self._extra_query_params(), self._secret_values())
+
+    def _redact_body_bytes(self, raw: bytes) -> bytes:
+        if not raw:
+            return b""
+        if raw.lstrip()[:1] in (b"{", b"["):
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                safe_payload = _mask_json_string_leaves(payload, self._redact)
+                return json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
+            except Exception:  # noqa: BLE001 — JSON 解析/序列化异常退回纯文本脱敏
+                pass
+        text = raw.decode("utf-8", errors="replace")
+        return self._redact(text).encode("utf-8")
+
+    def _build_safe_response(self, response: httpx.Response, safe_req: httpx.Request | None) -> httpx.Response:
+        """剥除压缩/长度传输头后重建 Response：头值与响应体全部脱敏、retry_after 数值保留。"""
+        clean_headers: list[tuple[str, str]] = []
+        headers_obj = response.headers
+        multi_items = getattr(headers_obj, "multi_items", None)
+        items = list(multi_items()) if callable(multi_items) else list(headers_obj.items())
+        for h_name, h_val in items:
+            if str(h_name).lower() in _STRIP_TRANSPORT_HEADERS:
+                continue
+            clean_headers.append((str(h_name), self._redact(str(h_val))))
+        try:
+            decoded_content = response.content
+        except Exception:  # noqa: BLE001 — 流读取异常退化为空响应体
+            decoded_content = b""
+        return httpx.Response(
+            int(response.status_code),
+            headers=clean_headers,
+            content=self._redact_body_bytes(decoded_content),
+            request=safe_req,
+        )
+
+    def _redacted_error(self, exc: httpx.HTTPError) -> httpx.HTTPError:
+        """构造完全脱敏的安全异常，保留子类类型与状态码，失败兜底也绝不抛二次异常。"""
+        safe_req: httpx.Request | None = None
+        safe_resp: httpx.Response | None = None
+        try:
+            try:
+                message = self._redact(str(exc))
+            except Exception:  # noqa: BLE001 — 文本脱敏自身异常时使用固定无密钥消息
+                message = "http request failed (redacted)"
+            orig_req = getattr(exc, "_request", None)
+            if orig_req is not None:
+                try:
+                    safe_url = self._redact(str(orig_req.url))
+                    safe_req = httpx.Request(orig_req.method, safe_url)
+                except Exception:  # noqa: BLE001 — request 重建失败仅省略 request 属性
+                    safe_req = None
+
+            if isinstance(exc, httpx.HTTPStatusError):
+                status_code = 500
+                try:
+                    status_code = int(exc.response.status_code)
+                except Exception:  # noqa: BLE001
+                    status_code = 500
+                try:
+                    safe_resp = self._build_safe_response(exc.response, safe_req)
+                except Exception:  # noqa: BLE001 — 重建失败退化为无敏感头/body 的空响应
+                    safe_resp = None
+                if safe_resp is None:
+                    safe_resp = httpx.Response(status_code, content=b"", request=safe_req)
+                return httpx.HTTPStatusError(message, request=safe_req, response=safe_resp)
+
+            if isinstance(exc, httpx.RequestError):
+                try:
+                    return type(exc)(message, request=safe_req)
+                except Exception:  # noqa: BLE001 — 子类构造不兼容退回 RequestError
+                    return httpx.RequestError(message, request=safe_req)
+            return httpx.HTTPError(message)
+        except Exception:  # noqa: BLE001 — 终极兜底：任何二次异常都不允许逃逸原密钥
+            fallback = "http request failed (redacted)"
+            try:
+                candidate = self._redact(str(exc))
+                if candidate:
+                    fallback = candidate
+            except Exception:  # noqa: BLE001
+                pass
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = safe_resp.status_code if safe_resp is not None else 500
+                minimal = safe_resp or httpx.Response(status, content=b"", request=safe_req)
+                return httpx.HTTPStatusError(fallback, request=safe_req, response=minimal)
+            return httpx.RequestError(fallback, request=safe_req)
 
     def _auth_parts(self) -> tuple[dict[str, str], dict[str, str]]:
         auth = self.config.auth
