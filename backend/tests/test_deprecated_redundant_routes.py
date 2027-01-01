@@ -23,10 +23,10 @@ DEPRECATED_ROUTES = (
 
 REPLACEMENT_ROUTES = (
     ("post", "/api/kline/sync"),
-    ("post", "/api/kline/daily-batch"),
     ("post", "/api/strategies/build"),
     ("post", "/api/strategies/ai/iterate"),
     ("patch", "/api/backtest/mining/config"),
+    ("post", "/api/custom-signals/ai/generate"),
 )
 
 
@@ -37,12 +37,19 @@ def test_openapi_marks_exact_three_routes_deprecated() -> None:
         assert op.get("deprecated") is True, f"{method.upper()} {path} 未标记 deprecated"
         assert "已废弃" in op.get("description", "")
 
+    sync_batch_desc = spec["paths"]["/api/kline/sync_batch"]["post"]["description"]
+    assert "POST /api/kline/sync" in sync_batch_desc
+    assert "daily-batch" not in sync_batch_desc
+
 
 def test_replacement_routes_and_frozen_news_not_deprecated() -> None:
     spec = app.openapi()
     for method, path in REPLACEMENT_ROUTES:
         op = spec["paths"][path][method]
-        assert op.get("deprecated") is not True, f"替代入口 {method.upper()} {path} 被误标 deprecated"
+        assert op.get("deprecated") is not True, f"非废弃入口 {method.upper()} {path} 被误标 deprecated"
+
+    # daily-batch 是只读查询入口（非同步写替代），同样不得被误标 deprecated
+    assert spec["paths"]["/api/kline/daily-batch"]["post"].get("deprecated") is not True
 
     news_ops = [
         op
