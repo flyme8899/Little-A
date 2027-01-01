@@ -6,16 +6,17 @@ null); 历史交易日的 quote_ts 时刻 < 15:00 即盘中快照 → 坏。
 from __future__ import annotations
 
 import logging
-import time
-from datetime import date, datetime, time, timedelta, timezone
+import sys
+from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
-import app.data_providers
 import polars as pl
 import pytest
 
+import app.data_providers
 from app.market_time import CN_TZ, cn_today
 from app.services import data_integrity as di
+from app.services.cn_trading_calendar import is_cn_trading_day_offline
 from app.services.data_integrity import (
     AUTO_REPAIR_MAX_LAG_DAYS,
     IntegrityIssue,
@@ -348,9 +349,9 @@ def test_branch4_start_without_stale_day_uses_latest():
 
 def test_timezone_conversion_is_cn():
     # quote_ts 是毫秒 Unix 时间戳, 必须按 UTC+8 折算 — 15:00 边界用例
-    ts = int(datetime(2026, 8, 21, 7, 0, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 15:00
+    ts = int(datetime(2026, 8, 21, 7, 0, tzinfo=UTC).timestamp() * 1000)  # 北京 15:00
     assert _is_snapshot(FRIDAY, ts) is False
-    ts_morning = int(datetime(2026, 8, 21, 3, 58, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 11:58
+    ts_morning = int(datetime(2026, 8, 21, 3, 58, tzinfo=UTC).timestamp() * 1000)  # 北京 11:58
     assert _is_snapshot(FRIDAY, ts_morning) is True
 
 
@@ -696,10 +697,12 @@ def _patch_fuyao_calendar(monkeypatch, days):
 
 
 def _recent_trading_day_before(day: date) -> date:
-    """严格早于 day 的最近交易日: 日历可用按日历, 否则周几近似。
+    """严格早于 day 的最近交易日: 日历可用按日历, 否则用离线节假日表过滤周一~五。
 
     取代旧的 `while d.weekday() >= 5` 探针 —— 节假日(如 2026 中秋 09-25)
-    后该探针会命中休市日, 而休市日在日历语义下不再是候选日。
+    后该探针会命中休市日, 而休市日在日历语义下不再是候选日。无日历时与
+    `_candidate_days` 离线回退分支同源: `weekday() < 5 and is_cn_trading_day_offline(d) is not False`
+    (已知休市日跳过, 覆盖窗外返回 `None` 回退工作日)。
     """
     cal = _trading_calendar()
     d = day - timedelta(days=1)
@@ -707,7 +710,7 @@ def _recent_trading_day_before(day: date) -> date:
         if cal is not None:
             if d in cal:
                 return d
-        elif d.weekday() < 5:
+        elif d.weekday() < 5 and is_cn_trading_day_offline(d) is not False:
             return d
         d -= timedelta(days=1)
 
@@ -735,6 +738,55 @@ def test_candidate_days_falls_back_to_weekday_without_calendar(monkeypatch):
         date(2028, 9, 21), date(2028, 9, 22), date(2028, 9, 25),
         date(2028, 9, 26), date(2028, 9, 27),
     ]
+
+
+def _patch_no_trading_calendar(monkeypatch):
+    """mock `_trading_calendar` 返回 None: 本文件按值 import 了该函数, 两处命名空间须同步 patch。"""
+    monkeypatch.setattr(di, "_trading_calendar", lambda: None)
+    monkeypatch.setattr(sys.modules[__name__], "_trading_calendar", lambda: None)
+
+
+def test_recent_trading_day_before_skips_new_year_holiday_offline(monkeypatch):
+    """离线无 fuyao 日历时, 2027-01-02..04 均跳过元旦休市日 2027-01-01 → 2026-12-31。"""
+    _patch_no_trading_calendar(monkeypatch)
+    assert is_cn_trading_day_offline(date(2027, 1, 1)) is False
+    for day in (date(2027, 1, 2), date(2027, 1, 3), date(2027, 1, 4)):
+        got = _recent_trading_day_before(day)
+        assert got == date(2026, 12, 31)
+        assert got in _candidate_days(day, lookback_days=15)
+
+
+def test_recent_trading_day_before_skips_long_holiday_offline(monkeypatch):
+    """跨春节/国庆长假严格跳过全部官方休市日与周末。"""
+    _patch_no_trading_calendar(monkeypatch)
+    cases = [
+        (date(2027, 2, 13), date(2027, 2, 4)),   # 春节 02-05..02-12 休市后
+        (date(2027, 10, 8), date(2027, 9, 30)),  # 国庆 10-01, 10-04..10-07 休市后
+    ]
+    for day, expected in cases:
+        got = _recent_trading_day_before(day)
+        assert got == expected
+        assert is_cn_trading_day_offline(got) is True
+        assert got in _candidate_days(day, lookback_days=15)
+
+
+def test_recent_trading_day_before_outside_offline_coverage_no_hang(monkeypatch):
+    """离线表覆盖窗外 (返回 None) 安全回退工作日, 不死循环。"""
+    _patch_no_trading_calendar(monkeypatch)
+    assert is_cn_trading_day_offline(date(2025, 1, 6)) is None
+    day = date(2025, 1, 6)  # 周一; 前一个工作日为周五 2025-01-03
+    got = _recent_trading_day_before(day)
+    assert got == date(2025, 1, 3)
+    assert got in _candidate_days(day, lookback_days=15)
+
+
+def test_recent_trading_day_before_fuyao_calendar_branch_unchanged(monkeypatch):
+    """_patch_fuyao_calendar 在线日历分支优先于离线表, 且与候选日不变量共存。"""
+    _patch_fuyao_calendar(monkeypatch, _CAL_FAKE_2026_09)
+    day = date(2026, 9, 28)  # 09-25(周五) 中秋休市, 上一交易日为 09-24
+    got = _recent_trading_day_before(day)
+    assert got == date(2026, 9, 24)
+    assert got in _candidate_days(day, lookback_days=15)
 
 
 def test_calendar_fetch_failure_serves_last_known(monkeypatch):
@@ -809,11 +861,12 @@ def test_small_normal_row_dip_not_flagged(tmp_path):
 
 
 def _recent_weekdays(day: date, n: int) -> list[date]:
+    """最近 n 个交易日近似 (由近到远): 周一~五且离线节假日表非休市 (与 _candidate_days 对齐)。"""
     out: list[date] = []
     cursor = day
     while len(out) < n:
         cursor -= timedelta(days=1)
-        if cursor.weekday() < 5:
+        if cursor.weekday() < 5 and is_cn_trading_day_offline(cursor) is not False:
             out.append(cursor)
     return out  # 由近到远
 
