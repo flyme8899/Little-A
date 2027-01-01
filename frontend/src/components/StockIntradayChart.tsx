@@ -7,6 +7,7 @@ import { QK } from '@/lib/queryKeys'
 import { buildKlinePitQueryTail } from '@/api/kline'
 import {
   UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
+  extractUx1cHttpErrorDetail,
   resolveUx1cConvergenceMinuteGate,
   type Ux1cChartConvergenceContext,
 } from '@/lib/ux1cBypassChartState'
@@ -101,6 +102,10 @@ export function StockIntradayChart({
   })
 
   const minuteRows: MinuteKlineRow[] = useMemo(() => minute.data?.rows ?? [], [minute.data?.rows])
+  // [R2 P3-2] ON 态分钟 422：不降级重发，原样展示后端中文 detail（无有效 detail 回退通用文案）；OFF 原样
+  const ux1cMinuteError = hasUx1cConvergence && minute.isError
+    ? extractUx1cHttpErrorDetail(minute.error)
+    : null
   const drawnMarks = useMemo(() => {
     const base = (tradeMarks ?? []).filter(mark => !date || mark.date === date)
     if (!showT) return base.filter(mark => mark.source !== 't')
@@ -155,8 +160,18 @@ export function StockIntradayChart({
       data-ux1c-bypass={hasUx1cConvergence ? 'stock-intraday' : undefined}
       data-ux1c-bypass-state={hasUx1cConvergence ? ux1cContext.state : undefined}
     >
-      {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
-      {!minute.isLoading && minuteRows.length === 0 && (
+      {ux1cMinuteError !== null && (
+        <div
+          role="alert"
+          data-ux1c-kline-error="stock-intraday"
+          data-ux1c-error-status={ux1cMinuteError.status != null ? String(ux1cMinuteError.status) : ''}
+          className="flex h-full items-center justify-center rounded-card border border-danger/40 bg-danger/10 px-3 text-xs leading-5 text-danger"
+        >
+          {ux1cMinuteError.detail ?? '分时数据加载失败'}
+        </div>
+      )}
+      {ux1cMinuteError === null && minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
+      {ux1cMinuteError === null && !minute.isLoading && minuteRows.length === 0 && (
         <>
           {fetchMinute.isPending ? (
             <div className="flex items-center justify-center h-full gap-2 text-xs text-accent">
@@ -208,7 +223,7 @@ export function StockIntradayChart({
           )}
         </>
       )}
-      {minuteRows.length > 0 && (
+      {ux1cMinuteError === null && minuteRows.length > 0 && (
         <EChartsIntraday
           data={minuteRows}
           height={height}

@@ -37,6 +37,7 @@ vi.mock('@/components/EChartsIntraday', () => ({
 }))
 
 import { StockIntradayChart } from './StockIntradayChart'
+import { ApiError } from '@/lib/api/core'
 import { chartStateQueryDimension } from '@/lib/chartStateV1'
 import { shouldPersistQuery } from '@/lib/queryPersist'
 import { isSseMergeAllowedForKey, useQuoteStream } from '@/lib/useQuoteStream'
@@ -313,5 +314,26 @@ describe('(d) ON 态 SSE 逐字节隔离（分钟缓存深冻结 0 字节覆写�
     expect(isSseMergeAllowedForKey(key, 'none', TODAY, SYMBOL)).toBe(false)
     expect(rejections).toEqual([])
     expect(guard.blocked).toEqual([])
+  })
+})
+
+describe('(e) R2 P3-2：ON 态分钟 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
+  it('ON 分钟 422：仅 1 次请求、role=alert 原样中文 detail、不弹出取数提示', async () => {
+    const DETAIL = '后端 422 原始中文 detail：分钟参数非法（哨兵-422-minute）'
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/minute')) throw new ApiError(DETAIL, 422)
+      return respondDefault(path)
+    }
+    const resolver = resolve('?share_asof_mode=display_compat&adjustment=none')
+    await renderChart(<StockIntradayChart symbol={SYMBOL} date={DATE} ux1cContext={resolver} />)
+
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-intraday"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('role')).toBe('alert')
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
+    expect(alert!.textContent).toBe(DETAIL)
+    expect(minutePaths()).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-intraday-echarts"]')).toBeNull()
+    expect(host.textContent).not.toContain('是否立即获取')
   })
 })

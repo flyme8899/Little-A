@@ -7,7 +7,7 @@
 import { act } from 'react'
 import type { ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -32,8 +32,17 @@ vi.mock('@/lib/useSharedQueries', () => ({
 }))
 
 vi.mock('@/components/EChartsCandlestick', () => ({
-  EChartsCandlestick: ({ data }: { data?: { date: string }[] }) => (
-    <div data-testid="mock-candlestick" data-days={(data ?? []).map(row => row.date).join(',')} />
+  EChartsCandlestick: ({ data, onDateClick }: {
+    data?: { date: string }[]
+    onDateClick?: (date: string) => void
+  }) => (
+    <div data-testid="mock-candlestick" data-days={(data ?? []).map(row => row.date).join(',')}>
+      {(data ?? []).map(row => (
+        <button key={row.date} data-mock-day={row.date} onClick={() => onDateClick?.(row.date)}>
+          {row.date}
+        </button>
+      ))}
+    </div>
   ),
   OVERLAY_INDICATORS: [],
   SUB_CHARTS: [],
@@ -46,6 +55,7 @@ vi.mock('@/components/EChartsIntraday', () => ({
 }))
 
 import { Indices } from './Indices'
+import { ApiError } from '@/lib/api/core'
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
@@ -124,6 +134,16 @@ function QuoteStreamHarness() {
   return null
 }
 
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location-search" data-search={location.search} />
+}
+
+function NavProbe({ to }: { to: string }) {
+  const navigate = useNavigate()
+  return <button data-testid="nav-to" onClick={() => navigate(to)}>nav</button>
+}
+
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
@@ -137,13 +157,14 @@ async function settle(times = 8) {
   }
 }
 
-async function renderIndices(entry: string, withQuoteStream = false) {
+async function renderIndices(entry: string, withQuoteStream = false, extra?: ReactNode) {
   await act(async () => {
     const node: ReactNode = (
       <MemoryRouter initialEntries={[entry]}>
         <QueryClientProvider client={client}>
           <Indices />
           {withQuoteStream ? <QuoteStreamHarness /> : null}
+          {extra}
         </QueryClientProvider>
       </MemoryRouter>
     )
@@ -524,5 +545,276 @@ describe('(f) ON 态分时旁路门控：指数分钟查询经 parseChartStateV1
     expect(note).not.toBeNull()
     expect(note!.textContent).toContain('分钟线接口不支持该复权口径')
     expect(client.getQueryCache().getAll().some(query => query.queryKey[0] === 'index-minute')).toBe(false)
+  })
+})
+
+// ===== R2 清零（Grok R1 5 项）：P1 URL 保留 / P2-2 渲染期分钟日期门控 / P3-1 同步刷新 / P3-2 422 detail =====
+
+const INDEX_SWITCH_SEARCH_BASE = 'chart_workspace=1&tf-ui-v9-chart-workspace=1&chart_state=keep-me'
+  + '&interval=day&as_of=2026-06-03'
+
+describe('(g) R2 P1：ON 态切换指数只更新 symbol，完整保留全部收敛 URL 参数', () => {
+  it.each([
+    {
+      name: 'strict_pit',
+      search: `?${INDEX_SWITCH_SEARCH_BASE}&share_asof_mode=strict_pit&adjustment=none&symbol=000001.SH`,
+      expectedState: 'strict_pit_blocked',
+      modal: 'strict_pit',
+    },
+    {
+      name: '非法 adjustment=raw',
+      search: `?${INDEX_SWITCH_SEARCH_BASE}&share_asof_mode=display_compat&adjustment=raw&symbol=000001.SH`,
+      expectedState: 'invalid',
+      modal: 'adjustment 仅支持',
+    },
+  ])('$name：切换后 URL 保留 chart_workspace/tf-ui-v9-chart-workspace/chart_state/as_of/share_asof_mode/adjustment，0 旧接口请求、0 K 线请求', async ({ search, expectedState, modal }) => {
+    await renderIndices(`/indices${search}`, false, <LocationProbe />)
+    expect(host.querySelector('[data-ux1c-chart-state]')?.getAttribute('data-ux1c-chart-state'))
+      .toBe(expectedState)
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily')
+      || path.startsWith('/api/kline')
+      || path.startsWith('/api/index/minute'))).toEqual([])
+
+    const originalParams = new URLSearchParams(search)
+    const target = Array.from(host.querySelectorAll('aside button'))
+      .find(button => button.textContent?.includes('399001.SZ')) as HTMLButtonElement | undefined
+    expect(target).not.toBeUndefined()
+    await act(async () => { target!.click() })
+    await settle()
+
+    const nextSearch = host.querySelector('[data-testid="location-search"]')?.getAttribute('data-search') ?? ''
+    const params = new URLSearchParams(nextSearch)
+    expect(params.get('symbol')).toBe('399001.SZ')
+    for (const key of [
+      'chart_workspace',
+      'tf-ui-v9-chart-workspace',
+      'chart_state',
+      'interval',
+      'as_of',
+      'share_asof_mode',
+      'adjustment',
+    ]) {
+      expect(params.get(key)).toBe(originalParams.get(key))
+    }
+
+    // 收敛状态不被切换指数破坏，仍是原错态中文原文（绝不静默降级）
+    const alert = host.querySelector('[data-ux1c-chart-state]')
+    expect(alert?.getAttribute('data-ux1c-chart-state')).toBe(expectedState)
+    expect(alert?.textContent).toContain(modal)
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/index/minute'))).toEqual([])
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+  })
+
+  it('历史 display_compat：切换指数后新 kline 请求仍带 as_of + 四维 PIT 尾，0 旧 /api/index/daily，0 渲染晚于 as_of 行', async () => {
+    net.handler = (path) => {
+      const url = new URL(path, 'http://localhost')
+      if (path.startsWith('/api/kline/daily') && !path.startsWith('/api/kline/daily/latest')) {
+        return {
+          symbol: url.searchParams.get('symbol') ?? SYMBOL,
+          rows: [
+            { date: '2026-05-29', open: 10, high: 11, low: 9, close: 10.5, volume: 1 },
+            { date: '2026-06-01', open: 10, high: 11, low: 9, close: 10.8, volume: 1 },
+            { date: '2026-06-02', open: 10, high: 11, low: 9, close: 99, volume: 1 },
+          ],
+        }
+      }
+      if (path.startsWith('/api/index/minute')) {
+        return { symbol: url.searchParams.get('symbol') ?? SYMBOL, date: url.searchParams.get('date'), rows: [] }
+      }
+      return respondDefault(path)
+    }
+
+    await renderIndices(
+      '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat'
+      + '&adjustment=none&symbol=000001.SH',
+      false,
+      <LocationProbe />,
+    )
+
+    const target = Array.from(host.querySelectorAll('aside button'))
+      .find(button => button.textContent?.includes('399001.SZ')) as HTMLButtonElement | undefined
+    expect(target).not.toBeUndefined()
+    await act(async () => { target!.click() })
+    await settle()
+
+    const nextSearch = host.querySelector('[data-testid="location-search"]')?.getAttribute('data-search') ?? ''
+    const params = new URLSearchParams(nextSearch)
+    expect(params.get('symbol')).toBe('399001.SZ')
+    expect(params.get('chart_workspace')).toBe('1')
+    expect(params.get('as_of')).toBe('2026-06-01')
+    expect(params.get('share_asof_mode')).toBe('display_compat')
+    expect(params.get('adjustment')).toBe('none')
+
+    const klineCalls = net.calls.filter(path => path.startsWith('/api/kline/daily') && !path.startsWith('/api/kline/daily/latest'))
+    expect(klineCalls.length).toBeGreaterThanOrEqual(1)
+    const lastUrl = new URL(klineCalls[klineCalls.length - 1], 'http://localhost')
+    expect(lastUrl.searchParams.get('symbol')).toBe('399001.SZ')
+    expect(lastUrl.searchParams.get('as_of')).toBe('2026-06-01')
+    expect(lastUrl.searchParams.get('end_date')).toBe('2026-06-01')
+    expect(lastUrl.searchParams.get('share_asof_mode')).toBe('display_compat')
+    expect(lastUrl.searchParams.get('adjustment')).toBe('none')
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toEqual([])
+    expect(klineCalls.some(path => path.includes('symbol=399001.SZ'))).toBe(true)
+
+    const days = host.querySelector('[data-testid="mock-candlestick"]')?.getAttribute('data-days') ?? ''
+    expect(days).toBe('2026-05-29,2026-06-01')
+    expect(days).not.toContain('2026-06-02')
+
+    const minuteDates = net.calls
+      .filter(path => path.startsWith('/api/index/minute'))
+      .map(path => new URL(path, 'http://localhost').searchParams.get('date') ?? '')
+    expect(minuteDates.every(date => date <= '2026-06-01')).toBe(true)
+  })
+})
+
+describe('(h) R2 P2-2：ON 态 as_of 向前收窄，渲染期即 0 次越界分钟 HTTP', () => {
+  it('as_of 2026-06-03 → 2026-05-30：2026-06-02 不再触发分钟请求，选中日期被重置/钳位到 ≤ as_of', async () => {
+    net.handler = (path) => {
+      const url = new URL(path, 'http://localhost')
+      if (path.startsWith('/api/kline/daily') && !path.startsWith('/api/kline/daily/latest')) {
+        return {
+          symbol: url.searchParams.get('symbol') ?? SYMBOL,
+          rows: [
+            { date: '2026-05-29', open: 10, high: 11, low: 9, close: 10.5, volume: 1 },
+            { date: '2026-05-30', open: 10, high: 11, low: 9, close: 10.6, volume: 1 },
+            { date: '2026-06-01', open: 10, high: 11, low: 9, close: 10.8, volume: 1 },
+            { date: '2026-06-02', open: 10, high: 11, low: 9, close: 10.9, volume: 1 },
+            { date: '2026-06-03', open: 10, high: 11, low: 9, close: 11, volume: 1 },
+          ],
+        }
+      }
+      if (path.startsWith('/api/index/minute')) {
+        const date = url.searchParams.get('date')
+        return {
+          symbol: url.searchParams.get('symbol') ?? SYMBOL,
+          date,
+          rows: date ? [{ datetime: `${date} 09:35:00`, open: 1, high: 1, low: 1, close: 1, volume: 1 }] : [],
+        }
+      }
+      return respondDefault(path)
+    }
+
+    const initial = '/indices?chart_workspace=1&interval=day&as_of=2026-06-03&share_asof_mode=display_compat'
+      + '&adjustment=none&symbol=000001.SH'
+    const narrower = '/indices?chart_workspace=1&interval=day&as_of=2026-05-30&share_asof_mode=display_compat'
+      + '&adjustment=none&symbol=000001.SH'
+    await renderIndices(initial, false, (
+      <>
+        <LocationProbe />
+        <NavProbe to={narrower} />
+      </>
+    ))
+
+    // 初始选中最新日 2026-06-03；再点选合法的 2026-06-02（此时 as_of=2026-06-03）
+    const dayBtn = host.querySelector('[data-mock-day="2026-06-02"]') as HTMLButtonElement | null
+    expect(dayBtn).not.toBeNull()
+    await act(async () => { dayBtn!.click() })
+    await settle()
+    expect(net.calls.some(path => path.startsWith('/api/index/minute') && path.includes('date=2026-06-02')))
+      .toBe(true)
+
+    const before = net.calls.length
+    await act(async () => {
+      (host.querySelector('[data-testid="nav-to"]') as HTMLButtonElement).click()
+    })
+    await settle(12)
+
+    const afterCalls = net.calls.slice(before)
+    const minuteDatesAfter = afterCalls
+      .filter(path => path.startsWith('/api/index/minute'))
+      .map(path => new URL(path, 'http://localhost').searchParams.get('date') ?? '')
+    // 渲染期即失活：绝无晚于新 as_of 的分钟请求（尤其 2026-06-02）
+    expect(minuteDatesAfter.filter(date => date > '2026-05-30')).toEqual([])
+    expect(minuteDatesAfter).not.toContain('2026-06-02')
+    expect(minuteDatesAfter).not.toContain('2026-06-03')
+    // 后续 effect 钳位到合法日期后仅请求 ≤ as_of 的日期
+    expect(minuteDatesAfter).toContain('2026-05-30')
+
+    const activeMinuteKeys = client.getQueryCache().getAll()
+      .filter(query => query.queryKey[0] === 'index-minute' && query.getObserversCount() > 0)
+      .map(query => query.queryKey)
+    expect(activeMinuteKeys.length).toBeGreaterThanOrEqual(1)
+    expect(activeMinuteKeys.every(key => String(key[2]) <= '2026-05-30')).toBe(true)
+
+    const days = host.querySelector('[data-testid="mock-candlestick"]')?.getAttribute('data-days') ?? ''
+    expect(days).toBe('2026-05-29,2026-05-30')
+  })
+})
+
+describe('(i) R2 P3-1：ON 态手动同步指数日K后失效收敛 kline key 并刷新图表', () => {
+  it('同步成功 → invalidate 10 维收敛 kline key → 立即重取 /api/kline/daily', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/index/sync_daily')) {
+        return { status: 'ok', index_count: 1, rows_written: 1 }
+      }
+      return respondDefault(path)
+    }
+    await renderIndices(
+      '/indices?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none&symbol=000001.SH',
+    )
+    const klineKey = client.getQueryCache().getAll()
+      .map(query => query.queryKey)
+      .find(key => key[0] === 'kline')
+    expect(klineKey).toBeDefined()
+    expect(klineKey).toHaveLength(10)
+    const klineBefore = net.calls.filter(path => path.startsWith('/api/kline/daily')).length
+    expect(klineBefore).toBe(1)
+
+    const invSpy = vi.spyOn(client, 'invalidateQueries')
+    const syncBtn = Array.from(host.querySelectorAll('button'))
+      .find(button => button.textContent?.includes('同步指数日K')) as HTMLButtonElement | undefined
+    expect(syncBtn).not.toBeUndefined()
+    await act(async () => { syncBtn!.click() })
+    await settle(12)
+
+    expect(net.calls.filter(path => path.startsWith('/api/index/sync_daily'))).toHaveLength(1)
+    const klineInvalidations = invSpy.mock.calls
+      .map(args => args[0] as { queryKey?: unknown } | undefined)
+      .filter(arg => Array.isArray(arg?.queryKey) && (arg!.queryKey as unknown[])[0] === 'kline')
+    expect(klineInvalidations).toHaveLength(1)
+    expect(klineInvalidations[0]!.queryKey).toEqual(klineKey)
+    // 图表立即刷新：active 收敛 kline 查询被重新拉取（+1），绝无旧接口回退
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily')).length).toBe(klineBefore + 1)
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toEqual([])
+  })
+})
+
+describe('(j) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
+  it('Indices ON 日 K 422：仅 1 次收敛请求、0 旧接口降级、role=alert 原样中文 detail', async () => {
+    const BACKEND_DETAIL = '后端 422 原始中文 detail：as_of 与复权口径不兼容（哨兵-422-indices）'
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError(BACKEND_DETAIL, 422)
+      return respondDefault(path)
+    }
+    await renderIndices(
+      '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat'
+      + '&adjustment=none&symbol=000001.SH',
+    )
+
+    const alert = host.querySelector('[data-ux1c-kline-error="indices-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('role')).toBe('alert')
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
+    expect(alert!.textContent).toBe(BACKEND_DETAIL)
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toEqual([])
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+  })
+
+  it('无有效 detail（仅 422 通用状态行）时回退通用中文错误，不展示英文状态行', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError('422 Unprocessable Entity', 422)
+      return respondDefault(path)
+    }
+    await renderIndices(
+      '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat'
+      + '&adjustment=none&symbol=000001.SH',
+    )
+    const alert = host.querySelector('[data-ux1c-kline-error="indices-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toBe('指数日K加载失败')
+    expect(alert!.textContent).not.toContain('Unprocessable')
   })
 })

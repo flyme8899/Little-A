@@ -38,6 +38,7 @@ vi.mock('@/components/EChartsCandlestick', () => ({
 }))
 
 import { StockDailyKChart } from './StockDailyKChart'
+import { ApiError } from '@/lib/api/core'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
@@ -433,5 +434,25 @@ describe('(d) ON 态 P2-2 SSE 逐字节隔离（真实 useQuoteStream 路径）'
     expect(liveAfter?.rows?.at(-1)?.close).toBe(21.11)
     expect(net.calls.filter(path => path.startsWith('/api/kline/daily/latest'))).toHaveLength(1)
     expect(guard.blocked).toEqual([])
+  })
+})
+
+describe('(e) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
+  it('ON 日 K 422：仅 1 次收敛请求、role=alert 原样中文 detail、不渲染图表', async () => {
+    const DETAIL = '后端 422 原始中文 detail：日 K 口径非法（哨兵-422-daily）'
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError(DETAIL, 422)
+      return respondDefault(path)
+    }
+    const resolver = resolve('?share_asof_mode=display_compat&adjustment=none')
+    await renderChart(<StockDailyKChart symbol={SYMBOL} dateRange={RANGE} ux1cContext={resolver} />)
+
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-daily-k"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('role')).toBe('alert')
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
+    expect(alert!.textContent).toBe(DETAIL)
+    expect(klinePaths()).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
   })
 })

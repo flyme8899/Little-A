@@ -6,6 +6,8 @@ import { UX1C_UNAVAILABLE_REASON_MESSAGES_ZH } from '@/lib/ux1cChartWorkspace'
 import {
   UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
   UX1C_BYPASS_STRICT_PIT_MESSAGE_ZH,
+  extractUx1cHttpErrorDetail,
+  resolveUx1cEffectiveMinuteDate,
   resolveUx1cConvergenceDailyGate,
   resolveUx1cConvergenceMinuteGate,
   resolveUx1cBypassChartState,
@@ -294,5 +296,41 @@ describe('组件级收敛闸门（StockDailyKChart / StockIntradayChart / StockP
     )
     expect(pitMismatch.allowed).toBe(false)
     expect(pitMismatch.messageZh).toContain('口径不一致')
+  })
+})
+
+describe('R2 纯函数：渲染期分钟日期门控 + HTTP 错误原文提取', () => {
+  it('resolveUx1cEffectiveMinuteDate：OFF 原样；ON 晚于 as_of 立即失活；无 as_of 或合法日期原样', () => {
+    // OFF 原样（零回归）
+    expect(resolveUx1cEffectiveMinuteDate(false, '2026-06-02', '2026-05-30')).toBe('2026-06-02')
+    expect(resolveUx1cEffectiveMinuteDate(false, null, null)).toBeNull()
+    // ON：晚于 as_of → null（渲染期即 enabled=false，0 越界分钟 HTTP）
+    expect(resolveUx1cEffectiveMinuteDate(true, '2026-06-02', '2026-05-30')).toBeNull()
+    expect(resolveUx1cEffectiveMinuteDate(true, '2026-05-31', '2026-05-30')).toBeNull()
+    // ON：等于 / 早于 / 实时无 as_of → 原样
+    expect(resolveUx1cEffectiveMinuteDate(true, '2026-05-30', '2026-05-30')).toBe('2026-05-30')
+    expect(resolveUx1cEffectiveMinuteDate(true, '2026-05-29', '2026-05-30')).toBe('2026-05-29')
+    expect(resolveUx1cEffectiveMinuteDate(true, '2026-06-02', null)).toBe('2026-06-02')
+    expect(resolveUx1cEffectiveMinuteDate(true, null, '2026-05-30')).toBeNull()
+  })
+
+  it('extractUx1cHttpErrorDetail：优先原样返回后端 detail / ApiError.message，无有效 detail 返回 null', () => {
+    // 松散错误对象：detail 优先且逐字节原样
+    expect(extractUx1cHttpErrorDetail({ status: 422, detail: '后端原文 detail 中文', message: 'other' }))
+      .toEqual({ status: 422, detail: '后端原文 detail 中文' })
+    // ApiError 形状（core.ts 把后端 detail 放进 message）
+    expect(extractUx1cHttpErrorDetail({ name: 'ApiError', status: 422, message: '复权口径不支持' }))
+      .toEqual({ status: 422, detail: '复权口径不支持' })
+    // data.detail 嵌套
+    expect(extractUx1cHttpErrorDetail({ status: 422, data: { detail: '嵌套 detail' } }))
+      .toEqual({ status: 422, detail: '嵌套 detail' })
+    // 只认状态行 / 空串 / 非对象 → null（调用方回退通用中文错误）
+    expect(extractUx1cHttpErrorDetail({ status: 422, message: '422 Unprocessable Entity' }))
+      .toEqual({ status: 422, detail: null })
+    expect(extractUx1cHttpErrorDetail({ status: 422, detail: '   ' }))
+      .toEqual({ status: 422, detail: null })
+    expect(extractUx1cHttpErrorDetail(null)).toEqual({ status: null, detail: null })
+    expect(extractUx1cHttpErrorDetail('')).toEqual({ status: null, detail: null })
+    expect(extractUx1cHttpErrorDetail('字符串 detail')).toEqual({ status: null, detail: '字符串 detail' })
   })
 })

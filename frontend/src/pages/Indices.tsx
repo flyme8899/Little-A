@@ -18,6 +18,8 @@ import {
 import { getRawStorageItem, trySetRawStorageItem } from '@/lib/storage'
 import type { KVStoreLike } from '@/lib/chartV9Flag'
 import {
+  extractUx1cHttpErrorDetail,
+  resolveUx1cEffectiveMinuteDate,
   resolveUx1cBypassChartState,
   truncateUx1cBypassRowsAtAsOf,
   ux1cBypassTodayCst,
@@ -105,6 +107,7 @@ function IndicesWorkspaceGate({ search }: { search: string }) {
 
 function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
   const qc = useQueryClient()
+  const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
   const symbolParam = searchParams.get('symbol') ?? ''
   const [selected, setSelected] = useState<string>(symbolParam)
@@ -129,7 +132,15 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
 
   const selectIndex = (symbol: string) => {
     setSelected(symbol)
-    setSearchParams({ symbol })
+    // [R2 P1] 切换指数只更新 symbol：基于当前 location.search 拷贝 URLSearchParams，完整保留
+    // chart_workspace / tf-ui-v9-chart-workspace / chart_ws / chart_state / as_of /
+    // share_asof_mode / adjustment / source_snapshot_hash 等全部收敛参数，绝不重写整个 URL。
+    // 默认 OFF 且无额外参数时，结果与原 setSearchParams({ symbol }) 完全一致。
+    setSearchParams(() => {
+      const next = new URLSearchParams(location.search)
+      next.set('symbol', symbol)
+      return next
+    })
   }
 
   // ===== UX-1C 模块 E（默认 OFF / ON 才生效）：唯一 parseChartStateV1 解析 + 四维 PIT 收敛 =====
@@ -202,16 +213,31 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
     ? true
     : resolver !== null && resolver.state === 'ready' && wsMinutePermit?.permitted === true
 
-  const minuteKey = workspaceMode
-    ? wsMinuteAllowed && resolver?.chartState
-      ? [...QK.indexMinute(selectedSymbol, selectedDate ?? ''), chartStateQueryDimension(resolver.chartState)] as const
-      : (['ux1c-bypass-inactive', 'indices-minute'] as const)
-    : QK.indexMinute(selectedSymbol, selectedDate ?? '')
+  // [R2 P2-2] 渲染期即计算有效分钟查询日期：as_of 向前收窄时，任何晚于当前 as_of 的旧
+  // selectedDate（如 2026-06-02 > 2026-05-30）立即令分钟查询失活（enabled=false，0 次越界 HTTP），
+  // 不等 effect 清态；随后 effect 再把 selectedDate 重置/钳位到合法日期。
+  const effectiveMinuteDate = resolveUx1cEffectiveMinuteDate(
+    workspaceMode,
+    selectedDate,
+    resolver?.asOf ?? null,
+  )
+  const wsMinuteDateBeyondAsOf = workspaceMode
+    && selectedDate !== null
+    && resolver?.asOf != null
+    && selectedDate > resolver.asOf
+  const wsMinuteChartState = workspaceMode && wsMinuteAllowed && effectiveMinuteDate !== null
+    ? (resolver?.chartState ?? null)
+    : null
+  const minuteKey = wsMinuteChartState !== null
+    ? [...QK.indexMinute(selectedSymbol, effectiveMinuteDate ?? ''), chartStateQueryDimension(wsMinuteChartState)] as const
+    : workspaceMode
+      ? (['ux1c-bypass-inactive', 'indices-minute'] as const)
+      : QK.indexMinute(selectedSymbol, effectiveMinuteDate ?? '')
 
   const minute = useQuery({
     queryKey: minuteKey,
-    queryFn: () => api.indexMinute(selectedSymbol, selectedDate ?? undefined),
-    enabled: !!selectedSymbol && !!selectedDate && hasMinuteCap && wsMinuteAllowed,
+    queryFn: () => api.indexMinute(selectedSymbol, effectiveMinuteDate ?? undefined),
+    enabled: !!selectedSymbol && !!effectiveMinuteDate && hasMinuteCap && wsMinuteAllowed,
   })
 
   const syncDaily = useMutation({
@@ -219,6 +245,11 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
       qc.invalidateQueries({ queryKey: ['index-daily'] })
+      // [R2 P3-1] ON 态日 K 走收敛后的 klineDailyQueryOptions（10 维四维 PIT 尾 key）：
+      // 手动同步成功后同步失效该收敛 kline key，确保图表立即刷新；OFF 态 wsDailyOptions 为 null 零回归。
+      if (wsDailyOptions !== null) {
+        qc.invalidateQueries({ queryKey: wsDailyOptions.queryKey })
+      }
     },
   })
 
@@ -239,7 +270,7 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
   }, [rawDailyRows, truncateAfter])
   const selectedInfo = topRows.find(r => r.symbol === selectedSymbol) || daily.data?.index_info
   const minuteRows: MinuteKlineRow[] = minute.data?.symbol === selectedSymbol
-    && minute.data?.date === selectedDate && daily.data?.symbol === selectedSymbol
+    && minute.data?.date === effectiveMinuteDate && daily.data?.symbol === selectedSymbol
     ? minute.data.rows : []
   const selectedIdx = selectedDate ? chartRows.findIndex(r => r.date === selectedDate) : -1
   const prevClose = selectedIdx > 0
@@ -247,11 +278,19 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
     : chartRows.length >= 2
       ? chartRows[chartRows.length - 2].close
       : undefined
+  const dailyError = workspaceMode ? extractUx1cHttpErrorDetail(daily.error) : null
 
   useEffect(() => {
     setSelectedDate(null)
     setLinkedPrice(null)
   }, [selectedSymbol])
+
+  // [R2 P2-2] 越界选中日期在主线程 effect 中重置；渲染期已由 effectiveMinuteDate 先行拦截请求
+  useEffect(() => {
+    if (!wsMinuteDateBeyondAsOf) return
+    setSelectedDate(null)
+    setLinkedPrice(null)
+  }, [wsMinuteDateBeyondAsOf])
 
   useEffect(() => {
     if ((!selectedDate || !chartRows.some(r => r.date === selectedDate)) && chartRows.length > 0 && daily.data?.symbol === selectedSymbol) {
@@ -367,7 +406,18 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
           {showChartArea && (
             <>
               {daily.isLoading && <div className="py-10 text-center text-sm text-muted">日K加载中…</div>}
-              {daily.isError && <div className="py-4 text-sm text-danger">指数日K加载失败</div>}
+              {daily.isError && (workspaceMode ? (
+                <div
+                  role="alert"
+                  data-ux1c-kline-error="indices-daily"
+                  data-ux1c-error-status={dailyError?.status != null ? String(dailyError.status) : ''}
+                  className="rounded-card border border-danger/40 bg-danger/10 px-4 py-3 text-sm leading-5 text-danger"
+                >
+                  {dailyError?.detail ?? '指数日K加载失败'}
+                </div>
+              ) : (
+                <div className="py-4 text-sm text-danger">指数日K加载失败</div>
+              ))}
               {!daily.isLoading && !daily.isError && chartRows.length === 0 && (
                 <div className="rounded-card bg-elevated p-6 text-center text-sm text-muted">
                   暂无日K数据。可以先同步指数日K，或选择其他指数。
@@ -419,11 +469,11 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
                         )}
                         {minuteRows.length > 0 && (
                           <EChartsIntraday
-                            key={`${selectedSymbol}:${selectedDate}`}
+                            key={`${selectedSymbol}:${effectiveMinuteDate ?? ''}`}
                             data={minuteRows}
                             height={620}
                             prevClose={prevClose}
-                            date={selectedDate ?? undefined}
+                            date={effectiveMinuteDate ?? undefined}
                             showLimitLines={false}
                             showAvgLine={false}
                             onPriceHover={setLinkedPrice}

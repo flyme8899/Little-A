@@ -21,6 +21,7 @@ import { readUx1cWorkspaceUrlParam } from '@/lib/ux1cChartWorkspace'
 import { getRawStorageItem, trySetRawStorageItem } from '@/lib/storage'
 import type { KVStoreLike } from '@/lib/chartV9Flag'
 import {
+  extractUx1cHttpErrorDetail,
   resolveUx1cBypassChartState,
   truncateUx1cBypassRowsAtAsOf,
   ux1cBypassLiveDailyRange,
@@ -245,6 +246,11 @@ function StockAnalysisBoard({ symbol, workspaceSearch }: { symbol: string; works
         >
           {resolver.messageZh}
         </div>
+        {/* [R2 P2-1] 历史 strict_pit / 非法状态：绝不展示当前价，仅中性占位 */}
+        <div className="flex items-baseline gap-2 px-1 text-xs text-muted" data-ux1c-price-state="unavailable">
+          <span>当前价</span>
+          <span className="font-mono text-foreground" data-ux1c-price-source="unavailable">—</span>
+        </div>
       </div>
     )
   }
@@ -257,6 +263,8 @@ function StockAnalysisBoard({ symbol, workspaceSearch }: { symbol: string; works
 }
 
 function StockAnalysisBoardLive({ symbol, resolver }: { symbol: string; resolver: Ux1cBypassResolver | null }) {
+  // [R2 P2-1] ON 态历史视图（历史 display_compat as_of）：停用「当前关键价位」查询并改用 as_of 收盘价
+  const isHistorical = resolver !== null && resolver.asOf !== null
   const wsDailyRange = resolver === null
     ? null
     : (resolver.dailyRange ?? ux1cBypassLiveDailyRange(ux1cBypassTodayCst()))
@@ -286,10 +294,15 @@ function StockAnalysisBoardLive({ symbol, resolver }: { symbol: string; resolver
 
   const kline = useQuery(klineOptions)
 
-  const levelsQ = useQuery({
-    queryKey: QK.stockLevels(symbol),
-    queryFn: () => api.stockAnalysisLevels(symbol, 250),
-    enabled: !!symbol,
+  const levelsQ = useQuery<StockLevels>({
+    // [R2 P2-1] 历史视图用独立 inactive key（enabled=false，0 HTTP），同时避免读到实时关键价位缓存
+    queryKey: isHistorical
+      ? (['ux1c-bypass-inactive', 'stock-levels', symbol] as const)
+      : QK.stockLevels(symbol),
+    queryFn: isHistorical
+      ? async (): Promise<StockLevels> => { throw new Error('UX1C_BYPASS_INACTIVE') }
+      : () => api.stockAnalysisLevels(symbol, 250),
+    enabled: !!symbol && !isHistorical,
     staleTime: 60_000,
   })
 
@@ -304,13 +317,28 @@ function StockAnalysisBoardLive({ symbol, resolver }: { symbol: string; resolver
   if (kline.isLoading) {
     chart = <div className="flex items-center justify-center py-20"><Loader2 className="h-5 w-5 animate-spin text-muted" /></div>
   } else if (kline.isError) {
-    chart = (
-      <EmptyState
-        icon={AlertTriangle}
-        title="日 K 数据加载失败"
-        hint="请检查网络或数据源配置后重试。"
-      />
-    )
+    if (resolver !== null) {
+      // [R2 P3-2] ON 态 422：不降级重发，原样展示后端中文 detail；无有效 detail 才回退通用中文错误
+      const klineError = extractUx1cHttpErrorDetail(kline.error)
+      chart = (
+        <div
+          role="alert"
+          data-ux1c-kline-error="stock-analysis-daily"
+          data-ux1c-error-status={klineError.status != null ? String(klineError.status) : ''}
+          className="rounded-card border border-danger/40 bg-danger/10 px-4 py-6 text-xs leading-5 text-danger"
+        >
+          {klineError.detail ?? '日 K 数据加载失败'}
+        </div>
+      )
+    } else {
+      chart = (
+        <EmptyState
+          icon={AlertTriangle}
+          title="日 K 数据加载失败"
+          hint="请检查网络或数据源配置后重试。"
+        />
+      )
+    }
   } else if (rows.length === 0) {
     chart = <EmptyState icon={LineChart} title="暂无日 K 数据" hint="该标的尚未同步日 K,请先在数据页或自选页同步。" />
   } else {
@@ -341,10 +369,15 @@ function StockAnalysisChart({
   const rangeEnd = String(rows[rows.length - 1].date).slice(0, 10)
 
   // 涨跌色:最后一根 K 线收 vs 前一根收(无前日则按开收判断)
+  const isHistorical = resolver !== null && resolver.asOf !== null
   const last = rows[rows.length - 1]
   const prev = rows[rows.length - 2]
-  const curClose = levelsData?.close
-  const isUp = prev ? (last.close >= prev.close) : (last.close >= last.open)
+  const historicalClose = last != null && Number.isFinite(Number(last.close)) ? Number(last.close) : null
+  // [R2 P2-1] 历史视图价格 = 截至 as_of 截断后日 K 最后一根收盘价（无可用行 → '—'），绝不混入当前价
+  const curCloseText = isHistorical
+    ? (historicalClose != null ? historicalClose.toFixed(2) : '—')
+    : (levelsData?.close?.toFixed(2) ?? '—')
+  const isUp = last != null ? (prev ? last.close >= prev.close : last.close >= last.open) : false
 
   return (
     <div className="rounded-card border border-border/60 bg-surface/40 overflow-hidden">
@@ -357,9 +390,17 @@ function StockAnalysisChart({
           <div className="flex items-baseline gap-2 shrink-0">
             <span className="text-[10px] text-muted">{rows.length} 个交易日</span>
             <span className="text-[10px] text-muted/60">·</span>
-            <span className="text-[10px] text-muted">当前价</span>
-            <span className={`text-[16px] leading-6 font-mono font-bold ${isUp ? 'text-bull' : 'text-bear'}`}>
-              {curClose?.toFixed(2) ?? '—'}
+            <span
+              className="text-[10px] text-muted"
+              data-ux1c-price-label={resolver !== null ? (isHistorical ? 'as_of_close' : 'current') : undefined}
+            >
+              {isHistorical ? `截至 ${resolver?.asOf ?? ''} 收盘` : '当前价'}
+            </span>
+            <span
+              className={`text-[16px] leading-6 font-mono font-bold ${isUp ? 'text-bull' : 'text-bear'}`}
+              data-ux1c-price-source={resolver !== null ? (isHistorical ? 'as_of_close' : 'levels') : undefined}
+            >
+              {curCloseText}
             </span>
           </div>
         </div>

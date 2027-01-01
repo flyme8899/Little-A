@@ -6,6 +6,7 @@ import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import {
   UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
+  extractUx1cHttpErrorDetail,
   resolveUx1cConvergenceDailyGate,
   truncateUx1cBypassRowsAtAsOf,
   ux1cBypassHistoricalDailyRange,
@@ -277,6 +278,10 @@ export function StockDailyKChart({
   }, [chipStripWidth, chipView, showChip])
   const stockInfo = kline.data?.stock_info
   const limitMarkers = useMemo(() => buildLimitUpMarkers(filteredRows), [filteredRows])
+  // [R2 P3-2] ON 态错误：原样展示后端中文 detail（无有效 detail 回退通用文案）；OFF 原样零回归
+  const ux1cKlineError = hasUx1cConvergence && kline.isError
+    ? extractUx1cHttpErrorDetail(kline.error)
+    : null
   const patternMarkers = useMemo(
     () => selectPatternMarkers(kline.data?.candle_markers, rows),
     [kline.data?.candle_markers, rows],
@@ -447,7 +452,18 @@ export function StockDailyKChart({
         </div>
       )}
       {kline.isLoading && <div className="text-sm text-muted py-4">加载中…</div>}
-      {kline.isError && <div className="text-sm text-danger py-2">日K加载失败</div>}
+      {kline.isError && (ux1cKlineError !== null ? (
+        <div
+          role="alert"
+          data-ux1c-kline-error="stock-daily-k"
+          data-ux1c-error-status={ux1cKlineError.status != null ? String(ux1cKlineError.status) : ''}
+          className="text-sm text-danger py-2"
+        >
+          {ux1cKlineError.detail ?? '日K加载失败'}
+        </div>
+      ) : (
+        <div className="text-sm text-danger py-2">日K加载失败</div>
+      ))}
       {!kline.isLoading && !kline.isError && filteredRows.length > 0 && rows.length === 0 && (
         <div className="text-sm text-danger py-2">数据格式异常，请刷新页面</div>
       )}

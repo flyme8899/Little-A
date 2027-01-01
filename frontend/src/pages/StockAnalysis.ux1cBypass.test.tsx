@@ -105,6 +105,7 @@ vi.mock('@/components/trade-marks/TradeMarksPanel', () => ({
 }))
 
 import { StockAnalysis } from './StockAnalysis'
+import { ApiError } from '@/lib/api/core'
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
@@ -609,5 +610,120 @@ describe('(f) ON 态子组件真实收敛接入：分钟子图 / 个股详情弹
     expect(host.querySelector('[data-testid="mock-preview-dialog"]')?.getAttribute('data-ux1c-context'))
       .toBe('invalid')
     expect(net.calls.filter(path => path.startsWith('/api/kline/minute'))).toEqual([])
+  })
+})
+
+// ===== R2 清零（Grok R1 5 项）：P2-1 历史视图禁当前关键价位/当前价 + P3-2 422 原样 detail =====
+
+describe('(g) R2 P2-1：ON 态历史视图停用当前关键价位查询，价格取截至 as_of 截断日 K 收盘价', () => {
+  it('历史 display_compat as_of=2026-06-01：0 次关键价位请求，价格 = 10.80（截至 as_of 最后收盘），混入当前价 88.88/99.00 均为 0', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily') && !path.startsWith('/api/kline/daily/latest')) {
+        return {
+          symbol: SYMBOL,
+          rows: [
+            { date: '2026-05-29', open: 10, high: 11, low: 9, close: 10.5, volume: 1 },
+            { date: '2026-06-01', open: 10, high: 11, low: 9, close: 10.8, volume: 1 },
+            { date: '2026-06-02', open: 10, high: 11, low: 9, close: 99, volume: 1 },
+          ],
+        }
+      }
+      if (path.startsWith('/api/stock-analysis/levels')) {
+        // 若历史视图误发当前关键价位请求，会返回真实当前价哨兵
+        return { symbol: SYMBOL, close: 88.88, levels: {}, summary: '', dates: ['2026-06-02'], series: {} }
+      }
+      return respondDefault(path)
+    }
+
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat&adjustment=none',
+    )
+
+    expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toEqual([])
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')?.getAttribute('data-days'))
+      .toBe('2026-05-29,2026-06-01')
+
+    const price = host.querySelector('[data-ux1c-price-source="as_of_close"]')
+    expect(price).not.toBeNull()
+    expect(price!.textContent).toBe('10.80')
+    expect(host.querySelector('[data-ux1c-price-label="as_of_close"]')?.textContent)
+      .toBe('截至 2026-06-01 收盘')
+    expect(host.querySelector('[data-ux1c-price-source="levels"]')).toBeNull()
+    expect(host.textContent).not.toContain('88.88')
+    expect(host.textContent).not.toContain('99.00')
+    expect(host.textContent).not.toContain('当前价')
+  })
+
+  it.each([
+    {
+      name: 'strict_pit',
+      search: '?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=strict_pit&adjustment=none',
+      state: 'strict_pit_blocked',
+    },
+    {
+      name: '非法 adjustment=raw',
+      search: '?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat&adjustment=raw',
+      state: 'invalid',
+    },
+  ])('$name：0 次关键价位/日 K 请求，价格区仅中性占位 —，绝不混入当前价', async ({ search, state }) => {
+    await renderStockAnalysis(`/stock-analysis${search}`)
+    expect(host.querySelector(`[data-ux1c-chart-state="${state}"]`)).not.toBeNull()
+    expect(host.querySelector('[data-ux1c-price-state="unavailable"]')).not.toBeNull()
+    expect(host.querySelector('[data-ux1c-price-source="unavailable"]')?.textContent).toBe('—')
+    expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+  })
+
+  it('ON 态实时（as_of=null）对照：仍查询关键价位 1 次并展示 levels.close（证明条件非空转）', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/stock-analysis/levels')) {
+        return { symbol: SYMBOL, close: 12.34, levels: {}, summary: '', dates: [], series: {} }
+      }
+      return respondDefault(path)
+    }
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
+    )
+    expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toHaveLength(1)
+    expect(host.querySelector('[data-ux1c-price-source="levels"]')?.textContent).toBe('12.34')
+    expect(host.querySelector('[data-ux1c-price-label="current"]')?.textContent).toBe('当前价')
+  })
+})
+
+describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
+  it('StockAnalysis ON 日 K 422：仅 1 次收敛请求、0 days=250 旧接口降级、role=alert 原样中文 detail', async () => {
+    const BACKEND_DETAIL = '后端 422 明细：日K请求口径与快照不匹配（哨兵-422-stock）'
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError(BACKEND_DETAIL, 422)
+      return respondDefault(path)
+    }
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
+    )
+
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('role')).toBe('alert')
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
+    expect(alert!.textContent).toBe(BACKEND_DETAIL)
+    const dailyCalls = net.calls.filter(path => path.startsWith('/api/kline/daily'))
+    expect(dailyCalls).toHaveLength(1)
+    expect(dailyCalls[0]).not.toContain('days=250')
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily') && path.includes('days=250'))).toEqual([])
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
+  })
+
+  it('无有效 detail（仅 422 通用状态行）时回退通用中文错误，不展示英文状态行', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError('422 Unprocessable Entity', 422)
+      return respondDefault(path)
+    }
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
+    )
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toBe('日 K 数据加载失败')
+    expect(alert!.textContent).not.toContain('Unprocessable')
   })
 })

@@ -330,6 +330,77 @@ export function truncateUx1cBypassRowsAtAsOf<T extends { date?: unknown }>(
 }
 
 /**
+ * 渲染期分钟查询有效日期（R2 P2-2）：
+ * - OFF（workspaceMode=false）：原样返回 selectedDate（零回归）；
+ * - ON 态任何晚于当前 as_of 的选中日期 → 立即返回 null（渲染期即 enabled=false，0 越界分钟 HTTP），
+ *   不等 effect 清态；
+ * - 其余（无 as_of / 实时态 / 合法历史日期）原样返回 selectedDate。
+ */
+export function resolveUx1cEffectiveMinuteDate(
+  workspaceMode: boolean,
+  selectedDate: string | null,
+  asOf: string | null,
+): string | null {
+  if (!workspaceMode) return selectedDate
+  if (selectedDate === null) return null
+  if (asOf !== null && selectedDate > asOf) return null
+  return selectedDate
+}
+
+export interface Ux1cHttpErrorDetail {
+  /** HTTP 状态码（无可用状态码时为 null） */
+  readonly status: number | null
+  /** 后端原始 detail / message 原文；无有效 detail 时为 null（调用方回退通用中文错误） */
+  readonly detail: string | null
+}
+
+function nonEmptyDetail(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null
+}
+
+/** core.ts 无后端 detail 时会以 `"422 Unprocessable Entity"` 形式兜底，不得误当后端原文展示 */
+function looksLikeHttpStatusLine(message: string): boolean {
+  return /^\d{3}\s+[A-Za-z]/.test(message.trim())
+}
+
+/**
+ * ON 态 HTTP 错误原文提取（R2 P3-2）：
+ * - 兼容既有 `ApiError`（`message` 即 core.ts 已解析的后端 `detail`，`status` 为 HTTP 状态码）与
+ *   松散错误对象（`detail` / `data.detail` / `message`）；
+ * - 优先原样返回后端 `detail` 中文原文（不 trim / 不改写）；无有效 detail（空串、纯状态行等）返回 null，
+ *   由调用方回退各自既有通用中文错误文案。
+ */
+export function extractUx1cHttpErrorDetail(error: unknown): Ux1cHttpErrorDetail {
+  if (error !== null && typeof error === 'object') {
+    const record = error as {
+      status?: unknown
+      detail?: unknown
+      message?: unknown
+      data?: unknown
+    }
+    const status = typeof record.status === 'number' && Number.isFinite(record.status)
+      ? record.status
+      : null
+    const direct = nonEmptyDetail(record.detail)
+    if (direct !== null) return { status, detail: direct }
+    if (record.data !== null && typeof record.data === 'object') {
+      const nested = nonEmptyDetail((record.data as { detail?: unknown }).detail)
+      if (nested !== null) return { status, detail: nested }
+    }
+    const message = nonEmptyDetail(record.message)
+    if (message !== null && !looksLikeHttpStatusLine(message)) {
+      return { status, detail: message }
+    }
+    return { status, detail: null }
+  }
+  const directString = nonEmptyDetail(error)
+  if (directString !== null && !looksLikeHttpStatusLine(directString)) {
+    return { status: null, detail: directString }
+  }
+  return { status: null, detail: null }
+}
+
+/**
  * 把当前 URL search 解析为模块 E 的查询闸门：
  * - schema_version / symbol 由页面注入（URL 只提供 interval/as_of/share_asof_mode/adjustment 等 chart_state 字段）；
  * - 任何解析错误 → invalid（中文错态 + 0 请求，绝不静默降级）；
