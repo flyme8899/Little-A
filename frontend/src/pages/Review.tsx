@@ -6,7 +6,7 @@
  *  - 摘要数据:GET /api/overview/market
  *  - 报告流式:POST /api/market-recap/analyze
  */
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -31,6 +31,9 @@ import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
 import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { ReviewV9FlowPanel } from '@/components/v9flow/ReviewV9FlowPanel'
+import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
+import { todayCstDate } from '@/components/ux/decisionDrawer/contract'
+import { entryAsOfOrNull, entryTextOrNull } from '@/components/ux/decisionDrawer/entryAdapters'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
@@ -366,7 +369,12 @@ export function Review() {
 
 
               {/* ===== 龙虎榜 (fuyao 专有, 资金动向上下文; 复盘日联动) ===== */}
-              <DragonTigerCard date={dtDate} onOpenStock={setPreviewSymbol} />
+              <DragonTigerCard
+                date={dtDate}
+                onOpenStock={setPreviewSymbol}
+                decisionAsOf={dtDate ?? null}
+                decisionHistorical={Boolean(viewing) || (displayDate !== todayCstDate() && Boolean(dtDate))}
+              />
 
               {/* ===== 关注点输入 ===== */}
               <div className="flex items-center gap-2 rounded-card border border-border bg-surface/80 px-3.5 py-2.5 transition-colors focus-within:border-accent/40">
@@ -1065,11 +1073,12 @@ function _DtPill({ item, idx, value, onOpenStock }: {
   )
 }
 
-function _DtSummaryRow({ label, items, pick, onOpenStock }: {
+function _DtSummaryRow({ label, items, pick, onOpenStock, renderDecision }: {
   label?: string
   items: DragonTigerStockItem[]
   pick: (i: DragonTigerStockItem) => number | null | undefined
   onOpenStock: (s: string) => void
+  renderDecision?: (item: DragonTigerStockItem) => ReactNode
 }) {
   if (!items.length) return null
   return (
@@ -1083,7 +1092,10 @@ function _DtSummaryRow({ label, items, pick, onOpenStock }: {
         )}
       </span>
       {items.map((i, idx) => (
-        <_DtPill key={`${i.thscode}-${idx}`} item={i} idx={idx} value={pick(i)} onOpenStock={onOpenStock} />
+        <Fragment key={`${i.thscode}-${idx}`}>
+          <_DtPill item={i} idx={idx} value={pick(i)} onOpenStock={onOpenStock} />
+          {renderDecision?.(i)}
+        </Fragment>
       ))}
     </div>
   )
@@ -1287,10 +1299,13 @@ function _DtSeatList({ seats, onOpenStock }: {
 
 /** 追高风险阈值: 60日回测高开≥5%子集当日开盘买 -1.97% (温和高开才是名单 alpha 来源) */
 
-function DragonTigerCard({ date, onOpenStock }: {
+function DragonTigerCard({ date, onOpenStock, decisionAsOf = null, decisionHistorical = false }: {
   date?: string
   onOpenStock: (symbol: string) => void
+  decisionAsOf?: string | null
+  decisionHistorical?: boolean
 }) {
+  const { enabled: decisionDrawerEnabled, openDrawer: openDecisionDrawer } = useDecisionDrawer()
   const [expanded, setExpanded] = useState(false)
   const [tab, setTab] = useState<_DtTabKey>('all')
   const q = useQuery({
@@ -1352,6 +1367,38 @@ function DragonTigerCard({ date, onOpenStock }: {
   const topSell = _dtSorted(allItems.filter(i => (i.net_value ?? 0) < 0), 'net_value', true).slice(0, 5)
   const botOrg = _dtSorted(orgItems.filter(i => (i.org_net_value ?? 0) < 0), 'org_net_value', true).slice(0, 5)
   const isFallback = d.state === 'fallback_prev'
+  const renderDecision = decisionDrawerEnabled
+    ? (item: DragonTigerStockItem) => {
+      const symbol = entryTextOrNull(item.thscode)
+      if (!symbol) return null
+      return (
+        <button
+          key={`decision-${item.thscode}`}
+          type="button"
+          data-testid={`ux2-review-drawer-${item.thscode}`}
+          aria-label={`打开 ${symbol} 决策抽屉`}
+          title="打开个股决策抽屉"
+          onClick={e => openDecisionDrawer({
+            symbol,
+            name: entryTextOrNull(item.name),
+            asOf: entryAsOfOrNull(decisionAsOf),
+            decisionCutoff: null,
+            sourceSnapshotHash: null,
+            barDataHash: null,
+            adjustment: 'none',
+            shareAsofMode: 'display_compat',
+            evidenceRefs: [],
+            sourceLabel: '盘后复盘',
+            isHistoricalView: decisionHistorical,
+            
+          }, e.currentTarget)}
+          className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-[10px] text-accent hover:bg-accent/20"
+        >
+          决策
+        </button>
+      )
+    }
+    : undefined
 
   return (
     <div className="rounded-card border border-border bg-surface/80">
@@ -1388,10 +1435,10 @@ function DragonTigerCard({ date, onOpenStock }: {
       {/* 收起态: 排名药丸摘要 */}
       {!expanded && (
         <div className="flex flex-col gap-1.5 px-4 pb-3">
-          <_DtSummaryRow label="净买 Top5" items={topBuy} pick={i => i.net_value} onOpenStock={onOpenStock} />
-          <_DtSummaryRow items={topSell} pick={i => i.net_value} onOpenStock={onOpenStock} />
-          <_DtSummaryRow label="机构 Top5" items={topOrg} pick={i => i.org_net_value} onOpenStock={onOpenStock} />
-          <_DtSummaryRow items={botOrg} pick={i => i.org_net_value} onOpenStock={onOpenStock} />
+          <_DtSummaryRow label="净买 Top5" items={topBuy} pick={i => i.net_value} onOpenStock={onOpenStock} renderDecision={renderDecision} />
+          <_DtSummaryRow items={topSell} pick={i => i.net_value} onOpenStock={onOpenStock} renderDecision={renderDecision} />
+          <_DtSummaryRow label="机构 Top5" items={topOrg} pick={i => i.org_net_value} onOpenStock={onOpenStock} renderDecision={renderDecision} />
+          <_DtSummaryRow items={botOrg} pick={i => i.org_net_value} onOpenStock={onOpenStock} renderDecision={renderDecision} />
         </div>
       )}
 

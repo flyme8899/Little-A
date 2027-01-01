@@ -20,6 +20,8 @@ import {
   safeHttpUrl,
 } from '@/lib/newsHubV2Utils'
 import { FreshnessMetaFooter } from './FreshnessMetaFooter'
+import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
+import { buildNewsDrawerInput } from '@/components/ux/decisionDrawer/entryAdapters'
 
 export interface FlashClusterPanelProps {
   active?: boolean
@@ -63,6 +65,7 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
   const [httpStatus, setHttpStatus] = useState<number | null>(null)
   const [clusterUpstreamLoading, setClusterUpstreamLoading] = useState(false)
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
+  const { enabled: decisionDrawerEnabled, openDrawer: openDecisionDrawer } = useDecisionDrawer()
 
   const ctrlRef = useRef<AbortController | null>(null)
   const clusterUpstreamInFlightRef = useRef(false)
@@ -226,6 +229,30 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
   const items = view && view.mode === viewMode ? view.items : []
   const sourceToCluster = (meta as ClustersResponse | null)?.source_to_cluster ?? {}
 
+  const renderNewsDecisionButton = (raw: Record<string, unknown>, keyPrefix: string) => {
+    if (!decisionDrawerEnabled) return null
+    const input = buildNewsDrawerInput(
+      { ...raw, freshness_status: raw.freshness_status ?? meta?.freshness_status ?? null },
+      '金十资讯工作台 v2',
+    )
+    if (!input) return null
+    const symbol = input.symbol
+    return (
+      <button
+        type="button"
+        data-testid={`ux2-news-drawer-${keyPrefix}`}
+        data-news-symbol={symbol}
+        aria-label={`打开 ${symbol} 决策抽屉`}
+        disabled={loading}
+        title={loading ? '资讯数据加载中，请稍候' : '打开个股决策抽屉'}
+        onClick={e => openDecisionDrawer(input, e.currentTarget)}
+        className="rounded-btn border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs text-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent"
+      >
+        决策
+      </button>
+    )
+  }
+
   return (
     <section data-layer="fact" aria-label="盘面快讯与事件簇" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-btn border border-border bg-elevated/40 p-2.5">
@@ -370,6 +397,7 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
                     <span className="rounded bg-elevated px-1.5 py-0.5 tabular-nums">
                       来源 {c.sources?.length || count} 源
                     </span>
+                    {renderNewsDecisionButton({ ...c, content: pickPrimaryTitle(c) } as unknown as Record<string, unknown>, `cluster-${key || idx}`)}
                   </div>
                 </div>
                 <p className="mt-1 text-xs text-muted tabular-nums">
@@ -460,6 +488,7 @@ export function FlashClusterPanel(props: FlashClusterPanelProps = {}) {
                       原文外链
                     </a>
                   ) : null}
+                  {renderNewsDecisionButton(item as unknown as Record<string, unknown>, `flash-${key || idx}-${idx}`)}
                 </div>
                 {isOpen ? (
                   <p className="mt-1 break-all text-xs text-muted">
