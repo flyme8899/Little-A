@@ -3,6 +3,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
 import { type KlineRow, type FinancialMetricRecord } from '@/lib/api'
 import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
+import {
+  UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
+  resolveUx1cConvergenceDailyGate,
+  truncateUx1cBypassRowsAtAsOf,
+  ux1cBypassHistoricalDailyRange,
+  ux1cBypassTodayCst,
+  type Ux1cChartConvergenceContext,
+} from '@/lib/ux1cBypassChartState'
 import { StockInfoBar } from '@/components/StockInfoBar'
 import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDailyKChart'
 import { StockIntradayChart } from '@/components/StockIntradayChart'
@@ -56,6 +64,12 @@ interface Props {
   addedDate?: string | null
   /** 个股预览日K上的买卖点叠加。回测弹窗保持关闭。 */
   showTradeMarks?: boolean
+  /**
+   * UX-1C 模块 E 收敛上下文（可选；未传/ null = OFF 原样零回归）。
+   * ON 态无损透传至 StockDailyKChart / StockIntradayChart；StockPanel 自身日 K 查询与邻股预取
+   * 同步收敛或 fail-closed，绝不留未收敛的直发 K 线旁路。
+   */
+  ux1cContext?: Ux1cChartConvergenceContext | null
 }
 
 export { getDefaultRange }
@@ -86,6 +100,7 @@ export function StockPanel({
   visibleBars,
   addedDate,
   showTradeMarks = false,
+  ux1cContext = null,
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
@@ -93,6 +108,15 @@ export function StockPanel({
   // 信息条指标配置提升到此层：同时供 StockInfoBar 渲染与 StockDailyKChart 请求 ext 数据
   const [fields, setFields] = useState<ColumnConfig[]>(loadInfoFields)
   const extColumns = useMemo(() => buildInfoExtColumnsParam(fields), [fields])
+  const hasUx1cConvergence = ux1cContext !== null
+  const ux1cGate = hasUx1cConvergence
+    ? resolveUx1cConvergenceDailyGate(ux1cContext, symbol)
+    : null
+  const ux1cConverged = ux1cGate?.allowed === true
+    && ux1cContext?.chartState != null
+    && ux1cContext.pitContext != null
+  // ON 态收敛查询/透传开关：未收敛（非法/strict_pit/口径 mismatch）一律 fail-closed 0 发 K 线
+  const ux1cDataAllowed = !hasUx1cConvergence || ux1cConverged
 
   const handleFieldsChange = useCallback((next: ColumnConfig[]) => {
     setFields(next)
@@ -108,18 +132,51 @@ export function StockPanel({
       && ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy'].includes(f.source.key)),
     [fields],
   )
-  const financials = useFinancialMetrics(hasFinanceField && hasFinancialCap ? symbol : undefined)
+  const financials = useFinancialMetrics(hasFinanceField && hasFinancialCap && ux1cDataAllowed ? symbol : undefined)
 
   const defaultDateRange = getDefaultRange()
-  const rangeStart = externalDateRange?.start ?? defaultDateRange.start
-  const rangeEnd = externalDateRange?.end ?? defaultDateRange.end
+  const convergedAsOf = ux1cConverged ? (ux1cContext.chartState?.as_of ?? null) : null
+  const convergedRange = ux1cConverged
+    ? (ux1cContext.dailyRange
+        ?? (convergedAsOf !== null
+          ? ux1cBypassHistoricalDailyRange(convergedAsOf, ux1cBypassTodayCst())
+          : null))
+    : null
+  const rangeStart = convergedRange?.start ?? externalDateRange?.start ?? defaultDateRange.start
+  const rangeEnd = convergedRange?.end ?? externalDateRange?.end ?? defaultDateRange.end
   const dateRange = useMemo(() => ({ start: rangeStart, end: rangeEnd }), [rangeStart, rangeEnd])
 
   // 日K查询由本组件持有 (与 StockDailyKChart 共享同一 cache key/配置, 只发一次请求)。
   // 信息条直接读 query data: 切股到已预取邻股时首帧即有数据, 配合 StockInfoBar 加载态占位,
   // 弹窗整体高度在切换瞬间不塌陷 (不抖动)。
-  const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol })
-  const rawRows: KlineRow[] = kline.data?.rows ?? []
+  const klineOptions = ux1cConverged
+    ? klineDailyQueryOptions(
+        symbol,
+        dateRange,
+        extColumns,
+        ux1cContext!.chartState!,
+        ux1cContext!.pitContext!,
+      )
+    : hasUx1cConvergence
+      ? {
+          queryKey: ['ux1c-bypass-inactive', 'stock-panel-daily', symbol] as const,
+          queryFn: async (): Promise<any> => ({ rows: [] as KlineRow[] }),
+          placeholderData: () => undefined,
+        }
+      : klineDailyQueryOptions(symbol, dateRange, extColumns)
+  const kline = useQuery({
+    ...klineOptions,
+    enabled: !!symbol && ux1cDataAllowed,
+  })
+  const ux1cTruncateAfter = ux1cConverged
+    ? (ux1cContext.truncateAfter ?? convergedAsOf)
+    : null
+  const rawRows: KlineRow[] = useMemo(() => {
+    const base = (kline.data?.rows ?? []) as KlineRow[]
+    return ux1cTruncateAfter !== null
+      ? truncateUx1cBypassRowsAtAsOf(base, ux1cTruncateAfter)
+      : base
+  }, [kline.data?.rows, ux1cTruncateAfter])
   // OHLC 视图用于日期选中/昨收价推导 (与图表侧同口径)
   const rows = useMemo(() => toOHLC(rawRows), [rawRows])
   const stockInfo = kline.data?.stock_info
@@ -138,6 +195,9 @@ export function StockPanel({
   const qc = useQueryClient()
   const prefetchKey = prefetchSymbols?.join(',') ?? ''
   useEffect(() => {
+    // ON 态收敛：邻股预取无法无损携带当前标的 chart_state_v1/PIT 口径，按 fail-closed 禁用，
+    // 避免切股导航触发未收敛的日 K / 分钟 K 旁路请求（0 发隐藏旁路请求）。
+    if (hasUx1cConvergence) return
     if (!symbol || !prefetchKey || !kline.isSuccess || kline.isPlaceholderData) return
     const tasks: Array<() => Promise<unknown>> = []
     for (const s of new Set(prefetchKey.split(',').filter(Boolean))) {
@@ -159,7 +219,7 @@ export function StockPanel({
       tasks.push(() => qc.prefetchQuery({ ...klineMinuteQueryOptions(s, undefined, true), staleTime: 30_000 }))
     }
     return scheduleNeighborPrefetch(qc, symbol, tasks)
-  }, [prefetchKey, symbol, dateRange, extColumns, hasFinanceField, hasFinancialCap, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
+  }, [hasUx1cConvergence, prefetchKey, symbol, dateRange, extColumns, hasFinanceField, hasFinancialCap, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
 
   // symbol 变化时重置分时相关状态，避免切股后残留旧日期。
   // 日K信息直接读 query data (切股到已预取邻股首帧即有), 无需清空或门控。
@@ -187,11 +247,35 @@ export function StockPanel({
       : undefined
   if (!symbol) return null
 
+  if (hasUx1cConvergence && !ux1cConverged) {
+    return (
+      <div
+        className={className}
+        data-ux1c-bypass="stock-panel"
+        data-ux1c-bypass-state={ux1cContext.state}
+      >
+        <div
+          role="alert"
+          data-ux1c-chart-state={ux1cContext.state}
+          data-ux1c-chart-state-reason={ux1cGate?.reason ?? ''}
+          className="rounded-card border border-danger/40 bg-danger/10 px-3 py-2 text-xs leading-5 text-danger"
+        >
+          {ux1cGate?.messageZh
+            ?? `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}收敛上下文无效，未发出任何 K 线 HTTP 请求。`}
+        </div>
+      </div>
+    )
+  }
+
   // 财务指标最新一期（metrics 按 period_end 排序，取首项）
   const financialMetrics: FinancialMetricRecord | undefined = financials.data?.data?.[0]
 
   return (
-    <div className={className}>
+    <div
+      className={className}
+      data-ux1c-bypass={hasUx1cConvergence ? 'stock-panel' : undefined}
+      data-ux1c-bypass-state={hasUx1cConvergence ? ux1cContext.state : undefined}
+    >
       <StockInfoBar
         symbol={symbol}
         name={name}
@@ -245,6 +329,7 @@ export function StockPanel({
           extColumns={extColumns}
           addedDate={addedDate}
           onMarkerHover={overlay?.onMarkerHover}
+          ux1cContext={ux1cContext}
         />
 
         {showSideIntraday && selectedDate && (
@@ -273,6 +358,7 @@ export function StockPanel({
               vwapBand={overlay?.showT ? overlay.vwapBand : null}
               tradeMarks={overlay?.minuteMarks}
               showT={overlay?.showT}
+              ux1cContext={ux1cContext}
             />
           </div>
         )}

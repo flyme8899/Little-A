@@ -1,12 +1,29 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useLocation, useSearchParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient, type UseQueryOptions } from '@tanstack/react-query'
 import { Activity, Loader2, Lock, RefreshCw } from 'lucide-react'
 import { api, type IndexInstrument, type KlineRow, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import { EChartsCandlestick, type OHLC } from '@/components/EChartsCandlestick'
 import { EChartsIntraday } from '@/components/EChartsIntraday'
+import { klineDailyQueryOptions } from '@/lib/kline'
+import { chartStateQueryDimension } from '@/lib/chartStateV1'
+import { useUx1cChartWorkspaceFlag } from '@/lib/ux1cChartWorkspaceFlag'
+import {
+  UX1C_UNAVAILABLE_REASON_MESSAGES_ZH,
+  isUx1cMinuteRequestPermitted,
+  readUx1cWorkspaceUrlParam,
+} from '@/lib/ux1cChartWorkspace'
+import { getRawStorageItem, trySetRawStorageItem } from '@/lib/storage'
+import type { KVStoreLike } from '@/lib/chartV9Flag'
+import {
+  extractUx1cHttpErrorDetail,
+  resolveUx1cEffectiveMinuteDate,
+  resolveUx1cBypassChartState,
+  truncateUx1cBypassRowsAtAsOf,
+  ux1cBypassTodayCst,
+} from '@/lib/ux1cBypassChartState'
 
 function defaultRange() {
   const now = new Date()
@@ -61,8 +78,36 @@ const PINNED_INDEXES = [
   { symbol: '000680.SH', name: '科创综指' },
 ]
 
+/** UX-1C 图表工作区开关的本地存储适配器（经 @/lib/storage 集中封装；仅 ON 门内 hook 才读取） */
+const chartWorkspaceStore: KVStoreLike = {
+  getItem: (key) => getRawStorageItem(key),
+  setItem: (key, value) => { trySetRawStorageItem(key, value) },
+}
+
+interface IndicesDailyData {
+  symbol?: string
+  name?: string
+  index_info?: IndexInstrument
+  rows?: KlineRow[]
+  source?: string
+}
+
 export function Indices() {
+  const location = useLocation()
+  // 默认 OFF 物理四零：无任何 chart 工作区 URL 参数时不挂载开关 hook（0 存储读/写、0 新请求、0 新挂载）
+  const hasWorkspaceParam = readUx1cWorkspaceUrlParam(location.search) !== null
+  if (!hasWorkspaceParam) return <IndicesPage workspaceSearch={null} />
+  return <IndicesWorkspaceGate search={location.search} />
+}
+
+function IndicesWorkspaceGate({ search }: { search: string }) {
+  const flag = useUx1cChartWorkspaceFlag(chartWorkspaceStore)
+  return <IndicesPage workspaceSearch={flag.enabled ? search : null} />
+}
+
+function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
   const qc = useQueryClient()
+  const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
   const symbolParam = searchParams.get('symbol') ?? ''
   const [selected, setSelected] = useState<string>(symbolParam)
@@ -87,8 +132,45 @@ export function Indices() {
 
   const selectIndex = (symbol: string) => {
     setSelected(symbol)
-    setSearchParams({ symbol })
+    // [R2 P1] 切换指数只更新 symbol：基于当前 location.search 拷贝 URLSearchParams，完整保留
+    // chart_workspace / tf-ui-v9-chart-workspace / chart_ws / chart_state / as_of /
+    // share_asof_mode / adjustment / source_snapshot_hash 等全部收敛参数，绝不重写整个 URL。
+    // 默认 OFF 且无额外参数时，结果与原 setSearchParams({ symbol }) 完全一致。
+    setSearchParams(() => {
+      const next = new URLSearchParams(location.search)
+      next.set('symbol', symbol)
+      return next
+    })
   }
+
+  // ===== UX-1C 模块 E（默认 OFF / ON 才生效）：唯一 parseChartStateV1 解析 + 四维 PIT 收敛 =====
+  const workspaceMode = workspaceSearch !== null
+  const resolver = useMemo(
+    () => workspaceSearch === null
+      ? null
+      : resolveUx1cBypassChartState({ search: workspaceSearch, symbol: selectedSymbol, todayCst: ux1cBypassTodayCst() }),
+    [workspaceSearch, selectedSymbol],
+  )
+  const wsReady = resolver !== null
+    && resolver.state === 'ready'
+    && resolver.chartState !== null
+    && resolver.pitContext !== null
+    ? {
+        chartState: resolver.chartState,
+        pitContext: resolver.pitContext,
+        dailyRange: resolver.dailyRange,
+        asOf: resolver.asOf,
+      }
+    : null
+  const wsDailyOptions = wsReady
+    ? klineDailyQueryOptions(
+        selectedSymbol,
+        wsReady.dailyRange ?? range,
+        undefined,
+        wsReady.chartState,
+        wsReady.pitContext,
+      )
+    : null
 
   const quotes = useQuery({
     queryKey: QK.indexQuotes,
@@ -96,17 +178,66 @@ export function Indices() {
     placeholderData: (prev) => prev,
   })
 
-  const daily = useQuery({
-    queryKey: QK.indexDaily(selectedSymbol, range.start, range.end),
-    queryFn: () => api.indexDaily(selectedSymbol, 180, range),
-    enabled: !!selectedSymbol,
-    placeholderData: (prev) => prev,
-  })
+  const dailyOptions: UseQueryOptions<IndicesDailyData> = wsDailyOptions
+    ? {
+        queryKey: wsDailyOptions.queryKey,
+        queryFn: wsDailyOptions.queryFn,
+        placeholderData: wsDailyOptions.placeholderData,
+        enabled: !!selectedSymbol,
+      }
+    : workspaceMode
+      ? {
+          // 非法 chart_state_v1 / strict_pit / 非日 K 周期：本地拦截，0 发 K 线 HTTP
+          queryKey: ['ux1c-bypass-inactive', 'indices-daily'],
+          queryFn: async () => { throw new Error('UX1C_BYPASS_INACTIVE') },
+          enabled: false,
+        }
+      : {
+          // 默认 OFF：既有查询键与行为 100% 原样
+          queryKey: QK.indexDaily(selectedSymbol, range.start, range.end),
+          queryFn: () => api.indexDaily(selectedSymbol, 180, range),
+          enabled: !!selectedSymbol,
+          placeholderData: (prev) => prev,
+        }
+
+  const daily = useQuery(dailyOptions)
+
+  const wsMinutePermit = resolver !== null && resolver.chartState !== null
+    ? isUx1cMinuteRequestPermitted(
+        resolver.chartState.adjustment,
+        resolver.chartState.as_of,
+        resolver.chartState.share_asof_mode,
+      )
+    : null
+  const wsMinuteAllowed = !workspaceMode
+    ? true
+    : resolver !== null && resolver.state === 'ready' && wsMinutePermit?.permitted === true
+
+  // [R2 P2-2] 渲染期即计算有效分钟查询日期：as_of 向前收窄时，任何晚于当前 as_of 的旧
+  // selectedDate（如 2026-06-02 > 2026-05-30）立即令分钟查询失活（enabled=false，0 次越界 HTTP），
+  // 不等 effect 清态；随后 effect 再把 selectedDate 重置/钳位到合法日期。
+  const effectiveMinuteDate = resolveUx1cEffectiveMinuteDate(
+    workspaceMode,
+    selectedDate,
+    resolver?.asOf ?? null,
+  )
+  const wsMinuteDateBeyondAsOf = workspaceMode
+    && selectedDate !== null
+    && resolver?.asOf != null
+    && selectedDate > resolver.asOf
+  const wsMinuteChartState = workspaceMode && wsMinuteAllowed && effectiveMinuteDate !== null
+    ? (resolver?.chartState ?? null)
+    : null
+  const minuteKey = wsMinuteChartState !== null
+    ? [...QK.indexMinute(selectedSymbol, effectiveMinuteDate ?? ''), chartStateQueryDimension(wsMinuteChartState)] as const
+    : workspaceMode
+      ? (['ux1c-bypass-inactive', 'indices-minute'] as const)
+      : QK.indexMinute(selectedSymbol, effectiveMinuteDate ?? '')
 
   const minute = useQuery({
-    queryKey: QK.indexMinute(selectedSymbol, selectedDate ?? ''),
-    queryFn: () => api.indexMinute(selectedSymbol, selectedDate ?? undefined),
-    enabled: !!selectedSymbol && !!selectedDate && hasMinuteCap,
+    queryKey: minuteKey,
+    queryFn: () => api.indexMinute(selectedSymbol, effectiveMinuteDate ?? undefined),
+    enabled: !!selectedSymbol && !!effectiveMinuteDate && hasMinuteCap && wsMinuteAllowed,
   })
 
   const syncDaily = useMutation({
@@ -114,6 +245,11 @@ export function Indices() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
       qc.invalidateQueries({ queryKey: ['index-daily'] })
+      // [R2 P3-1] ON 态日 K 走收敛后的 klineDailyQueryOptions（10 维四维 PIT 尾 key）：
+      // 手动同步成功后同步失效该收敛 kline key，确保图表立即刷新；OFF 态 wsDailyOptions 为 null 零回归。
+      if (wsDailyOptions !== null) {
+        qc.invalidateQueries({ queryKey: wsDailyOptions.queryKey })
+      }
     },
   })
 
@@ -126,10 +262,15 @@ export function Indices() {
   const selectedQuoteValue = selectedQuote?.last_price ?? selectedQuote?.price ?? selectedQuote?.close
   const selectedQuotePct = selectedQuote?.change_pct ?? selectedQuote?.pct
 
-  const chartRows = useMemo(() => toOHLC(daily.data?.rows ?? []), [daily.data?.rows])
+  const rawDailyRows = daily.data?.rows
+  const truncateAfter = resolver?.truncateAfter ?? null
+  const chartRows = useMemo(() => {
+    const rows = rawDailyRows ?? []
+    return toOHLC(truncateAfter !== null ? truncateUx1cBypassRowsAtAsOf(rows, truncateAfter) : rows)
+  }, [rawDailyRows, truncateAfter])
   const selectedInfo = topRows.find(r => r.symbol === selectedSymbol) || daily.data?.index_info
   const minuteRows: MinuteKlineRow[] = minute.data?.symbol === selectedSymbol
-    && minute.data?.date === selectedDate && daily.data?.symbol === selectedSymbol
+    && minute.data?.date === effectiveMinuteDate && daily.data?.symbol === selectedSymbol
     ? minute.data.rows : []
   const selectedIdx = selectedDate ? chartRows.findIndex(r => r.date === selectedDate) : -1
   const prevClose = selectedIdx > 0
@@ -137,17 +278,29 @@ export function Indices() {
     : chartRows.length >= 2
       ? chartRows[chartRows.length - 2].close
       : undefined
+  const dailyError = workspaceMode ? extractUx1cHttpErrorDetail(daily.error) : null
 
   useEffect(() => {
     setSelectedDate(null)
     setLinkedPrice(null)
   }, [selectedSymbol])
 
+  // [R2 P2-2] 越界选中日期在主线程 effect 中重置；渲染期已由 effectiveMinuteDate 先行拦截请求
+  useEffect(() => {
+    if (!wsMinuteDateBeyondAsOf) return
+    setSelectedDate(null)
+    setLinkedPrice(null)
+  }, [wsMinuteDateBeyondAsOf])
+
   useEffect(() => {
     if ((!selectedDate || !chartRows.some(r => r.date === selectedDate)) && chartRows.length > 0 && daily.data?.symbol === selectedSymbol) {
       setSelectedDate(chartRows[chartRows.length - 1].date)
     }
   }, [chartRows, daily.data?.symbol, selectedDate, selectedSymbol])
+
+  const rangeLocked = workspaceMode && (resolver?.asOf ?? null) !== null
+  const showChartArea = !workspaceMode || resolver?.state === 'ready'
+
   const renderIndexItem = (item: IndexInstrument) => {
     const q = quoteBySymbol.get(item.symbol)
     const pct = q?.change_pct ?? q?.pct
@@ -172,7 +325,11 @@ export function Indices() {
   }
 
   return (
-    <div className="h-full overflow-auto bg-base p-4">
+    <div
+      className="h-full overflow-auto bg-base p-4"
+      data-ux1c-bypass={workspaceMode ? 'indices' : undefined}
+      data-ux1c-bypass-state={workspaceMode ? (resolver?.state ?? 'off') : undefined}
+    >
       <div className="mb-4 flex items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold text-foreground">指数</h1>
@@ -220,6 +377,7 @@ export function Indices() {
               <input
                 type="date"
                 value={range.start}
+                disabled={rangeLocked}
                 onChange={e => setRange(r => ({ ...r, start: e.target.value }))}
                 className="rounded-btn border border-border bg-base px-2 py-1 text-secondary outline-none focus:border-accent"
               />
@@ -227,69 +385,106 @@ export function Indices() {
               <input
                 type="date"
                 value={range.end}
+                disabled={rangeLocked}
                 onChange={e => setRange(r => ({ ...r, end: e.target.value }))}
                 className="rounded-btn border border-border bg-base px-2 py-1 text-secondary outline-none focus:border-accent"
               />
             </div>
           </div>
 
-          {daily.isLoading && <div className="py-10 text-center text-sm text-muted">日K加载中…</div>}
-          {daily.isError && <div className="py-4 text-sm text-danger">指数日K加载失败</div>}
-          {!daily.isLoading && !daily.isError && chartRows.length === 0 && (
-            <div className="rounded-card bg-elevated p-6 text-center text-sm text-muted">
-              暂无日K数据。可以先同步指数日K，或选择其他指数。
+          {workspaceMode && resolver !== null && resolver.state !== 'ready' && (
+            <div
+              role="alert"
+              data-ux1c-chart-state={resolver.state}
+              data-ux1c-chart-state-reason={resolver.reason ?? ''}
+              className="rounded-card border border-danger/40 bg-danger/10 px-4 py-4 text-xs leading-5 text-danger"
+            >
+              {resolver.messageZh}
             </div>
           )}
-          {chartRows.length > 0 && (
-            <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1">
-                <EChartsCandlestick
-                  data={chartRows}
-                  height={620}
-                  showMA={true}
-                  showInfoBar={true}
-                  showMarkers={false}
-                  symbol={selectedSymbol}
-                  linkedPrice={linkedPrice}
-                  onDateClick={(date) => {
-                    setSelectedDate(date)
-                    setLinkedPrice(null)
-                  }}
-                  visibleBars={48}
-                  activeIndicators={['vol', 'macd']}
-                />
-              </div>
-              <div className="min-w-0 flex-1 border-l border-border pl-3" style={{ height: 620 }}>
-                {!hasMinuteCap ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
-                    <Lock className="h-5 w-5 text-muted" />
-                    <div className="text-xs text-secondary">指数分时数据不可用</div>
-                    <div className="text-[10px] text-muted">分钟K(批量)数据不可用</div>
+
+          {showChartArea && (
+            <>
+              {daily.isLoading && <div className="py-10 text-center text-sm text-muted">日K加载中…</div>}
+              {daily.isError && (workspaceMode ? (
+                <div
+                  role="alert"
+                  data-ux1c-kline-error="indices-daily"
+                  data-ux1c-error-status={dailyError?.status != null ? String(dailyError.status) : ''}
+                  className="rounded-card border border-danger/40 bg-danger/10 px-4 py-3 text-sm leading-5 text-danger"
+                >
+                  {dailyError?.detail ?? '指数日K加载失败'}
+                </div>
+              ) : (
+                <div className="py-4 text-sm text-danger">指数日K加载失败</div>
+              ))}
+              {!daily.isLoading && !daily.isError && chartRows.length === 0 && (
+                <div className="rounded-card bg-elevated p-6 text-center text-sm text-muted">
+                  暂无日K数据。可以先同步指数日K，或选择其他指数。
+                </div>
+              )}
+              {chartRows.length > 0 && (
+                <div className="flex items-start gap-3">
+                  <div className="min-w-0 flex-1">
+                    <EChartsCandlestick
+                      data={chartRows}
+                      height={620}
+                      showMA={true}
+                      showInfoBar={true}
+                      showMarkers={false}
+                      symbol={selectedSymbol}
+                      linkedPrice={linkedPrice}
+                      onDateClick={(date) => {
+                        setSelectedDate(date)
+                        setLinkedPrice(null)
+                      }}
+                      visibleBars={48}
+                      activeIndicators={['vol', 'macd']}
+                    />
                   </div>
-                ) : (
-                  <>
-                    {minute.isLoading && <div className="py-2 text-xs text-muted">分时加载中…</div>}
-                    {!minute.isLoading && minuteRows.length === 0 && (
-                      <div className="flex h-full items-center justify-center text-xs text-muted">
-                        暂无分时数据
+                  <div className="min-w-0 flex-1 border-l border-border pl-3" style={{ height: 620 }}>
+                    {!hasMinuteCap ? (
+                      <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+                        <Lock className="h-5 w-5 text-muted" />
+                        <div className="text-xs text-secondary">指数分时数据不可用</div>
+                        <div className="text-[10px] text-muted">分钟K(批量)数据不可用</div>
                       </div>
+                    ) : workspaceMode && !wsMinuteAllowed ? (
+                      <div
+                        role="status"
+                        data-ux1c-minute-state="unavailable"
+                        className="flex h-full items-center justify-center px-3 text-center text-xs leading-5 text-muted"
+                      >
+                        {wsMinutePermit?.reason
+                          ? UX1C_UNAVAILABLE_REASON_MESSAGES_ZH[wsMinutePermit.reason]
+                          : UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.minute_adjustment_unsupported}
+                      </div>
+                    ) : (
+                      <>
+                        {minute.isLoading && <div className="py-2 text-xs text-muted">分时加载中…</div>}
+                        {!minute.isLoading && minuteRows.length === 0 && (
+                          <div className="flex h-full items-center justify-center text-xs text-muted">
+                            暂无分时数据
+                          </div>
+                        )}
+                        {minuteRows.length > 0 && (
+                          <EChartsIntraday
+                            key={`${selectedSymbol}:${effectiveMinuteDate ?? ''}`}
+                            data={minuteRows}
+                            height={620}
+                            prevClose={prevClose}
+                            date={effectiveMinuteDate ?? undefined}
+                            showLimitLines={false}
+                            showAvgLine={false}
+                            onPriceHover={setLinkedPrice}
+                          />
+                        )}
+                      </>
                     )}
-                    {minuteRows.length > 0 && (
-                      <EChartsIntraday
-                        key={`${selectedSymbol}:${selectedDate}`}
-                        data={minuteRows}
-                        height={620}
-                        prevClose={prevClose}
-                        date={selectedDate ?? undefined}
-                        showLimitLines={false}
-                        showAvgLine={false}
-                        onPriceHover={setLinkedPrice}
-                      />
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </main>
       </div>

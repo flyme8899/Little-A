@@ -5,6 +5,15 @@ import { klineDailyQueryOptions } from '@/lib/kline'
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import {
+  UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
+  extractUx1cHttpErrorDetail,
+  resolveUx1cConvergenceDailyGate,
+  truncateUx1cBypassRowsAtAsOf,
+  ux1cBypassHistoricalDailyRange,
+  ux1cBypassTodayCst,
+  type Ux1cChartConvergenceContext,
+} from '@/lib/ux1cBypassChartState'
+import {
   EChartsCandlestick,
   OVERLAY_INDICATORS,
   SUB_CHARTS,
@@ -51,6 +60,12 @@ interface Props {
   /** 加入自选日 (北京时间 YYYY-MM-DD); 有值时日K主图绘制「自选」竖虚线 */
   addedDate?: string | null
   onMarkerHover?: (markerId: string | null, point?: { x: number; y: number }) => void
+  /**
+   * UX-1C 模块 E 收敛上下文（可选；未传/ null = OFF 原样零回归）。
+   * 传入后日 K 统一走 klineDailyQueryOptions(..., chartState, pitContext)：四维 PIT 尾 queryKey、
+   * 历史 display_compat 安全回推 + 未来行截断、strict_pit/非法状态本地 fail-closed 0 HTTP。
+   */
+  ux1cContext?: Ux1cChartConvergenceContext | null
 }
 
 function isValidRow(r: any): boolean {
@@ -169,6 +184,7 @@ export function StockDailyKChart({
   extColumns,
   addedDate,
   onMarkerHover,
+  ux1cContext = null,
 }: Props) {
   const [activeIndicators, setActiveIndicators] = useState<string[]>(['vol'])
   const [showMarkers, setShowMarkers] = useState(true)
@@ -184,12 +200,56 @@ export function StockDailyKChart({
   const [volumeCompare, setVolumeCompare] = useState<VolumeCompareConfig>(() =>
     normalizeVolumeCompare(storage.stockVolumeCompare.get(DEFAULT_VOLUME_COMPARE)),
   )
-  const dateRange = externalDateRange ?? getDefaultRange()
+  const hasUx1cConvergence = ux1cContext !== null
+  const ux1cGate = hasUx1cConvergence
+    ? resolveUx1cConvergenceDailyGate(ux1cContext, symbol)
+    : null
+  const ux1cConverged = ux1cGate?.allowed === true
+    && ux1cContext?.chartState != null
+    && ux1cContext.pitContext != null
+  const baseDateRange = externalDateRange ?? getDefaultRange()
+  const convergedAsOf = ux1cConverged ? (ux1cContext?.chartState?.as_of ?? null) : null
+  // 历史 display_compat：优先用 resolver 回推区间；即便仅传 chartState 也按 as_of 安全回推（start<end）
+  const convergedRange = ux1cConverged
+    ? (ux1cContext?.dailyRange
+        ?? (convergedAsOf !== null
+          ? ux1cBypassHistoricalDailyRange(convergedAsOf, ux1cBypassTodayCst())
+          : null))
+    : null
+  const dateRange = convergedRange ?? baseDateRange
 
   // 查询配置统一来自 klineDailyQueryOptions, 与 StockPanel 信息条/邻近预取共享同一 cache key (只发一次请求)
-  const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol })
+  const klineOptions = ux1cConverged
+    ? klineDailyQueryOptions(
+        symbol,
+        dateRange,
+        extColumns,
+        ux1cContext!.chartState!,
+        ux1cContext!.pitContext!,
+      )
+    : hasUx1cConvergence
+      ? {
+          queryKey: ['ux1c-bypass-inactive', 'stock-daily-k', symbol] as const,
+          queryFn: async (): Promise<any> => ({ rows: [] as KlineRow[] }),
+          placeholderData: () => undefined,
+        }
+      : klineDailyQueryOptions(symbol, dateRange, extColumns)
+  const kline = useQuery({
+    ...klineOptions,
+    enabled: !!symbol && (!hasUx1cConvergence || ux1cConverged),
+  })
 
-  const rows = useMemo(() => toOHLC(kline.data?.rows ?? []), [kline.data?.rows])
+  const rawRows = kline.data?.rows
+  const ux1cTruncateAfter = ux1cConverged
+    ? (ux1cContext?.truncateAfter ?? convergedAsOf)
+    : null
+  const filteredRows = useMemo(() => {
+    const base = (rawRows ?? []) as KlineRow[]
+    return ux1cTruncateAfter !== null
+      ? truncateUx1cBypassRowsAtAsOf(base, ux1cTruncateAfter)
+      : base
+  }, [rawRows, ux1cTruncateAfter])
+  const rows = useMemo(() => toOHLC(filteredRows), [filteredRows])
   const latestDate = rows.length > 0 ? rows[rows.length - 1].date : null
   const chipDate = hoveredDate ?? latestDate
   const chipQuery = useQuery({
@@ -217,7 +277,11 @@ export function StockDailyKChart({
     }
   }, [chipStripWidth, chipView, showChip])
   const stockInfo = kline.data?.stock_info
-  const limitMarkers = useMemo(() => buildLimitUpMarkers(kline.data?.rows ?? []), [kline.data?.rows])
+  const limitMarkers = useMemo(() => buildLimitUpMarkers(filteredRows), [filteredRows])
+  // [R2 P3-2] ON 态错误：原样展示后端中文 detail（无有效 detail 回退通用文案）；OFF 原样零回归
+  const ux1cKlineError = hasUx1cConvergence && kline.isError
+    ? extractUx1cHttpErrorDetail(kline.error)
+    : null
   const patternMarkers = useMemo(
     () => selectPatternMarkers(kline.data?.candle_markers, rows),
     [kline.data?.candle_markers, rows],
@@ -263,8 +327,34 @@ export function StockDailyKChart({
 
   if (!symbol) return null
 
+  if (hasUx1cConvergence && !ux1cConverged) {
+    return (
+      <div
+        className={className}
+        style={{ minHeight: chartHeight }}
+        data-ux1c-bypass="stock-daily-k"
+        data-ux1c-bypass-state={ux1cContext.state}
+      >
+        <div
+          role="alert"
+          data-ux1c-chart-state={ux1cContext.state}
+          data-ux1c-chart-state-reason={ux1cGate?.reason ?? ''}
+          className="rounded-card border border-danger/40 bg-danger/10 px-3 py-2 text-xs leading-5 text-danger"
+        >
+          {ux1cGate?.messageZh
+            ?? `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}收敛上下文无效，未发出任何 K 线 HTTP 请求。`}
+        </div>
+      </div>
+    )
+  }
+
   return (
-    <div className={className} style={{ minHeight: chartHeight }}>
+    <div
+      className={className}
+      style={{ minHeight: chartHeight }}
+      data-ux1c-bypass={hasUx1cConvergence ? 'stock-daily-k' : undefined}
+      data-ux1c-bypass-state={hasUx1cConvergence ? ux1cContext.state : undefined}
+    >
       {showIndicatorControls && rows.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 px-1 pb-0.5">
           {SUB_CHARTS.map(ind => (
@@ -362,8 +452,19 @@ export function StockDailyKChart({
         </div>
       )}
       {kline.isLoading && <div className="text-sm text-muted py-4">加载中…</div>}
-      {kline.isError && <div className="text-sm text-danger py-2">日K加载失败</div>}
-      {!kline.isLoading && !kline.isError && (kline.data?.rows?.length ?? 0) > 0 && rows.length === 0 && (
+      {kline.isError && (ux1cKlineError !== null ? (
+        <div
+          role="alert"
+          data-ux1c-kline-error="stock-daily-k"
+          data-ux1c-error-status={ux1cKlineError.status != null ? String(ux1cKlineError.status) : ''}
+          className="text-sm text-danger py-2"
+        >
+          {ux1cKlineError.detail ?? '日K加载失败'}
+        </div>
+      ) : (
+        <div className="text-sm text-danger py-2">日K加载失败</div>
+      ))}
+      {!kline.isLoading && !kline.isError && filteredRows.length > 0 && rows.length === 0 && (
         <div className="text-sm text-danger py-2">数据格式异常，请刷新页面</div>
       )}
       {rows.length > 0 && (

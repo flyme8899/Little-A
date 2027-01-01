@@ -3,6 +3,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
+import { QK } from '@/lib/queryKeys'
+import { buildKlinePitQueryTail } from '@/api/kline'
+import {
+  UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
+  extractUx1cHttpErrorDetail,
+  resolveUx1cConvergenceMinuteGate,
+  type Ux1cChartConvergenceContext,
+} from '@/lib/ux1cBypassChartState'
 import { EChartsIntraday } from '@/components/EChartsIntraday'
 import type { DailySummary } from '@/lib/intraday-chart'
 import { intradayTradeMarks, preferBarTMarks, type IntradayTradeMark } from '@/lib/trade-marks'
@@ -24,6 +32,12 @@ interface Props {
   /** 日K买卖点里的策略、模拟成交和做T。分时响应里的做T会盖过同日缓存。 */
   tradeMarks?: IntradayTradeMark[]
   showT?: boolean
+  /**
+   * UX-1C 模块 E 分钟收敛上下文（可选；未传/ null = OFF 原样零回归）。
+   * ON 态进入必须经 isUx1cMinuteRequestPermitted + chartState 合法性校验：
+   * 不允许时本地 fail-closed（中文原因 + 0 发分钟 HTTP）；允许时把 chartState 维度 + 四维 PIT 尾接入 queryKey。
+   */
+  ux1cContext?: Ux1cChartConvergenceContext | null
 }
 
 export function StockIntradayChart({
@@ -41,16 +55,40 @@ export function StockIntradayChart({
   vwapBand,
   tradeMarks,
   showT = false,
+  ux1cContext = null,
 }: Props) {
   const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
-
+  const hasUx1cConvergence = ux1cContext !== null
+  const ux1cGate = hasUx1cConvergence
+    ? resolveUx1cConvergenceMinuteGate(ux1cContext, symbol)
+    : null
+  const ux1cConverged = ux1cGate?.allowed === true
+    && ux1cContext?.chartState != null
+    && ux1cContext.pitContext != null
+  const live = refetchIntervalMs != null
+  // 轮询上下文 (个股详情) 传 live: 当日盘中后端直接实时拉取最新K,
+  // 避免读到分钟增量落盘的上一轮本地分区; 历史日期后端自行忽略 live。
+  const minuteOptions: { queryKey: readonly unknown[]; queryFn: () => Promise<any> } = ux1cConverged
+    ? {
+        queryKey: [
+          ...QK.klineMinute(symbol, date ?? '', ux1cContext!.chartState),
+          ...buildKlinePitQueryTail(ux1cContext!.pitContext),
+        ] as const,
+        queryFn: (): Promise<any> => api.klineMinute(symbol, date ?? undefined, live),
+      }
+    : hasUx1cConvergence
+      ? {
+          queryKey: ['ux1c-bypass-inactive', 'stock-intraday', symbol] as const,
+          queryFn: async (): Promise<any> => ({ rows: [] as MinuteKlineRow[], symbol, date: null }),
+        }
+      : klineMinuteQueryOptions(symbol, date ?? undefined, live)
   const minute = useQuery({
-    // 轮询上下文 (个股详情) 传 live: 当日盘中后端直接实时拉取最新K,
-    // 避免读到分钟增量落盘的上一轮本地分区; 历史日期后端自行忽略 live。
-    ...klineMinuteQueryOptions(symbol, date ?? undefined, refetchIntervalMs != null),
-    enabled: !!symbol && !!date,
-    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+    ...minuteOptions,
+    enabled: !!symbol && !!date && (!hasUx1cConvergence || ux1cConverged),
+    refetchInterval: hasUx1cConvergence && !ux1cConverged
+      ? false
+      : minuteRefetchInterval(refetchIntervalMs),
   })
 
   const fetchMinute = useMutation({
@@ -64,6 +102,10 @@ export function StockIntradayChart({
   })
 
   const minuteRows: MinuteKlineRow[] = useMemo(() => minute.data?.rows ?? [], [minute.data?.rows])
+  // [R2 P3-2] ON 态分钟 422：不降级重发，原样展示后端中文 detail（无有效 detail 回退通用文案）；OFF 原样
+  const ux1cMinuteError = hasUx1cConvergence && minute.isError
+    ? extractUx1cHttpErrorDetail(minute.error)
+    : null
   const drawnMarks = useMemo(() => {
     const base = (tradeMarks ?? []).filter(mark => !date || mark.date === date)
     if (!showT) return base.filter(mark => mark.source !== 't')
@@ -90,10 +132,46 @@ export function StockIntradayChart({
 
   if (!symbol || !date) return null
 
+  if (hasUx1cConvergence && !ux1cConverged) {
+    return (
+      <div
+        className={className}
+        style={{ height, flexShrink: 0 }}
+        data-ux1c-bypass="stock-intraday"
+        data-ux1c-bypass-state={ux1cContext.state}
+      >
+        <div
+          role="alert"
+          data-ux1c-chart-state={ux1cContext.state}
+          data-ux1c-chart-state-reason={ux1cGate?.reason ?? ''}
+          className="flex h-full items-center justify-center rounded-card border border-danger/40 bg-danger/10 px-3 text-xs leading-5 text-danger"
+        >
+          {ux1cGate?.messageZh
+            ?? `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}收敛上下文无效，未发出任何分钟 HTTP 请求。`}
+        </div>
+      </div>
+    )
+  }
+
   return (
-    <div className={className} style={{ height, flexShrink: 0 }}>
-      {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
-      {!minute.isLoading && minuteRows.length === 0 && (
+    <div
+      className={className}
+      style={{ height, flexShrink: 0 }}
+      data-ux1c-bypass={hasUx1cConvergence ? 'stock-intraday' : undefined}
+      data-ux1c-bypass-state={hasUx1cConvergence ? ux1cContext.state : undefined}
+    >
+      {ux1cMinuteError !== null && (
+        <div
+          role="alert"
+          data-ux1c-kline-error="stock-intraday"
+          data-ux1c-error-status={ux1cMinuteError.status != null ? String(ux1cMinuteError.status) : ''}
+          className="flex h-full items-center justify-center rounded-card border border-danger/40 bg-danger/10 px-3 text-xs leading-5 text-danger"
+        >
+          {ux1cMinuteError.detail ?? '分时数据加载失败'}
+        </div>
+      )}
+      {ux1cMinuteError === null && minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
+      {ux1cMinuteError === null && !minute.isLoading && minuteRows.length === 0 && (
         <>
           {fetchMinute.isPending ? (
             <div className="flex items-center justify-center h-full gap-2 text-xs text-accent">
@@ -145,7 +223,7 @@ export function StockIntradayChart({
           )}
         </>
       )}
-      {minuteRows.length > 0 && (
+      {ux1cMinuteError === null && minuteRows.length > 0 && (
         <EChartsIntraday
           data={minuteRows}
           height={height}
