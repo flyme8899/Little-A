@@ -25,19 +25,15 @@ import math
 import os
 import threading
 import time
-from datetime import date, datetime, time as dt_time
-
-from app.market_time import cn_now, cn_today
+from datetime import date, datetime
+from datetime import time as dt_time
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 
 import polars as pl
 
-from app.tickflow.capabilities import Cap
-from app.tickflow.rate_limits import (
-    apply_safety_rpm,
-    chunked,
-    resolve_limit,
-    sleep_between_batches,
-)
+from app.market_time import CN_TZ, cn_now, cn_today
 from app.services.sealed_state import (
     DEFAULT_MAX_SEALED_AGE_SECONDS,
     SEALED_MODE_NOON_FROZEN,
@@ -46,8 +42,120 @@ from app.services.sealed_state import (
     SEALED_MODE_RESTORED_SNAPSHOT,
     classify_sealed_entry,
 )
+from app.tickflow.capabilities import Cap
+from app.tickflow.rate_limits import (
+    apply_safety_rpm,
+    chunked,
+    resolve_limit,
+    sleep_between_batches,
+)
 
 logger = logging.getLogger(__name__)
+
+
+# 跨日/无效盘口时间过滤口径参考（MIT License）:
+# Copyright (c) 2026 tick-stock-panel contributors (shy3130/tick-stock-panel)
+# 来源: v0.5.5 (commit 62dd454cf23f0ca7fbff6c6b45d5a7912092af70)
+#       backend/app/services/depth_service.py 与 backend/tests/test_depth_trade_date.py
+# 结合本仓 PR #319 M-Alert 封单状态/生命周期契约适配，仅使用纯 MIT backend/ 参考。
+
+
+def _finite_positive(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def _depth_volume(value: Any) -> int | float | None:
+    """有效盘口量(手): 空档占位/布尔/负值/NaN/inf 为 None; 真 0 与小数精度保留。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    return int(num) if num.is_integer() else num
+
+
+def _safe_epoch_seconds(value: Any) -> float | None:
+    """可安全转换为 datetime 的正 epoch 秒; 极端越界/非有限值返回 None。"""
+    num = _finite_positive(value)
+    if num is None:
+        return None
+    try:
+        datetime.fromtimestamp(num, CN_TZ)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return num
+
+
+def _on_trade_date(seconds: Any, day: date | None) -> bool:
+    if day is None:
+        return False
+    num = _safe_epoch_seconds(seconds)
+    if num is None:
+        return False
+    try:
+        return datetime.fromtimestamp(num, CN_TZ).date() == day
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def _book_time(book: Any, day: date | None, received: float) -> float | None:
+    """仅当来源时间证据与目标交易日（北京时间）一致时返回 epoch 秒，否则 None。"""
+    if not isinstance(book, dict):
+        return None
+    if "timestamp" not in book and "datetime" not in book:
+        # 无时钟旧源只允许描述实际拉取当日（enriched 须同为当日）
+        return received if _on_trade_date(received, day) else None
+    stamp = book.get("timestamp")
+    clock = book.get("datetime")
+    try:
+        local_seconds = None
+        if clock is not None:
+            dt = clock if isinstance(clock, datetime) else datetime.fromisoformat(clock)
+            dt = dt.astimezone(CN_TZ) if dt.tzinfo else dt.replace(tzinfo=CN_TZ)
+            if dt.date() != day:
+                return None
+            local_seconds = dt.timestamp()
+        if stamp is None:
+            return local_seconds
+        if isinstance(stamp, bool):
+            return None
+        seconds = float(stamp) / 1000.0
+        return seconds if math.isfinite(seconds) and _on_trade_date(seconds, day) else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+@lru_cache(maxsize=4)
+def _read_checked_partition(
+    path: Path, day: date, version: tuple[int, ...]
+) -> dict[str, dict]:
+    """读取并按北京时间交易日过滤分区行; version 由文件 mtime_ns/size 组成，替换文件自动失效。"""
+    cache: dict[str, dict] = {}
+    for row in pl.read_parquet(path, glob=False).to_dicts():
+        sym = row.get("symbol")
+        fetched = row.get("fetched_at")
+        if not sym or not _on_trade_date(fetched, day):
+            continue
+        sealed_up = row.get("sealed_up")
+        sealed_down = row.get("sealed_down")
+        cache[sym] = {
+            "sealed_up": sealed_up if isinstance(sealed_up, bool) else None,
+            "sealed_down": sealed_down if isinstance(sealed_down, bool) else None,
+            "ask1_vol": _depth_volume(row.get("ask1_vol")),
+            "bid1_vol": _depth_volume(row.get("bid1_vol")),
+            "status": row.get("status"),
+            "fetched_ts": fetched,
+        }
+    return cache
 
 
 # 套餐 → (轮询间隔下限s, 上限s)
@@ -125,39 +233,35 @@ class DepthService:
         except Exception as e:  # noqa: BLE001
             logger.warning("depth sealed 启动补跑失败: %s", e)
 
-    def _restore_from_parquet(self, d: date) -> None:
-        """从 parquet 恢复内存缓存(服务重启后)。"""
+    def _persisted_cache(self, d: date) -> dict[str, dict]:
+        """读取已按交易日过滤的当日 parquet 缓存(文件未变时双向查询共用一次读取)。"""
         if not self._repo:
-            return
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return
+            return {}
+        path = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
         try:
-            df = pl.read_parquet(out)
-            cache: dict[str, dict] = {}
-            for row in df.to_dicts():
-                sym = row.get("symbol")
-                if not sym:
-                    continue
-                cache[sym] = {
-                    "sealed_up": row.get("sealed_up"),
-                    "sealed_down": row.get("sealed_down"),
-                    "ask1_vol": row.get("ask1_vol"),
-                    "bid1_vol": row.get("bid1_vol"),
-                    "status": row.get("status"),
-                    "fetched_ts": row.get("fetched_at"),
-                    "source_ts": row.get("fetched_at"),
-                }
-            with self._lock:
-                self._sealed_cache = cache
-                self._sealed_ready = True
-                self._sealed_date = d
-                self._persisted_date = d
-                self._sealed_mode = SEALED_MODE_RESTORED_SNAPSHOT
-                self._sealed_fetched_ts = 0.0
-            logger.info("depth sealed: 从 parquet 恢复 %d 只 (日期=%s)", len(cache), d)
+            st = path.stat()
+        except OSError:
+            return {}
+        try:
+            version = (st.st_mtime_ns, st.st_size)
+            return _read_checked_partition(path, d, version)
         except Exception as e:  # noqa: BLE001
-            logger.warning("depth sealed 从 parquet 恢复失败: %s", e)
+            logger.warning("depth5 parquet 读取失败: %s", e)
+            return {}
+
+    def _restore_from_parquet(self, d: date) -> None:
+        """从 parquet 恢复内存缓存(服务重启后, 跳过跨日/无效时间戳行)。"""
+        cache = self._persisted_cache(d)
+        if not cache:
+            return
+        with self._lock:
+            self._sealed_cache = dict(cache)
+            self._sealed_ready = True
+            self._sealed_date = d
+            self._persisted_date = d
+            self._sealed_mode = SEALED_MODE_RESTORED_SNAPSHOT
+            self._sealed_fetched_ts = 0.0
+        logger.info("depth sealed: 从 parquet 恢复 %d 只 (日期=%s)", len(cache), d)
 
     def start_polling(self) -> None:
         """启动盘中轮询线程(连板梯队监控开启 + 实时行情开启 + 有能力)。
@@ -207,9 +311,9 @@ class DepthService:
             return {"ok": False, "count": 0, "msg": "无五档盘口能力(需 Pro+)"}
         try:
             # 落盘刷新页面不丢；生命周期随当前北京时间自动区分实时/午休定格/盘后定版
-            self._fetch_and_seal(persist=True, mode=self._mode_for_now())
-            with self._lock:
-                count = len(self._sealed_cache)
+            count = self._fetch_and_seal(persist=True, mode=self._mode_for_now())
+            if not count:
+                return {"ok": False, "count": 0, "msg": "没有与目标交易日匹配的可用盘口"}
             return {"ok": True, "count": count, "msg": f"已修正 {count} 只"}
         except Exception as e:  # noqa: BLE001
             logger.warning("depth run_once 失败: %s", e)
@@ -224,23 +328,31 @@ class DepthService:
         persist: bool = False,
         ttl_seconds: float | None = None,
         mode: str = SEALED_MODE_REALTIME,
-    ) -> None:
-        """拉一次 depth.batch, 算 sealed, 更新内存缓存(可选落盘)。
+    ) -> int:
+        """拉一次 depth.batch, 按 enriched 交易日过滤有效盘口后算 sealed, 更新缓存(可选落盘)。
 
         persist=True: 盘后定版, 写 depth5 parquet
         persist=False: 盘中轮询, 只更新内存缓存
 
         网络拉取在 _fetch_lock 外执行 (SDK 批量最坏数秒, 全程持锁会让请求线程
         run_once/轮询/finalize 互相阻塞); 锁内只做 sealed 计算与缓存替换/落盘,
-        parquet 写串行化语义不变。
+        parquet 写串行化语义不变。返回本次有效入缓存的股票数。
         """
         prepared = self._fetch_depth_snapshot()
         if prepared is None:
-            return
+            return 0
         depth_data, syms_up, syms_down, enriched_date = prepared
+        if enriched_date is None:
+            return 0
+        received = time.time()
+        valid_depth = {
+            sym: book
+            for sym, book in depth_data.items()
+            if _book_time(book, enriched_date, received) is not None
+        }
         with self._fetch_lock:
-            self._seal_locked(
-                depth_data, syms_up, syms_down, enriched_date, persist,
+            return self._seal_locked(
+                valid_depth, syms_up, syms_down, enriched_date, persist,
                 ttl_seconds=ttl_seconds, mode=mode,
             )
 
@@ -251,7 +363,7 @@ class DepthService:
 
         # 只读 enriched 内存缓存(线程安全, 避免和 quote_service 写盘竞态)
         enriched, enriched_date = self._repo.get_enriched_latest()
-        if enriched.is_empty():
+        if enriched.is_empty() or enriched_date is None:
             return None
 
         # 筛涨跌停名单(用 fill_null 防止列缺失)
@@ -281,7 +393,7 @@ class DepthService:
     def _seal_locked(
         self, depth_data, syms_up, syms_down, enriched_date, persist,
         ttl_seconds: float | None = None, mode: str = SEALED_MODE_REALTIME,
-    ) -> None:
+    ) -> int:
         """_fetch_and_seal 的计算/缓存/落盘阶段, 须在持有 _fetch_lock 时调用。"""
         up_set = set(syms_up)
         down_set = set(syms_down)
@@ -300,23 +412,28 @@ class DepthService:
 
         new_cache: dict[str, dict] = {}
         for sym, d in depth_data.items():
-            ask_vols = d.get("ask_volumes") or []
-            bid_vols = d.get("bid_volumes") or []
-            ask1 = ask_vols[0] if ask_vols else None
-            bid1 = bid_vols[0] if bid_vols else None
-            # depth 返回的 timestamp(毫秒 epoch), 回退到当前 wall-clock
-            depth_ts = d.get("timestamp")
-            source_ts = None
-            if (
-                isinstance(depth_ts, (int, float))
-                and not isinstance(depth_ts, bool)
-                and math.isfinite(float(depth_ts))
-                and float(depth_ts) > 0
-            ):
-                source_ts = float(depth_ts) / 1000.0
-            fetched = source_ts if source_ts is not None else now_wall
-            ask1_ok = ask1 is not None and not isinstance(ask1, bool)
-            bid1_ok = bid1 is not None and not isinstance(bid1, bool)
+            if not isinstance(d, dict):
+                continue
+            book_t = _book_time(d, enriched_date, now_wall)
+            ask_vols = d.get("ask_volumes")
+            bid_vols = d.get("bid_volumes")
+            ask1 = _depth_volume(ask_vols[0]) if isinstance(ask_vols, (list, tuple)) and ask_vols else None
+            bid1 = _depth_volume(bid_vols[0]) if isinstance(bid_vols, (list, tuple)) and bid_vols else None
+            # depth 返回的 timestamp(毫秒 epoch); 越界/NaN/超大 int 一律安全置 None
+            depth_ts = _finite_positive(d.get("timestamp"))
+            source_ts = _safe_epoch_seconds(depth_ts / 1000.0) if depth_ts is not None else None
+            if source_ts is None and book_t is not None and "timestamp" not in d:
+                source_ts = _safe_epoch_seconds(book_t)  # 仅 datetime 时钟的有效来源证据
+            has_time_key = "timestamp" in d or "datetime" in d
+            if persist and book_t is None:
+                # 落盘前二次把关: 跨日/非法/无时钟跨日 enriched 盘口绝不写盘
+                continue
+            if has_time_key and source_ts is None:
+                # 显式给了时间键但时间戳非法/越界: 内存也不收 (仅保留无时钟与 M-Alert 跨日 stale 兼容)
+                continue
+            fetched = book_t if book_t is not None else now_wall
+            ask1_ok = ask1 is not None
+            bid1_ok = bid1 is not None
             sealed_up = (ask1 == 0) if sym in up_set and ask1_ok else None
             sealed_down = (bid1 == 0) if sym in down_set and bid1_ok else None
             entry = {
@@ -337,6 +454,11 @@ class DepthService:
             }
             new_cache[sym] = entry
 
+        if not new_cache:
+            # 全为跨日/无效盘口时保留已有有效快照, 不刷新拉取时间、不落盘、不推 SSE
+            logger.warning("depth sealed: 无匹配 %s 的有效盘口，保留已有快照", enriched_date)
+            return 0
+
         with self._lock:
             self._sealed_cache = new_cache
             self._sealed_ready = True
@@ -355,6 +477,7 @@ class DepthService:
 
         if persist and enriched_date:
             self._persist(enriched_date)
+        return len(new_cache)
 
     def _call_depth_batch(self, symbols: list[str]) -> dict:
         """按独立五档路由取数; 所有 provider 共用分片限速且失败不跨源回退。"""
@@ -373,7 +496,7 @@ class DepthService:
                     logger.warning("depth provider %s 未声明 depth5, 跳过本轮", provider_name)
                     return {}
                 provider = custom_sources.get_provider(provider_name)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning("depth provider %s 解析失败, 跳过本轮: %s", provider_name, e)
                 return {}
 
@@ -429,24 +552,30 @@ class DepthService:
 
         rows = []
         for sym, e in cache.items():
+            fetched_at = _safe_epoch_seconds(e.get("fetched_ts"))
+            if fetched_at is None or not _on_trade_date(fetched_at, today):
+                continue
             rows.append({
                 "symbol": sym,
                 "sealed_up": e.get("sealed_up"),
                 "sealed_down": e.get("sealed_down"),
-                "ask1_vol": e.get("ask1_vol"),
-                "bid1_vol": e.get("bid1_vol"),
+                "ask1_vol": _depth_volume(e.get("ask1_vol")),
+                "bid1_vol": _depth_volume(e.get("bid1_vol")),
                 "status": e.get("status"),
-                "fetched_at": e.get("fetched_ts"),
+                "fetched_at": fetched_at,
             })
+        if not rows:
+            return
         # 显式 schema: sealed_up/sealed_down 是 bool 与 None 混合, 不指定 schema
         # polars 会按首行推断类型, 后续遇到不一致 (bool vs null) 报
         # "could not append value: false of type: bool to the builder"。
+        # 量列用 Float64: 保留小数挂单量不截断, 缺失保持 null(与真实 0 区分)。
         df = pl.DataFrame(rows, schema={
             "symbol": pl.Utf8,
             "sealed_up": pl.Boolean,
             "sealed_down": pl.Boolean,
-            "ask1_vol": pl.Int64,
-            "bid1_vol": pl.Int64,
+            "ask1_vol": pl.Float64,
+            "bid1_vol": pl.Float64,
             "status": pl.Utf8,
             "fetched_at": pl.Float64,
         })
@@ -461,11 +590,8 @@ class DepthService:
         logger.info("depth sealed 落盘: %d 行 → %s", df.height, out)
 
     def _persisted_for_date(self, d: date) -> bool:
-        """检查某日 depth5 文件是否已存在。"""
-        if not self._repo:
-            return False
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        return out.exists()
+        """当日分区至少含一条当日有效行才算已定版(仅含跨日旧快照不算)。"""
+        return bool(self._persisted_cache(d))
 
     # ================================================================
     # 查询(供 limit_ladder API 用)
@@ -518,38 +644,26 @@ class DepthService:
                 if sealed_date != now_dt.date():
                     info["stale"] = True
                 else:
-                    source_ts = e.get("source_ts")
-                    source_ok = (
-                        isinstance(source_ts, (int, float))
-                        and not isinstance(source_ts, bool)
-                        and math.isfinite(float(source_ts))
-                        and float(source_ts) > 0
-                    )
-                    if not source_ok:
+                    source_val = _safe_epoch_seconds(e.get("source_ts"))
+                    if source_val is None:
                         # 缺有效来源时间证据: 降级为未确认，不得 confirmed
                         info["sealed"] = None
                     else:
-                        source_val = float(source_ts)
-                        source_dt = datetime.fromtimestamp(source_val, tz=now_dt.tzinfo)
-                        if (
-                            source_dt.date() != now_dt.date()
-                            or now_dt.timestamp() - source_val >= 600.0
-                        ):
+                        try:
+                            source_dt = datetime.fromtimestamp(source_val, tz=now_dt.tzinfo)
+                        except (TypeError, ValueError, OverflowError, OSError):
                             info["stale"] = True
+                        else:
+                            if (
+                                source_dt.date() != now_dt.date()
+                                or now_dt.timestamp() - source_val >= 600.0
+                            ):
+                                info["stale"] = True
             result[sym] = classify_sealed_entry(info)
         return result
 
     def _read_from_parquet(self, target_date: date, is_down: bool) -> dict:
-        if not self._repo:
-            return {}
-        out = self._repo.store.data_dir / "depth5" / f"date={target_date.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return {}
-        try:
-            df = pl.read_parquet(out)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("depth5 parquet 读取失败: %s", e)
-            return {}
+        cache = self._persisted_cache(target_date)
         sealed_key = "sealed_down" if is_down else "sealed_up"
         # 封单量: 涨停=买一量, 跌停=卖一量
         vol_key = "ask1_vol" if is_down else "bid1_vol"
@@ -560,13 +674,10 @@ class DepthService:
             if target_date >= today
             else SEALED_MODE_POST_CLOSE_FINALIZED
         )
-        for row in df.to_dicts():
-            sym = row.get("symbol")
-            if not sym:
-                continue
+        for sym, entry in cache.items():
             result[sym] = classify_sealed_entry({
-                "sealed": row.get(sealed_key),
-                "vol": row.get(vol_key),
+                "sealed": entry.get(sealed_key),
+                "vol": entry.get(vol_key),
                 "ready": True,
                 "age": None,  # 盘后定版, 无 age
                 "alertable": False,
