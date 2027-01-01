@@ -748,17 +748,14 @@ def test_fingerprint_uses_five_stat_fields_and_invalidates_on_atomic_replace(mak
 
 
 def test_lunch_break_boundary_not_false_stale(make_env):
-    """13:01 午后刚开盘, 上午尾根 11:30 不被判尾根滞后; 13:05 仍停在 11:30 的股被识别滞后。"""
+    """午休及午后刚开盘 (11:30..13:02) 尾根 11:30 不被误判滞后触发全量; 13:06 单股滞后只对 B 补拉。"""
     env = make_env("tickflow")
     am = [m for m in _session_grid(False) if m <= datetime(2026, 12, 4, 11, 30)]
     env.seed(_bars(POOL20, am), convention="bar_end")
-    # 基线设计保留午休后恢复首轮一次全量修复 (docstring: 幂等无害); 恢复完成后稳态增量不得误伤 11:30 尾根
-    env.run_at(13, 1)
-    assert env.svc.status()["last_mode"] == "full"
-    env.server.batch_calls.clear()
-    env.run_at(13, 2)
-    assert env.svc.status()["last_mode"] == "increment"
-    assert env.server.batch_calls == []
+    for h, m in ((11, 30), (11, 45), (12, 30), (12, 59), (13, 0), (13, 1), (13, 2)):
+        env.run_at(h, m)
+        assert env.svc.status()["last_mode"] == "increment"
+        assert env.server.batch_calls == []
     # 自 13:03 起连续每分钟运行, B 在增量中停报 (其他 19 只正常推进), 超 3 分钟余量后只对 B 定向补拉
     env.server.omit_in_universe = {B}
     for m in (3, 4, 5, 6):
@@ -827,3 +824,295 @@ def test_increment_empty_rounds_still_escalate_to_full_for_normal_partition(make
     assert env.svc.status()["last_mode"] is None  # 空轮未落盘
     env.run_at(10, 4)
     assert env.svc.status()["last_mode"] == "full"
+
+
+# ---------------------------------------------------------------------------
+# 77 送 Grok R1 前预检 5 项加固回归测试
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["tickflow", "custom"])
+@pytest.mark.parametrize(
+    ("h", "m", "s"),
+    [
+        (11, 30, 0), (11, 31, 20), (11, 45, 10), (12, 30, 0), (12, 59, 59),
+        (13, 0, 0), (13, 1, 15), (13, 2, 59),
+    ],
+    ids=["11:30", "11:31", "11:45", "12:30", "12:59", "13:00", "13:01", "13:02"],
+)
+def test_precheck_1a_lunch_window_all_1130_never_full_burst(make_env, kind, h, m, s):
+    """11:30..13:02 午休及刚开盘, 全员尾根 11:30: lagging_n==0, 保持 increment 且 0 burst。"""
+    env = make_env(kind)
+    am = [x for x in _session_grid(False) if x <= datetime(2026, 12, 4, 11, 30)]
+    env.seed(_bars(POOL20, am), convention="bar_end")
+    env.clock.set(h, m, s)
+    env.svc._run_round()
+    assert env.svc.status()["last_mode"] == "increment"
+    assert env.server.batch_calls == []
+    if env.custom is not None:
+        assert env.custom.batch_requests == []
+
+
+@pytest.mark.parametrize("kind", ["tickflow", "custom"])
+def test_precheck_1b_second_offset_wall_lag_over_3_but_fresh_cutoff_stays_increment(make_env, kind):
+    """10:05:30 墙钟差 3.5min > 3, 但尾根 10:02:00 未早于 _fresh_after()=10:02:00 → increment 0 burst。"""
+    env = make_env(kind)
+    bars = [x for x in _session_grid(False) if x <= datetime(2026, 12, 4, 10, 2)]
+    env.seed(_bars(POOL20, bars), convention="bar_end")
+    env.clock.set(10, 5, 30)
+    env.svc._run_round()
+    assert env.svc.status()["last_mode"] == "increment"
+    assert env.server.batch_calls == []
+    if env.custom is not None:
+        assert env.custom.batch_requests == []
+
+
+def test_precheck_2_concurrent_round_selects_mode_inside_lock_no_duplicate_full(make_env, monkeypatch):
+    """线程1持锁冷启动 full 写盘期间, 线程2并发 _run_round: 等锁释放后基于最新盘面选 increment 而非再 full。"""
+    env = make_env("tickflow", start_h=10, start_m=1)
+    entered_first_full = threading.Event()
+    release_first_full = threading.Event()
+    client_holder = env.server.client()
+    real_batch = client_holder.klines.intraday_batch
+    state = {"calls": 0}
+
+    def gated_batch(symbols, count=300, **kw):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            entered_first_full.set()
+            release_first_full.wait(timeout=10.0)
+        return real_batch(symbols, count=count, **kw)
+
+    client_holder.klines.intraday_batch = gated_batch
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client_holder)
+    errors: list[BaseException] = []
+
+    def run_bg():
+        try:
+            env.svc._run_round()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_bg)
+    t1.start()
+    assert entered_first_full.wait(timeout=5.0), "线程1未进入首个全量 burst"
+    t2 = threading.Thread(target=run_bg)
+    t2.start()
+    # 线程2在 _round_lock 外不得开始第二次 burst (选模式在锁内)
+    time.sleep(0.05)
+    assert state["calls"] == 1
+    release_first_full.set()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    # 全程只有 1 次全量 burst (线程1冷启动), 线程2拿到锁后读到新鲜分区选 increment (1 次 universe 请求)
+    assert state["calls"] == 1, f"并发重复触发全量 burst: {state['calls']} 次"
+    assert len(env.server.universe_calls) == 1
+    assert env.svc.status()["last_mode"] == "increment"
+    for s in POOL20:
+        assert max(env.times_of(s)) == datetime(2026, 12, 4, 10, 1)
+    df = env.read_df()
+    assert df.height == df.select(["symbol", "datetime"]).unique().height
+
+
+def test_precheck_3a_failed_batch_extra_req_zero_not_blacklisted_and_retries(make_env):
+    """整批异常 extra_req==0: 不误登记 _verified_missing/_verified_leading, 过 60s 节流后重试成功补齐。"""
+    env = make_env("custom")
+    b_cut = datetime(2026, 12, 4, 9, 40)
+    others = [s for s in POOL20 if s != B]
+    seed = pl.concat([
+        env.server.full_df(others, up_to=datetime(2026, 12, 4, 10, 1)),
+        env.server.full_df([B], up_to=b_cut),
+    ])
+    env.seed(seed, convention="bar_end")
+    env.server.omit_in_latest = {B}
+
+    real_batch = env.custom.get_intraday_batch
+    fail_switch = {"fail": True}
+    attempts: list[list[str]] = []
+
+    def flaky_batch(symbols):
+        attempts.append(list(symbols))
+        if fail_switch["fail"]:
+            raise RuntimeError("simulated batch HTTP 502")
+        return real_batch(symbols)
+
+    env.custom.get_intraday_batch = flaky_batch
+    env.run_at(10, 1)  # 首轮 B 09:40 滞后尝试定向补拉 → 异常被边界包装捕获返回 (空, 0)
+    assert attempts == [[B]]
+    assert B not in env.svc._verified_missing
+    assert B not in env.svc._verified_leading
+    assert max(env.times_of(B)) == b_cut
+    assert env.svc.status()["coverage_gaps"] > 0
+
+    env.clock.set(10, 1, 6)
+    env.svc._run_round()
+    assert attempts == [[B]]  # 6s 后仍被 60s 节流拦截
+    fail_switch["fail"] = False
+    env.run_at(10, 2)  # 10:02:00 距 10:01:00 恰好 60s
+    assert attempts == [[B], [B]]
+    env.assert_symbol_full_to(B, 10, 2)
+    assert env.svc.status()["coverage_gaps"] == 0
+
+
+def test_precheck_3b_partial_batch_omits_symbol_not_marked_verified_and_retries(make_env):
+    """多标的批量只回 C 漏回 B: B 不登记 _verified_leading/_verified_missing, 60s 后重试补齐 B。"""
+    env = make_env("custom")
+    grid_to_03 = [x for x in _session_grid(False) if x <= datetime(2026, 12, 4, 10, 3)]
+    others = [s for s in POOL20 if s not in (B, C)]
+    seed_bc = _bars([B, C], [x for x in grid_to_03 if x >= datetime(2026, 12, 4, 10, 0)])
+    seed = pl.concat([
+        _bars(others, grid_to_03),
+        seed_bc,
+    ])
+    env.seed(seed, convention="bar_end")
+    env.repo._symbols = [*POOL20, C]
+    env.server.symbols = [*POOL20, C]
+
+    omit_b = {"v": True}
+    real_batch = env.custom.get_intraday_batch
+
+    def partial_batch(symbols):
+        df = real_batch(symbols)
+        if omit_b["v"]:
+            return df.filter(pl.col("symbol") != B)
+        return df
+
+    env.custom.get_intraday_batch = partial_batch
+    env.clock.set(10, 4, 0)
+    env.svc._run_round()  # B/C 尾根 10:03 >= cutoff 10:01 且 lo=10:00>09:34 → 前段补拉目标 [B, C]
+    assert env.custom.batch_requests[0] == [B, C]
+    assert B not in env.svc._verified_leading
+    assert B not in env.svc._verified_missing
+    assert C in env.svc._verified_leading
+    assert min(env.times_of(B)) == datetime(2026, 12, 4, 10, 0)
+    assert max(env.times_of(B)) == datetime(2026, 12, 4, 10, 4)
+    assert env.svc.status()["coverage_gaps"] > 0
+
+    omit_b["v"] = False
+    env.run_at(10, 5)  # 距首轮 60s 节流窗口结束, B 重试补齐
+    assert len([call for call in env.custom.batch_requests if B in call]) == 2
+    assert min(env.times_of(B)) == datetime(2026, 12, 4, 9, 31)
+
+
+def test_precheck_3c_inc_symbols_clear_verified_missing_flag(make_env):
+    """曾被 _verified_missing 标记的标的一旦在增量 inc_symbols 出现, 立即解除该标记。"""
+    env = make_env("custom")
+    env.seed(_bars(POOL20, _hm_minutes((9, 31), (10, 5))), convention="bar_end")
+    env.svc._verified_missing.add(C)
+    env.server.symbols = [*POOL20, C]
+    env.run_at(10, 6)
+    assert C not in env.svc._verified_missing
+
+
+@pytest.mark.parametrize("hole_kind", ["tail_lag", "interior_hole"], ids=["tail_lag", "interior_hole"])
+def test_precheck_4_coverage_gaps_persist_during_throttle_and_clear_after_fix(make_env, hole_kind):
+    """补拉失败进入 60s 节流后, 第 2 轮 (6s 后) coverage_gaps 仍 >0; 内部洞同样可见; 补齐后归 0。"""
+    env = make_env("custom")
+    others = [s for s in POOL20 if s != B]
+    others_df = env.server.full_df(others, up_to=datetime(2026, 12, 4, 10, 6))
+    if hole_kind == "tail_lag":
+        b_df = env.server.full_df([B], up_to=datetime(2026, 12, 4, 9, 40))
+        env.server.omit_in_latest = {B}
+    else:
+        all_b = env.server.full_df([B], up_to=datetime(2026, 12, 4, 10, 6))
+        b_df = all_b.filter(
+            (pl.col("datetime") <= datetime(2026, 12, 4, 9, 45))
+            | (pl.col("datetime") >= datetime(2026, 12, 4, 9, 56))
+        )
+    env.seed(pl.concat([others_df, b_df]), convention="bar_end")
+
+    fail_flag = {"v": True}
+    real_batch = env.custom.get_intraday_batch
+
+    def controlled_batch(symbols):
+        if fail_flag["v"]:
+            raise RuntimeError("simulated batch outage")
+        return real_batch(symbols)
+
+    env.custom.get_intraday_batch = controlled_batch
+    env.run_at(10, 6)
+    assert env.svc.status()["coverage_gaps"] == 1, f"首轮未消除缺口未记录 ({hole_kind})"
+
+    env.clock.set(10, 6, 6)
+    env.svc._run_round()
+    assert env.svc.status()["last_mode"] == "increment"
+    assert env.svc.status()["coverage_gaps"] > 0, f"节流窗口误清零 coverage_gaps ({hole_kind})"
+
+    fail_flag["v"] = False
+    env.run_at(10, 7)  # 10:07:00 距首轮 60s, 节流解除后成功补齐
+    assert env.svc.status()["coverage_gaps"] == 0
+    if hole_kind == "interior_hole":
+        b_times = set(env.times_of(B))
+        assert [x for x in _hm_minutes((9, 31), (10, 7)) if x not in b_times] == []
+    else:
+        env.assert_symbol_full_to(B, 10, 7)
+
+
+def _seed_unknown_meta(env: _Env, *, meta_kind: str, global_stale: bool) -> None:
+    end_a = datetime(2026, 12, 4, 9, 40) if global_stale else datetime(2026, 12, 4, 10, 5)
+    seed = pl.concat([
+        env.server.full_df([A], up_to=end_a),
+        env.server.full_df([B], up_to=datetime(2026, 12, 4, 9, 40)),
+    ])
+    env.seed(seed)
+    meta = env.part_path().parent / "minute-convention.json"
+    if meta_kind == "declared_unknown":
+        minute_coverage.declare_bar_convention(env.part_path(), bar_convention="unknown")
+    else:
+        meta.write_bytes(b"{corrupt json")
+
+
+@pytest.mark.parametrize("meta_kind", ["declared_unknown", "corrupt_json"])
+@pytest.mark.parametrize("global_stale", [False, True], ids=["lag_fresh", "lag_stale"])
+def test_precheck_5_repair_only_custom_unknown_skips_full_batch(make_env, meta_kind, global_stale):
+    """repair_only 自定义源 (无 get_intraday_latest) 面对 unknown 分区: 0 次 custom_batch, 安全跳过。"""
+    env = make_env("custom")
+    assert env.custom is not None
+    env.custom.get_intraday_latest = None  # type: ignore[method-assign]
+    _seed_unknown_meta(env, meta_kind=meta_kind, global_stale=global_stale)
+    assert env.svc.repair_only() is True
+    assert env.svc._bar_convention_unknown() is True
+    env.svc._empty_rounds = 5
+
+    env.run_at(10, 6)
+    assert env.custom.batch_requests == [], f"repair_only 在 unknown 分区发起了批量拉取: {env.custom.batch_requests}"
+    assert env.server.batch_calls == []
+    assert env.svc.status()["last_requests"] == 0
+    assert "unknown" in str(env.svc.status()["last_error"])
+
+    (env.part_path().parent / "minute-convention.json").unlink(missing_ok=True)
+    env.run_at(10, 7)
+    assert env.custom.batch_requests
+
+
+def test_precheck_3d_missing_zero_row_symbol_extra_req_zero_not_added_verified_missing(make_env):
+    """本地 0 行缺失标的在 batch 异常 (extra_req==0) 时不入 _verified_missing, 60s 后能重试补齐。"""
+    env = make_env("custom")
+    # X 在 instruments 确认池, 但本地磁盘 0 行、增量也不返回 → 落入 missing_all 定向核实路径
+    env.seed(env.server.full_df(POOL20, up_to=datetime(2026, 12, 4, 10, 5)), convention="bar_end")
+    env.repo._symbols = [*POOL20, C]
+    env.server.omit_in_latest = {C}
+
+    attempts: list[list[str]] = []
+    fail_switch = {"v": True}
+    real_batch = env.custom.get_intraday_batch
+
+    def flaky_batch(symbols):
+        attempts.append(list(symbols))
+        if fail_switch["v"]:
+            raise RuntimeError("simulated outage for zero-row stock")
+        return real_batch(symbols)
+
+    env.custom.get_intraday_batch = flaky_batch
+    env.run_at(10, 6)
+    assert attempts == [[C]]  # 只对缺失股定向请求
+    assert C not in env.svc._verified_missing
+    assert env.times_of(C) == []  # 本轮失败未落盘任何行
+
+    fail_switch["v"] = False
+    env.run_at(10, 7)  # 距首轮 60s: 若被误拉黑则永不再重试, 此处应成功补齐
+    assert attempts == [[C], [C]]
+    assert len(env.times_of(C)) >= 30
+    assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)

@@ -379,8 +379,11 @@ class MinuteRefreshService:
 
     @staticmethod
     def _fresh_after() -> datetime:
-        """新鲜尾根截止时刻: now 整分钟 - 3 分钟, 跨午休 (13 点初) 扣掉午休 90 分钟。"""
+        """新鲜尾根截止时刻: now 整分钟 - 3 分钟; 午休 (11:30..13:00) 锚定 11:27, 跨午休扣 90 分钟。"""
         now = cn_now().replace(tzinfo=None, second=0, microsecond=0)
+        lunch_start = now.replace(hour=11, minute=30)
+        if lunch_start <= now < now.replace(hour=13, minute=0):
+            return lunch_start - timedelta(minutes=_REPAIR_LAG_MINUTES)
         cutoff = now - timedelta(minutes=_REPAIR_LAG_MINUTES)
         if now.hour == 13 and cutoff.hour == 12:
             cutoff -= timedelta(minutes=90)
@@ -495,12 +498,28 @@ class MinuteRefreshService:
         if lag is None:
             return "full"
         if lag > _REPAIR_LAG_MINUTES:
-            scope_n = len(self._confirmed_symbols or ()) or len(self._active_symbols)
+            latest = self._today_symbol_latest()
+            if not latest:
+                # 磁盘/内存无任何可交叉核实的活跃标的 (如外部注入 lag 而本地无行) → 全量修复兜底
+                return "full"
+            scope_n = len(self._confirmed_symbols or ()) or len(self._active_symbols) or len(latest)
             lagging_n = len(self._lagging_active_symbols() | self._coverage_gaps)
-            if lagging_n and scope_n and (1.0 - lagging_n / scope_n) >= _INCREMENT_MIN_COVERAGE:
+            # lagging_n == 0: 活跃标的按交易时间全部新鲜 (午休刚结束 / 秒级墙钟差超 3 分钟), 不打脉冲
+            if lagging_n == 0 or (scope_n and (1.0 - lagging_n / scope_n) >= _INCREMENT_MIN_COVERAGE):
                 return "increment"
             return "full"
         return "increment"
+
+    def _symbol_needs_catchup(self, s: str, lo: datetime, hi: datetime, n: int) -> bool:
+        """单只标的是否仍有覆盖缺口: 尾根滞后 / 内部断档 / 未经全日核实的前段缺口。"""
+        if hi < self._fresh_after():
+            return True
+        missing_inside = max(0, self._trading_minutes_between(lo, hi) - (n - 1))
+        if missing_inside > _GAP_TOLERANCE_BARS:
+            return True
+        lead_h, lead_m = _LEADING_FIRST_BAR_LATEST_HM
+        lead_cutoff = cn_now().replace(tzinfo=None, hour=lead_h, minute=lead_m, second=0, microsecond=0)
+        return lo > lead_cutoff and self._verified_leading.get(s) != lo
 
     def _catchup_targets_from_stats(
         self,
@@ -508,21 +527,10 @@ class MinuteRefreshService:
         inc_symbols: set[str],
     ) -> set[str]:
         """从逐只 (首根, 尾根, 去重根数) 推导需要全日定向补拉的标的集合。"""
-        cutoff = self._fresh_after()
-        lead_h, lead_m = _LEADING_FIRST_BAR_LATEST_HM
-        now_naive = cn_now().replace(tzinfo=None)
-        lead_cutoff = now_naive.replace(hour=lead_h, minute=lead_m, second=0, microsecond=0)
-        targets: set[str] = set()
-        for s, (lo, hi, n) in stats.items():
-            if hi < cutoff:
-                targets.add(s)
-                continue
-            missing_inside = max(0, self._trading_minutes_between(lo, hi) - (n - 1))
-            if missing_inside > _GAP_TOLERANCE_BARS:
-                targets.add(s)
-                continue
-            if lo > lead_cutoff and self._verified_leading.get(s) != lo:
-                targets.add(s)
+        targets: set[str] = {
+            s for s, (lo, hi, n) in stats.items()
+            if self._symbol_needs_catchup(s, lo, hi, n)
+        }
         # 本会话已活跃但当轮完全未报出且磁盘无当日行的标的, 一并定向补拉
         active_today = set(self._active_symbols) if self._active_day == cn_today() else set()
         targets.update((active_today - set(stats) - self._verified_missing) - inc_symbols)
@@ -583,24 +591,29 @@ class MinuteRefreshService:
             )
         stats = self._pair_stats(pairs)
         inc_symbols = set(today_df["symbol"].cast(pl.Utf8).unique().to_list()) if not today_df.is_empty() else set()
+        # 增量新出现的标的立即解除空集核实登记, 允许正常跟踪其前段/覆盖状态
+        self._verified_missing.difference_update(inc_symbols)
         targets = self._catchup_targets_from_stats(stats, inc_symbols)
         if not targets:
             return df, 0, set()
         extra_df, extra_req, attempted = self._fetch_symbol_catchup(targets, custom, provider_name)
-        self._verified_missing.update(attempted - set(stats))
         extra_today = (
             extra_df.filter(pl.col("datetime").dt.date() == day)
             if not extra_df.is_empty() and "datetime" in extra_df.columns
             else pl.DataFrame()
         )
+        extra_stats = self._pair_stats(extra_today)
+        # 仅在补拉请求实际发出且有请求计数时登记空集核实, 漏回或请求失败的股票不被误拉黑
+        if extra_req > 0:
+            self._verified_missing.update(attempted - set(stats) - set(extra_stats))
         if extra_today.is_empty():
             return df, extra_req, attempted
-        # 已做全日补拉核实: 以合并后的最早首根时间登记, 防同一真实晚开/停牌标的每轮重复补前段
-        pre_probe = self._pair_stats(pairs)
-        extra_stats = self._pair_stats(extra_today)
+        # 已做全日补拉核实: 仅对补拉实际返回了当日数据的股票以合并后首根时间登记
         for s in attempted:
+            if s not in extra_stats:
+                continue
             lo_candidates = [
-                x for x in (pre_probe.get(s, (None,))[0], extra_stats.get(s, (None,))[0])
+                x for x in (stats.get(s, (None,))[0], extra_stats.get(s, (None,))[0])
                 if x is not None
             ]
             if lo_candidates:
@@ -613,14 +626,26 @@ class MinuteRefreshService:
 
         t0 = time.perf_counter()
         custom, provider_name = self._resolve_custom()
-        self._restore_active_from_today()
-        self._restore_confirmed_scope()
-        mode = self._select_mode()
-        if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
-            # 无廉价增量端点的源: 增量轮退化为修复轮 (全天批量幂等覆盖, 数据不丢)
-            mode = "full"
-        mode_label = "增量" if mode == "increment" else "全天修复"
         with self._round_lock:
+            # 恢复/选模式/执行/状态更新全程在轮次锁内原子完成, 避免并发轮基于旧盘面重复全量
+            self._restore_active_from_today()
+            self._restore_confirmed_scope()
+            unknown_conv = self._bar_convention_unknown()
+            mode = self._select_mode()
+            if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
+                if unknown_conv:
+                    # PR #322 unknown 禁全量补拉: 无廉价增量端点的源安全跳过本轮, 绝不升级全市场 batch
+                    self._state.last_requests = 0
+                    self._state.last_symbols = 0
+                    self._state.last_error = "skipped repair-only custom round on unknown bar convention"
+                    logger.warning(
+                        "全量分钟[%s] 分区 bar_convention=unknown 且自定义源仅修复轮可用, 本轮安全跳过防全量补拉",
+                        cn_today(),
+                    )
+                    return
+                # 无廉价增量端点的源: 增量轮退化为修复轮 (全天批量幂等覆盖, 数据不丢)
+                mode = "full"
+            mode_label = "增量" if mode == "increment" else "全天修复"
             if mode == "increment":
                 # fetch 计时只覆盖网络取数; full 分支的 universe 维表读取不计入
                 fetch_started = time.perf_counter()
@@ -676,19 +701,19 @@ class MinuteRefreshService:
             self._record_active(df, day)
             if mode == "full":
                 self._confirmed_symbols = list(symbols)
+            # 写盘后基于最新磁盘逐只统计统一计算真实未消除缺口 (覆盖尾根滞后/内部洞/前段缺口):
+            # 节流窗口内未重试的标的缺口仍如实保留, 补齐后自动归零; unknown 口径保持不干预
+            if unknown_conv:
                 self._coverage_gaps = set()
-            elif attempted:
-                # 以真实落盘后分区尾根刷新未消除缺口集合 (供节流重试与状态观测)
-                post_latest = {
-                    s: hi for s, (_lo, hi, _n) in self._pair_stats(self._today_pair_frame()).items()
-                }
-                cutoff = self._fresh_after()
-                self._coverage_gaps = {
-                    s for s in attempted
-                    if s not in post_latest or post_latest[s] < cutoff
-                }
             else:
-                self._coverage_gaps = set()
+                post_stats = self._today_disk_stats()
+                self._coverage_gaps = {
+                    s for s, (lo, hi, n) in post_stats.items()
+                    if self._symbol_needs_catchup(s, lo, hi, n)
+                } | (
+                    {s for s in attempted if s not in post_stats and s not in self._verified_missing}
+                    if mode == "increment" else set()
+                )
 
         self._state.rounds += 1
         self._state.last_round_at = time.time()
