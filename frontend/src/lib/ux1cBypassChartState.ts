@@ -17,11 +17,13 @@ import {
   type ChartStateValidationError,
   type ChartStateV1,
 } from '@/lib/chartStateV1'
-import type { KlinePitRequestContext } from '@/api/kline'
+import { buildKlinePitQueryTail, type KlinePitRequestContext } from '@/api/kline'
 import {
   UX1C_UNAVAILABLE_REASON_MESSAGES_ZH,
   computeUx1cDailyDateRange,
+  isUx1cMinuteRequestPermitted,
   ux1cShiftMonthsBack,
+  type Ux1cChartUnavailableReason,
 } from '@/lib/ux1cChartWorkspace'
 
 /** chart_state_v1 固定 schema 版本（URL 参数本身不携带时由页面注入，保证 parseChartStateV1 严格校验） */
@@ -41,6 +43,10 @@ export type Ux1cBypassReasonCode =
   | 'invalid_chart_state'
   | 'strict_pit_daily_unsupported'
   | 'interval_not_supported'
+
+export type Ux1cConvergenceGateReason =
+  | Ux1cBypassReasonCode
+  | Ux1cChartUnavailableReason
 
 export type Ux1cBypassResolverState = 'ready' | 'invalid' | 'strict_pit_blocked' | 'interval_blocked'
 
@@ -71,6 +77,198 @@ export interface Ux1cBypassResolveInput {
   readonly search: string
   readonly symbol: string
   readonly todayCst: string
+}
+
+/**
+ * 组件级收敛上下文（Chart 组件 / StockPanel / StockPreviewDialog 透传用）：
+ * 为 `Ux1cBypassResolver` 的最小结构投影，调用方可直接无损传入完整 resolver。
+ * - `state === 'ready'` 且 `chartState` / `pitContext` 非空才允许发收敛查询；
+ * - 任一非 ready / 非法 / 口径不匹配一律由组件本地 fail-closed（0 发 K 线 HTTP）。
+ */
+export type Ux1cChartConvergenceContext = Pick<
+  Ux1cBypassResolver,
+  'state' | 'chartState' | 'pitContext' | 'dailyRange' | 'truncateAfter' | 'reason' | 'messageZh'
+>
+
+export interface Ux1cConvergenceGate {
+  readonly allowed: boolean
+  readonly reason: Ux1cConvergenceGateReason | null
+  readonly messageZh: string | null
+}
+
+const UX1C_CONVERGENCE_MISSING_STATE_MESSAGE_ZH =
+  'chart_state_v1 收敛状态缺失或非法，已本地拦截，未发出任何 K 线 HTTP 请求。'
+
+function blockedGate(
+  reason: Ux1cConvergenceGateReason | null,
+  messageZh: string | null,
+): Ux1cConvergenceGate {
+  return Object.freeze({
+    allowed: false,
+    reason: reason ?? 'invalid_chart_state',
+    messageZh: messageZh ?? UX1C_CONVERGENCE_MISSING_STATE_MESSAGE_ZH,
+  })
+}
+
+const ALLOWED_GATE: Ux1cConvergenceGate = Object.freeze({
+  allowed: true,
+  reason: null,
+  messageZh: null,
+})
+
+function invalidChartStateGate(errors: readonly ChartStateValidationError[]): Ux1cConvergenceGate {
+  const detail = errors.map(error => error.message).join('；')
+  return blockedGate(
+    'invalid_chart_state',
+    `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}${detail}`,
+  )
+}
+
+function isPitContextAlignedWithChartState(
+  chartState: ChartStateV1,
+  pitContext: KlinePitRequestContext,
+): boolean {
+  return (pitContext.as_of ?? null) === chartState.as_of
+    && (pitContext.share_asof_mode ?? null) === chartState.share_asof_mode
+    && (pitContext.adjustment ?? null) === chartState.adjustment
+    && (pitContext.source_snapshot_hash ?? null) === chartState.source_snapshot_hash
+}
+
+function validateConvergedState(
+  context: Ux1cChartConvergenceContext,
+  symbol: string,
+): { readonly ok: true; readonly chartState: ChartStateV1; readonly pitContext: KlinePitRequestContext }
+  | { readonly ok: false; readonly gate: Ux1cConvergenceGate } {
+  if (context.chartState === null || context.pitContext === null) {
+    return { ok: false, gate: blockedGate(context.reason ?? 'invalid_chart_state', context.messageZh) }
+  }
+  const parsed = parseChartStateV1(context.chartState)
+  if (!parsed.ok) {
+    return { ok: false, gate: invalidChartStateGate(parsed.errors) }
+  }
+  const chartState = parsed.value
+  if (chartState.symbol !== symbol) {
+    return {
+      ok: false,
+      gate: blockedGate(
+        'invalid_chart_state',
+        `chart_state_v1.symbol（${chartState.symbol}）与当前图表标的（${symbol}）不一致，`
+        + '已本地拦截，未发出任何 K 线 HTTP 请求。',
+      ),
+    }
+  }
+  if (!isPitContextAlignedWithChartState(chartState, context.pitContext)) {
+    return {
+      ok: false,
+      gate: blockedGate(
+        'invalid_chart_state',
+        'chart_state_v1 与 PIT 上下文四维口径不一致（as_of / share_asof_mode / adjustment / '
+        + 'source_snapshot_hash 任一不匹配），已本地拦截，未发出任何 K 线 HTTP 请求。',
+      ),
+    }
+  }
+  try {
+    buildKlinePitQueryTail(context.pitContext)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      ok: false,
+      gate: blockedGate(
+        'invalid_chart_state',
+        `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}PIT 上下文非法（${detail}）`,
+      ),
+    }
+  }
+  return { ok: true, chartState, pitContext: context.pitContext }
+}
+
+/**
+ * 组件级日 K 收敛闸门：
+ * - resolver 非 ready / chartState 或 pitContext 缺失 / parseChartStateV1 失败 / 标的不一致 /
+ *   chartState 与 PIT 上下文口径不一致 → 本地 fail-closed（0 发 K 线 HTTP，中文原因）；
+ * - 仅 ready 且全部校验通过才允许调用 klineDailyQueryOptions(..., chartState, pitContext)。
+ */
+export function resolveUx1cConvergenceDailyGate(
+  context: Ux1cChartConvergenceContext,
+  symbol: string,
+): Ux1cConvergenceGate {
+  if (context.state !== 'ready') {
+    return blockedGate(context.reason ?? 'invalid_chart_state', context.messageZh)
+  }
+  const validated = validateConvergedState(context, symbol)
+  return validated.ok ? ALLOWED_GATE : validated.gate
+}
+
+/**
+ * 组件级分钟收敛闸门（ON 态进入分钟图必须经 `isUx1cMinuteRequestPermitted`）：
+ * - chartState 缺失 / 非法 / 标的不一致 → fail-closed；
+ * - `adjustment !== 'none'` → minute_adjustment_unsupported（中文原因，0 发分钟 HTTP）；
+ * - `share_asof_mode === 'strict_pit'` → history_minute_unavailable（0 发分钟 HTTP）；
+ * - 历史 `as_of`（display_compat / 任一历史时点）→ history_minute_unavailable（0 发分钟 HTTP）；
+ * - resolver 非 ready / PIT 口径不一致 / 非法 PIT → fail-closed；
+ * - 仅全部通过才允许把 chartStateQueryDimension 接入分钟 queryKey。
+ */
+export function resolveUx1cConvergenceMinuteGate(
+  context: Ux1cChartConvergenceContext,
+  symbol: string,
+): Ux1cConvergenceGate {
+  if (context.chartState === null) {
+    return blockedGate(context.reason ?? 'invalid_chart_state', context.messageZh)
+  }
+  const parsed = parseChartStateV1(context.chartState)
+  if (!parsed.ok) {
+    return invalidChartStateGate(parsed.errors)
+  }
+  const chartState = parsed.value
+  if (chartState.symbol !== symbol) {
+    return blockedGate(
+      'invalid_chart_state',
+      `chart_state_v1.symbol（${chartState.symbol}）与当前分时标的（${symbol}）不一致，`
+      + '已本地拦截，未发出任何分钟 HTTP 请求。',
+    )
+  }
+  // 任务硬门：ON 态分钟请求必须经统一 isUx1cMinuteRequestPermitted 判定
+  const permitted = isUx1cMinuteRequestPermitted(
+    chartState.adjustment,
+    chartState.as_of,
+    chartState.share_asof_mode,
+  )
+  if (!permitted.permitted && permitted.reason !== null) {
+    return blockedGate(
+      permitted.reason,
+      UX1C_UNAVAILABLE_REASON_MESSAGES_ZH[permitted.reason],
+    )
+  }
+  // 历史时点（含 strict_pit 以外任何历史 as_of）分钟数据不可用：本地 fail-closed，绝不回退日 K
+  if (chartState.as_of !== null || (context.pitContext?.as_of ?? null) !== null) {
+    return blockedGate(
+      'history_minute_unavailable',
+      UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.history_minute_unavailable,
+    )
+  }
+  if (context.state !== 'ready') {
+    return blockedGate(context.reason ?? 'invalid_chart_state', context.messageZh)
+  }
+  if (context.pitContext === null) {
+    return blockedGate('invalid_chart_state', context.messageZh)
+  }
+  if (!isPitContextAlignedWithChartState(chartState, context.pitContext)) {
+    return blockedGate(
+      'invalid_chart_state',
+      'chart_state_v1 与 PIT 上下文四维口径不一致（as_of / share_asof_mode / adjustment / '
+      + 'source_snapshot_hash 任一不匹配），已本地拦截，未发出任何分钟 HTTP 请求。',
+    )
+  }
+  try {
+    buildKlinePitQueryTail(context.pitContext)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return blockedGate(
+      'invalid_chart_state',
+      `${UX1C_BYPASS_INVALID_MESSAGE_PREFIX}PIT 上下文非法（${detail}）`,
+    )
+  }
+  return ALLOWED_GATE
 }
 
 /** 上海时区「今天」（YYYY-MM-DD）：仅依赖传入时刻，便于测试注入固定时钟 */

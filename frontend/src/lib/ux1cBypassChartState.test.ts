@@ -6,6 +6,8 @@ import { UX1C_UNAVAILABLE_REASON_MESSAGES_ZH } from '@/lib/ux1cChartWorkspace'
 import {
   UX1C_BYPASS_INVALID_MESSAGE_PREFIX,
   UX1C_BYPASS_STRICT_PIT_MESSAGE_ZH,
+  resolveUx1cConvergenceDailyGate,
+  resolveUx1cConvergenceMinuteGate,
   resolveUx1cBypassChartState,
   truncateUx1cBypassRowsAtAsOf,
   ux1cBypassLiveDailyRange,
@@ -207,5 +209,90 @@ describe('PR-UX1C-bypass 纯函数：区间 / 客户端未来行截断 / 上海�
   it('ux1cBypassTodayCst：按 Asia/Shanghai 取日（跨 UTC 日界不提前/不拖后）', () => {
     expect(ux1cBypassTodayCst(new Date('2026-12-30T15:59:00.000Z'))).toBe('2026-12-30')
     expect(ux1cBypassTodayCst(new Date('2026-12-30T16:30:00.000Z'))).toBe('2026-12-31')
+  })
+})
+
+describe('组件级收敛闸门（StockDailyKChart / StockIntradayChart / StockPanel 共用）', () => {
+  it('日 K 闸门：ready + chartState/pitContext 对齐 → allowed；非 ready / 非法 / 标的不一致 / PIT 错配全部 fail-closed', () => {
+    const ready = resolve('?share_asof_mode=display_compat&adjustment=none')
+    expect(resolveUx1cConvergenceDailyGate(ready, SYMBOL)).toEqual({
+      allowed: true,
+      reason: null,
+      messageZh: null,
+    })
+
+    const strict = resolve('?as_of=2026-06-01&share_asof_mode=strict_pit&adjustment=none')
+    const strictGate = resolveUx1cConvergenceDailyGate(strict, SYMBOL)
+    expect(strictGate.allowed).toBe(false)
+    expect(strictGate.reason).toBe('strict_pit_daily_unsupported')
+    expect(strictGate.messageZh).toBe(UX1C_BYPASS_STRICT_PIT_MESSAGE_ZH)
+
+    const invalid = resolve('?adjustment=raw')
+    const invalidGate = resolveUx1cConvergenceDailyGate(invalid, SYMBOL)
+    expect(invalidGate.allowed).toBe(false)
+    expect(invalidGate.reason).toBe('invalid_chart_state')
+    expect(invalidGate.messageZh).toContain('adjustment 仅支持')
+
+    const wrongSymbol = resolveUx1cConvergenceDailyGate(ready, '000001.SH')
+    expect(wrongSymbol.allowed).toBe(false)
+    expect(wrongSymbol.messageZh).toContain('不一致')
+
+    const pitMismatch = resolveUx1cConvergenceDailyGate(
+      { ...ready, pitContext: { ...ready.pitContext!, adjustment: 'forward' } },
+      SYMBOL,
+    )
+    expect(pitMismatch.allowed).toBe(false)
+    expect(pitMismatch.messageZh).toContain('口径不一致')
+
+    const missing = resolveUx1cConvergenceDailyGate(
+      { ...ready, chartState: null, pitContext: null },
+      SYMBOL,
+    )
+    expect(missing.allowed).toBe(false)
+  })
+
+  it('分钟闸门：允许仅实时 display_compat + adjustment=none + 非历史 as_of；forward/strict_pit/历史 as_of 一律 0 HTTP', () => {
+    const liveOk = resolve('?share_asof_mode=display_compat&adjustment=none')
+    expect(resolveUx1cConvergenceMinuteGate(liveOk, SYMBOL)).toEqual({
+      allowed: true,
+      reason: null,
+      messageZh: null,
+    })
+    // share_asof_mode 缺省但 adjustment=none 的实时态同样允许
+    const liveNoMode = resolve('')
+    expect(resolveUx1cConvergenceMinuteGate(liveNoMode, SYMBOL).allowed).toBe(true)
+
+    const forward = resolve('?share_asof_mode=display_compat&adjustment=forward')
+    const forwardGate = resolveUx1cConvergenceMinuteGate(forward, SYMBOL)
+    expect(forwardGate.allowed).toBe(false)
+    expect(forwardGate.reason).toBe('minute_adjustment_unsupported')
+    expect(forwardGate.messageZh).toBe(UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.minute_adjustment_unsupported)
+
+    const strict = resolve('?as_of=2026-06-01&share_asof_mode=strict_pit&adjustment=none')
+    const strictGate = resolveUx1cConvergenceMinuteGate(strict, SYMBOL)
+    expect(strictGate.allowed).toBe(false)
+    expect(strictGate.reason).toBe('history_minute_unavailable')
+    expect(strictGate.messageZh).toBe(UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.history_minute_unavailable)
+
+    const history = resolve('?as_of=2026-06-01&share_asof_mode=display_compat&adjustment=none')
+    expect(history.state).toBe('ready')
+    const historyGate = resolveUx1cConvergenceMinuteGate(history, SYMBOL)
+    expect(historyGate.allowed).toBe(false)
+    expect(historyGate.reason).toBe('history_minute_unavailable')
+    expect(historyGate.messageZh).toContain('历史时点')
+
+    const invalid = resolve('?adjustment=raw')
+    expect(resolveUx1cConvergenceMinuteGate(invalid, SYMBOL).allowed).toBe(false)
+
+    const wrongSymbol = resolveUx1cConvergenceMinuteGate(liveOk, '000001.SH')
+    expect(wrongSymbol.allowed).toBe(false)
+    expect(wrongSymbol.messageZh).toContain('分时标的')
+
+    const pitMismatch = resolveUx1cConvergenceMinuteGate(
+      { ...liveOk, pitContext: { ...liveOk.pitContext!, source_snapshot_hash: 'snap-x' } },
+      SYMBOL,
+    )
+    expect(pitMismatch.allowed).toBe(false)
+    expect(pitMismatch.messageZh).toContain('口径不一致')
   })
 })

@@ -71,6 +71,14 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const [showPriceAlerts, setShowPriceAlerts] = useState(false)
   const { last: lastStock, remember: rememberStock } = useLastStock('stock-analysis')
+  // ON 态预览弹窗同样走真实收敛：为当前预览标的解析 chart_state_v1（纯内存、0 请求），
+  // strict_pit / 非法状态由弹窗内 StockPanel → 图表本地 fail-closed（0 发 K 线 HTTP）。
+  const previewResolver = useMemo(
+    () => workspaceSearch !== null && previewSymbol !== null
+      ? resolveUx1cBypassChartState({ search: workspaceSearch, symbol: previewSymbol, todayCst: ux1cBypassTodayCst() })
+      : null,
+    [workspaceSearch, previewSymbol],
+  )
 
   // 进入页面立即加载历史报告(供右侧常驻列表)。store 内部有 historyLoaded 去重, 重复调用安全。
   useEffect(() => { loadHistory() }, [])
@@ -136,11 +144,8 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
           {symbol && (
             <>
               <button
-                onClick={() => { if (!workspaceMode) setPreviewSymbol(symbol) }}
-                disabled={workspaceMode}
-                title={workspaceMode
-                  ? 'UX-1C 工作区 ON 态：旧个股详情弹窗（StockPanel 旧日K旁路）已在本页本地停用'
-                  : '查看个股日 K 详情'}
+                onClick={() => setPreviewSymbol(symbol)}
+                title="查看个股日 K 详情"
                 className="group flex items-center gap-2 text-sm rounded-md px-1.5 py-0.5 -mx-1.5 hover:bg-elevated transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <span className="text-foreground font-medium group-hover:text-sky-300 transition-colors">{name || symbol}</span>
@@ -194,15 +199,14 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
         />
       )}
 
-      {/* 个股日 K 详情对话框(点击名称/代码打开；ON 态本地停用旧旁路) */}
-      {workspaceMode ? null : (
-        <StockPreviewDialog
-          symbol={previewSymbol}
-          name={previewSymbol === symbol ? name : undefined}
-          triggerInfo={null}
-          onClose={() => setPreviewSymbol(null)}
-        />
-      )}
+      {/* 个股日 K 详情对话框(点击名称/代码打开；ON 态透传收敛上下文，strict_pit/非法状态由内部 fail-closed) */}
+      <StockPreviewDialog
+        symbol={previewSymbol}
+        name={previewSymbol === symbol ? name : undefined}
+        triggerInfo={null}
+        ux1cContext={workspaceMode ? previewResolver : null}
+        onClose={() => setPreviewSymbol(null)}
+      />
 
       {showPriceAlerts && symbol && (
         <PriceAlertDialog
@@ -310,7 +314,7 @@ function StockAnalysisBoardLive({ symbol, resolver }: { symbol: string; resolver
   } else if (rows.length === 0) {
     chart = <EmptyState icon={LineChart} title="暂无日 K 数据" hint="该标的尚未同步日 K,请先在数据页或自选页同步。" />
   } else {
-    chart = <StockAnalysisChart symbol={symbol} rows={rows} levels={levelsQ.data} workspaceOn={resolver !== null} />
+    chart = <StockAnalysisChart symbol={symbol} rows={rows} levels={levelsQ.data} resolver={resolver} />
   }
 
   return (
@@ -325,12 +329,12 @@ function StockAnalysisChart({
   symbol,
   rows,
   levels: levelsData,
-  workspaceOn,
+  resolver,
 }: {
   symbol: string
   rows: KlineRow[]
   levels?: StockLevels
-  workspaceOn: boolean
+  resolver: Ux1cBypassResolver | null
 }) {
   const levels = (levelsData?.levels ?? {}) as Record<LevelType, PriceLevel[]>
   const rangeStart = String(rows[0].date).slice(0, 10)
@@ -383,27 +387,17 @@ function StockAnalysisChart({
               {overlay.showT && (
                 <div className="mt-3 border-t border-border/40 pt-3">
                   <div className="mb-1 text-[10px] text-muted">做T提醒 · {rangeEnd}</div>
-                  {workspaceOn ? (
-                    <div
-                      role="status"
-                      data-ux1c-minute-state="subchart-disabled"
-                      className="rounded-card border border-border/60 bg-elevated/40 px-3 py-2 text-[11px] leading-5 text-muted"
-                    >
-                      UX-1C 工作区 ON 态：分钟子图仍走旧 klineMinuteQueryOptions 旁路（无法在本页透传
-                      chart_state_v1），已按 fail-closed 本地停用，未发出任何分钟 K HTTP 请求。
-                    </div>
-                  ) : (
-                    <StockIntradayChart
-                      symbol={symbol}
-                      date={rangeEnd}
-                      height={280}
-                      prevClose={prev?.close}
-                      vwapBand={overlay.vwapBand}
-                      priceLines={overlay.minutePriceLines}
-                      tradeMarks={overlay.minuteMarks}
-                      showT={overlay.showT}
-                    />
-                  )}
+                  <StockIntradayChart
+                    symbol={symbol}
+                    date={rangeEnd}
+                    height={280}
+                    prevClose={prev?.close}
+                    vwapBand={overlay.vwapBand}
+                    priceLines={overlay.minutePriceLines}
+                    tradeMarks={overlay.minuteMarks}
+                    showT={overlay.showT}
+                    ux1cContext={resolver}
+                  />
                 </div>
               )}
             </>

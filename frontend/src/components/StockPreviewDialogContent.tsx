@@ -25,6 +25,7 @@ import { storage } from '@/lib/storage'
 import { navItemKey, type NavItem } from '@/lib/listNav'
 import { useListNav } from '@/lib/useListNav'
 import { DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
+import type { Ux1cChartConvergenceContext } from '@/lib/ux1cBypassChartState'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 
 export interface Props {
@@ -43,6 +44,8 @@ export interface Props {
   navList?: NavItem[]
   /** 切股回调: 收到目标 symbol/name, 由调用方更新预览状态 */
   onNavigate?: (symbol: string, name?: string) => void
+  /** UX-1C 模块 E 收敛上下文（默认未传/OFF 原样；ON 态无损透传至 StockPanel 及其图表） */
+  ux1cContext?: Ux1cChartConvergenceContext | null
 }
 
 // ===== 板块标识（与 Screener 列表一致）=====
@@ -91,7 +94,15 @@ function fmtAbnormalCalcTime(asofSec: number): string {
 }
 
 
-export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
+export function StockPreviewDialogContent({
+  symbol,
+  name,
+  onClose,
+  triggerInfo,
+  navList: navListSource,
+  onNavigate,
+  ux1cContext = null,
+}: Props) {
   const [view, setView] = useState<PreviewView>('daily')
   const [intradayDays, setIntradayDays] = useState<number | null>(loadIntradayDays)
   const [dateRange, setDateRange] = useState(getDefaultRange)
@@ -564,6 +575,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   intradayDays={effectiveIntradayDays}
                   dailyKlineFlex="flex-[1.4]"
                   addedDate={addedDate}
+                  ux1cContext={ux1cContext}
                 />
               ) : (
                 <div className="flex flex-col gap-3">
@@ -574,28 +586,40 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   prefetchSymbols={prefetchSymbols}
                   intradayDays={effectiveIntradayDays}
                   addedDate={addedDate}
+                  ux1cContext={ux1cContext}
                 />
-                <TradeMarksOverlay
-                  symbol={symbol}
-                  start={dateRange.start}
-                  end={dateRange.end}
-                  intradayDate={dateRange.end}
-                  extraPriceLines={monitorPriceLines}
-                  refetchIntervalMs={intradayRefetchMs}
-                >
-                  {overlay => (
-                    <StockMultiDayIntradayChart
-                      symbol={symbol}
-                      days={effectiveIntradayDays}
-                      height={480}
-                      refetchIntervalMs={intradayRefetchMs}
-                      priceLines={overlay.minutePriceLines}
-                      tradeMarks={overlay.minuteMarks}
-                      showT={overlay.showT}
-                      onPriceDoubleClick={openPriceAlert}
-                    />
-                  )}
-                </TradeMarksOverlay>
+                {ux1cContext !== null ? (
+                  <div
+                    role="alert"
+                    data-ux1c-minute-state="multi-day-disabled"
+                    className="rounded-card border border-border/60 bg-elevated/40 px-3 py-2 text-[11px] leading-5 text-muted"
+                  >
+                    UX-1C 收敛态：多日分时走 kline-minute-range 旧旁路，无法按当前 chart_state_v1
+                    单日区间口径透传，已按 fail-closed 本地停用，未发出任何多日分钟 HTTP 请求。
+                  </div>
+                ) : (
+                  <TradeMarksOverlay
+                    symbol={symbol}
+                    start={dateRange.start}
+                    end={dateRange.end}
+                    intradayDate={dateRange.end}
+                    extraPriceLines={monitorPriceLines}
+                    refetchIntervalMs={intradayRefetchMs}
+                  >
+                    {overlay => (
+                      <StockMultiDayIntradayChart
+                        symbol={symbol}
+                        days={effectiveIntradayDays}
+                        height={480}
+                        refetchIntervalMs={intradayRefetchMs}
+                        priceLines={overlay.minutePriceLines}
+                        tradeMarks={overlay.minuteMarks}
+                        showT={overlay.showT}
+                        onPriceDoubleClick={openPriceAlert}
+                      />
+                    )}
+                  </TradeMarksOverlay>
+                )}
                 </div>
               )}
               </div>

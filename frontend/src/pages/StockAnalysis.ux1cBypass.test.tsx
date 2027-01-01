@@ -48,13 +48,37 @@ vi.mock('@/lib/stockAnalysisStore', () => ({
 
 vi.mock('@/components/financials/StockFinancialSearch', () => ({ StockFinancialSearch: () => null }))
 vi.mock('@/components/StockPreviewDialog', () => ({
-  StockPreviewDialog: ({ symbol }: { symbol?: string | null }) => (
-    symbol ? <div data-testid="mock-preview-dialog" data-symbol={symbol} /> : null
+  StockPreviewDialog: ({
+    symbol,
+    ux1cContext,
+  }: {
+    symbol?: string | null
+    ux1cContext?: { state?: string } | null
+  }) => (
+    symbol
+      ? (
+          <div
+            data-testid="mock-preview-dialog"
+            data-symbol={symbol}
+            data-ux1c-context={ux1cContext ? (ux1cContext.state ?? '') : ''}
+          />
+        )
+      : null
   ),
 }))
 vi.mock('@/components/StockIntradayChart', () => ({
-  StockIntradayChart: ({ date }: { date?: string | null }) => (
-    <div data-testid="mock-intraday-sub" data-date={date ?? ''} />
+  StockIntradayChart: ({
+    date,
+    ux1cContext,
+  }: {
+    date?: string | null
+    ux1cContext?: { state?: string } | null
+  }) => (
+    <div
+      data-testid="mock-intraday-sub"
+      data-date={date ?? ''}
+      data-ux1c-context={ux1cContext ? (ux1cContext.state ?? '') : ''}
+    />
   ),
 }))
 vi.mock('@/components/LastStockChip', () => ({ LastStockChip: () => null }))
@@ -512,34 +536,78 @@ describe('(e) ON 态 P2-2 SSE 逐字节深冻结隔离（真实 useQuoteStream �
   })
 })
 
-describe('(f) ON 态子组件旁路封堵：旧分钟子图 / 旧个股详情弹窗（fail-closed，仅 ON 态生效）', () => {
+describe('(f) ON 态子组件真实收敛接入：分钟子图 / 个股详情弹窗透传 resolver（OFF 原样）', () => {
   it('OFF 对照：showT=true 时旧分钟子图与旧详情弹窗照常可用（证明夹具非空转）', async () => {
     ui.showT = true
     await renderStockAnalysis('/stock-analysis')
     expect(host.querySelector('[data-testid="mock-intraday-sub"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday-sub"]')?.getAttribute('data-ux1c-context')).toBe('')
     const previewBtn = host.querySelector('button[title="查看个股日 K 详情"]') as HTMLButtonElement | null
     expect(previewBtn).not.toBeNull()
     await act(async () => { previewBtn!.click() })
     await settle(2)
     expect(host.querySelector('[data-testid="mock-preview-dialog"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="mock-preview-dialog"]')?.getAttribute('data-ux1c-context')).toBe('')
     expect(host.querySelector('[data-ux1c-minute-state]')).toBeNull()
   })
 
-  it('ON 态：不挂载旧分钟子图（中文停用说明），旧详情弹窗不渲染且按钮禁用，0 隐藏旁路请求', async () => {
+  it('ON 态 ready：分钟子图与详情弹窗均实时透传 resolver 收敛上下文（0 旧旁路停用占位）', async () => {
     ui.showT = true
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
-    expect(host.querySelector('[data-testid="mock-intraday-sub"]')).toBeNull()
-    const note = host.querySelector('[data-ux1c-minute-state="subchart-disabled"]')
-    expect(note).not.toBeNull()
-    expect(note!.textContent).toContain('fail-closed')
-    const previewBtn = host.querySelector('button[title*="UX-1C 工作区 ON 态"]') as HTMLButtonElement | null
+    const sub = host.querySelector('[data-testid="mock-intraday-sub"]')
+    expect(sub).not.toBeNull()
+    expect(sub?.getAttribute('data-ux1c-context')).toBe('ready')
+    expect(host.querySelector('[data-ux1c-minute-state="subchart-disabled"]')).toBeNull()
+
+    const previewBtn = host.querySelector('button[title="查看个股日 K 详情"]') as HTMLButtonElement | null
     expect(previewBtn).not.toBeNull()
-    expect(previewBtn!.disabled).toBe(true)
+    expect(previewBtn!.disabled).toBe(false)
     await act(async () => { previewBtn!.click() })
     await settle(2)
-    expect(host.querySelector('[data-testid="mock-preview-dialog"]')).toBeNull()
+    const dialog = host.querySelector('[data-testid="mock-preview-dialog"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog?.getAttribute('data-ux1c-context')).toBe('ready')
+    expect(net.calls.filter(path => path.startsWith('/api/kline/minute'))).toEqual([])
+  })
+
+  it('ON 态 strict_pit：页面与详情弹窗均只想本地拦截（0 发任何 K 线 HTTP），不静默降级', async () => {
+    ui.showT = true
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=strict_pit&adjustment=none',
+    )
+    expect(host.querySelector('[data-ux1c-chart-state="strict_pit_blocked"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday-sub"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+
+    const previewBtn = host.querySelector('button[title="查看个股日 K 详情"]') as HTMLButtonElement | null
+    expect(previewBtn).not.toBeNull()
+    expect(previewBtn!.disabled).toBe(false)
+    await act(async () => { previewBtn!.click() })
+    await settle(2)
+    expect(host.querySelector('[data-testid="mock-preview-dialog"]')?.getAttribute('data-ux1c-context'))
+      .toBe('strict_pit_blocked')
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+  })
+
+  it('ON 态非法 chart_state_v1：页面与详情弹窗均透传 invalid，0 发任何 K 线 HTTP', async () => {
+    ui.showT = true
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&adjustment=raw&as_of=2026-06-01&share_asof_mode=display_compat',
+    )
+    const alert = host.querySelector('[data-ux1c-chart-state="invalid"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toContain('adjustment 仅支持')
+    expect(host.querySelector('[data-testid="mock-intraday-sub"]')).toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+
+    const previewBtn = host.querySelector('button[title="查看个股日 K 详情"]') as HTMLButtonElement | null
+    await act(async () => { previewBtn!.click() })
+    await settle(2)
+    expect(host.querySelector('[data-testid="mock-preview-dialog"]')?.getAttribute('data-ux1c-context'))
+      .toBe('invalid')
     expect(net.calls.filter(path => path.startsWith('/api/kline/minute'))).toEqual([])
   })
 })
