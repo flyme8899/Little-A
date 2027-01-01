@@ -68,10 +68,14 @@ _PROXY_HEADERS = frozenset({
 })
 
 _FORBIDDEN_ROOT_HEADERS = frozenset({
-    "local_briefing_root",
     "local-briefing-root",
     "x-local-briefing-root",
-    "x-local-briefing_root",
+    "briefing-root",
+    "x-briefing-root",
+    "local-briefing-path",
+    "x-local-briefing-path",
+    "briefing-path",
+    "x-briefing-path",
     "root",
     "x-root",
     "path",
@@ -109,7 +113,7 @@ def _access_gate(request: Request) -> None:
 
 def _parse_query(request: Request, model_cls: type[_QT]) -> _QT:
     for raw_name in request.headers:
-        if raw_name.lower() in _FORBIDDEN_ROOT_HEADERS:
+        if raw_name.lower().replace("_", "-") in _FORBIDDEN_ROOT_HEADERS:
             raise HTTPException(status_code=422, detail="forbidden_config_override")
 
     keys = list(request.query_params.keys())

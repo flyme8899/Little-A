@@ -71,6 +71,7 @@ _STABLE_REASONS = frozenset({
 
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _FUNNEL_NAME_RE = re.compile(r"daily_funnel_([0-9]{8})\.json")
+_REDLIST_NAME_RE = re.compile(r"redlist_([0-9]{8})\.json")
 _SYMBOL_RE = re.compile(r"(?:(SH|SZ|BJ)\.?)?([0-9]{6})(?:\.(SH|SZ|BJ))?")
 _HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -391,7 +392,7 @@ def _checked_root_dir(root_str: str) -> Path:
         raise BridgeError(REASON_UNSAFE_PATH)
     abs_root = Path(os.path.abspath(root_str))
     for comp in _components_from_anchor(abs_root):
-        if comp == abs_root.anchor:
+        if str(comp) == abs_root.anchor:
             continue
         if _has_link_or_junction(comp):
             raise BridgeError(REASON_UNSAFE_PATH)
@@ -415,6 +416,8 @@ def read_regular_file_bytes(root_str: str, filename: str) -> tuple[bytes, Path]:
         raise BridgeError(REASON_UNSAFE_PATH)
     # 逐级拒绝符号链接与 junction（含 root 自身及父目录分量）
     for comp in _components_from_anchor(cand_abs):
+        if str(comp) == cand_abs.anchor:
+            continue
         if _has_link_or_junction(comp):
             raise BridgeError(REASON_UNSAFE_PATH)
     real_cand = Path(os.path.realpath(cand_abs))
@@ -632,7 +635,7 @@ def _project_comparison(v20: dict[str, Any], extra_roots: tuple[str, ...]) -> tu
     return gap_days, items
 
 
-def _project_etf(doc: dict[str, Any], v20: dict[str, Any] | None, digits: str, extra_roots: tuple[str, ...]) -> EtfQuote | None:
+def _project_etf(doc: dict[str, Any], digits: str, extra_roots: tuple[str, ...]) -> EtfQuote | None:
     # 优先 v2.0-A 顶层公开块 three_powers_radar.national_team_etf.etfs
     tpr = doc.get("three_powers_radar")
     nt = tpr.get("national_team_etf") if isinstance(tpr, dict) else None
@@ -734,11 +737,171 @@ def _read_optional_markdown(root_str: str, compact: str, extra_roots: tuple[str,
     for name in (f"daily_funnel_{compact}.md", f"daily_brief_{compact}.md"):
         try:
             raw, _ = read_regular_file_bytes(root_str, name)
-        except BridgeError:
-            continue
+        except BridgeError as exc:
+            # 仅文件确实缺失时可尝试回退名/None；symlink/junction/超限/非普通文件一律 fail-closed 上抛
+            if exc.reason_code == REASON_FILE_MISSING:
+                continue
+            raise
         text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         return sanitize_text(text, extra_roots, MAX_MARKDOWN_CHARS)
     return None
+
+
+def _project_daily_v22a_brief(
+    b: dict[str, Any],
+    target_str: str,
+    extra_roots: tuple[str, ...],
+) -> tuple[list[str], int | None, list[ComparisonItem], list[RiskItem], list[RiskItem], list[CandidateItem]]:
+    """纯 Pro-Lite v2.2-A（无 v20a 键）公开块白名单投影；严禁读取 watchlist_checkup 或私有字段。"""
+    if "source_as_of" in b and b.get("source_as_of") != target_str:
+        raise BridgeError(REASON_TRADE_DATE_MISMATCH)
+
+    tldr = b.get("tldr_5_lines")
+    if tldr is not None and not isinstance(tldr, list):
+        raise BridgeError(REASON_SCHEMA_INVALID)
+    summary_lines: list[str] = []
+    for item in (tldr or [])[:5]:
+        if not isinstance(item, dict):
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        txt = _opt_str(item.get("text"), extra_roots, 2_000)
+        if txt is not None:
+            summary_lines.append(txt)
+
+    gap_days = _opt_int(b.get("gap_days"))
+    prev_date = _opt_str(b.get("previous_trade_date"), extra_roots, 32)
+    mc = b.get("market_compare_8")
+    if mc is not None and not isinstance(mc, list):
+        raise BridgeError(REASON_SCHEMA_INVALID)
+    comp_items: list[ComparisonItem] = []
+    for row in (mc or [])[:MAX_ARRAY_LEN]:
+        if not isinstance(row, dict):
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        comp_items.append(ComparisonItem(
+            report_date=target_str,
+            previous_trade_date=prev_date,
+            gap_days=_opt_int(row.get("gap_days")) if row.get("gap_days") is not None else gap_days,
+            as_of=target_str,
+            metric_key=_opt_str(row.get("metric_key"), extra_roots, 128),
+            current_value=_opt_num(row.get("current")),
+            previous_value=_opt_num(row.get("previous")),
+            delta=_opt_num(row.get("delta")),
+            unit=_opt_str(row.get("unit"), extra_roots, 32),
+            comparison_status=_opt_str(row.get("comparison_status"), extra_roots, 32),
+            missing_reason=_opt_str(row.get("missing_reason"), extra_roots, 256),
+            source_ref=_opt_str(row.get("evidence_ref"), extra_roots, 512),
+        ))
+
+    # risk_red_list.high：优先逐条展开 announcement / anomaly 原文子块以双层独立保真
+    ar: list[RiskItem] = []
+    an: list[RiskItem] = []
+    rr = b.get("risk_red_list")
+    if rr is not None and not isinstance(rr, dict):
+        raise BridgeError(REASON_SCHEMA_INVALID)
+    high = (rr or {}).get("high")
+    if high is not None and not isinstance(high, list):
+        raise BridgeError(REASON_SCHEMA_INVALID)
+    for rec in (high or [])[:MAX_ARRAY_LEN]:
+        if not isinstance(rec, dict):
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        sym_s = _opt_str(rec.get("symbol"), extra_roots, 32)
+        name_s = _opt_str(rec.get("name"), extra_roots, 128)
+        ann = rec.get("announcement")
+        ano = rec.get("anomaly")
+        if (ann is not None and not isinstance(ann, list)) or (ano is not None and not isinstance(ano, list)):
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        emitted = False
+        for sub in (ann or [])[:MAX_ARRAY_LEN]:
+            if not isinstance(sub, dict):
+                raise BridgeError(REASON_SCHEMA_INVALID)
+            ar.append(RiskItem(
+                symbol=sym_s, name=name_s,
+                severity=_opt_str(sub.get("severity"), extra_roots, 32) or "high",
+                status="active",
+                trigger=sanitize_text(sub.get("raw_text"), extra_roots, 4_000) or "",
+                event_time=_opt_str(sub.get("event_time"), extra_roots, 64),
+                as_of=target_str,
+                evidence_ref=_opt_str(sub.get("evidence_ref"), extra_roots, 256),
+            ))
+            emitted = True
+        for sub in (ano or [])[:MAX_ARRAY_LEN]:
+            if not isinstance(sub, dict):
+                raise BridgeError(REASON_SCHEMA_INVALID)
+            an.append(RiskItem(
+                symbol=sym_s, name=name_s,
+                severity=_opt_str(sub.get("severity"), extra_roots, 32) or "high",
+                status="active",
+                trigger=sanitize_text(sub.get("raw_text"), extra_roots, 4_000) or "",
+                event_time=_opt_str(sub.get("event_time"), extra_roots, 64),
+                as_of=target_str,
+                evidence_ref=_opt_str(sub.get("evidence_ref"), extra_roots, 256),
+            ))
+            emitted = True
+        if not emitted:
+            # 无子层明细时按 risk_subitems/raw 或 risk_types 合成一条公开风险原文
+            parts: list[str] = []
+            subs = rec.get("risk_subitems")
+            if isinstance(subs, list):
+                for sub in subs[:64]:
+                    if isinstance(sub, dict) and isinstance(sub.get("raw_text"), str):
+                        parts.append(sub["raw_text"])
+            rtypes = rec.get("risk_types")
+            tag_s = "/".join(str(t) for t in rtypes[:8]) if isinstance(rtypes, list) else ""
+            trig = parts[0] if parts else tag_s
+            if trig:
+                item = RiskItem(
+                    symbol=sym_s, name=name_s, severity="high", status="active",
+                    trigger=sanitize_text(trig, extra_roots, 4_000) or "",
+                    event_time=None, as_of=target_str, evidence_ref=None,
+                )
+                if rec.get("risk_layer") == "anomaly_attribution":
+                    an.append(item)
+                else:
+                    ar.append(item)
+    ar = ar[:MAX_ARRAY_LEN]
+    an = an[:MAX_ARRAY_LEN]
+
+    # selected_dedup：固定公开三子池顺序投影，按规范 symbol 去重
+    sd = b.get("selected_dedup")
+    if sd is not None and not isinstance(sd, dict):
+        raise BridgeError(REASON_SCHEMA_INVALID)
+    cands: list[CandidateItem] = []
+    seen_syms: set[str] = set()
+    for key in ("breakout_and_lurk", "inst_resonance", "trend_pullback"):
+        rows = (sd or {}).get(key)
+        if rows is None:
+            continue
+        if not isinstance(rows, list) or len(rows) > MAX_ARRAY_LEN:
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        for rec in rows:
+            if len(cands) >= MAX_LIST_ITEMS:
+                break
+            if not isinstance(rec, dict):
+                raise BridgeError(REASON_SCHEMA_INVALID)
+            sym = normalize_symbol(str(rec.get("symbol") or rec.get("code") or ""))
+            if sym is None or sym in seen_syms:
+                continue
+            seen_syms.add(sym)
+            name_s = _opt_str(rec.get("name"), extra_roots, 128)
+            pool_s = _opt_str(rec.get("pool_tag") or rec.get("primary_tag"), extra_roots, 128)
+            tag_s = _opt_str(rec.get("primary_tag") or rec.get("pool_tag"), extra_roots, 64)
+            ev_raw = rec.get("evidence_refs")
+            ev_refs: list[str] = []
+            if isinstance(ev_raw, list):
+                for e in ev_raw[:256]:
+                    es = _opt_str(e, extra_roots, 256)
+                    if es:
+                        ev_refs.append(es)
+            cands.append(CandidateItem(
+                symbol=sym,
+                name=name_s,
+                pool=pool_s,
+                line1=f"{sym} {name_s or ''}｜{tag_s or ''}".rstrip("｜ "),
+                line2=_opt_str(rec.get("clean_status_text"), extra_roots, 256),
+                close=_opt_num(rec.get("close")),
+                pct_chg=_opt_num(rec.get("pct_chg")),
+                evidence_refs=ev_refs,
+            ))
+    return summary_lines, gap_days, comp_items, ar, an, cands
 
 
 def _unavailable_daily(checked_at: str, reason_code: str, target_date: str | None) -> DailyResponse:
@@ -773,12 +936,15 @@ def get_daily(root_str: str, raw_date: str | None, now: datetime | None = None) 
         if not isinstance(doc, dict):
             raise BridgeError(REASON_SCHEMA_INVALID)
         v20 = doc.get("v20a")
-        if not isinstance(v20, dict):
+        b = doc.get("v22a_brief")
+        has_v20 = isinstance(v20, dict)
+        has_b = isinstance(b, dict)
+        if not has_v20 and not has_b:
             raise BridgeError(REASON_SCHEMA_INVALID)
-        # 交叉核验文件内公开日期口径（存在即必须与请求交易日一致）
+
         meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
-        v20_as_of = v20.get("as_of")
         meta_td = meta.get("trade_date")
+        v20_as_of = v20.get("as_of") if has_v20 else None
         for cand in (meta_td, v20_as_of):
             if (
                 isinstance(cand, str) and len(cand) >= 10
@@ -787,29 +953,33 @@ def get_daily(root_str: str, raw_date: str | None, now: datetime | None = None) 
                 raise BridgeError(REASON_TRADE_DATE_MISMATCH)
 
         extra_roots = (root_str, str(real_root), str(Path(os.path.abspath(root_str))))
-        summary_raw = v20.get("summary_lines")
-        summary_lines: list[str] = []
-        if isinstance(summary_raw, list):
-            for s in summary_raw[:5]:
-                txt = _opt_str(s, extra_roots, 2_000)
-                if txt is not None:
-                    summary_lines.append(txt)
-        elif summary_raw is None:
-            b = doc.get("v22a_brief")
-            tldr = b.get("tldr_5_lines") if isinstance(b, dict) else None
-            if isinstance(tldr, list):
-                for item in tldr[:5]:
-                    txt = _opt_str(item.get("text"), extra_roots, 2_000) if isinstance(item, dict) else None
+        if has_v20:
+            summary_raw = v20.get("summary_lines")
+            summary_lines: list[str] = []
+            if isinstance(summary_raw, list):
+                for s in summary_raw[:5]:
+                    txt = _opt_str(s, extra_roots, 2_000)
                     if txt is not None:
                         summary_lines.append(txt)
+            elif summary_raw is None:
+                if has_b and isinstance(b, dict):
+                    tldr = b.get("tldr_5_lines")
+                    if isinstance(tldr, list):
+                        for item in tldr[:5]:
+                            txt = _opt_str(item.get("text"), extra_roots, 2_000) if isinstance(item, dict) else None
+                            if txt is not None:
+                                summary_lines.append(txt)
+            else:
+                raise BridgeError(REASON_SCHEMA_INVALID)
+            gap_days, comp_items = _project_comparison(v20, extra_roots)
+            ar, an = _project_risks(v20, extra_roots)
+            cands = _project_candidates(v20, extra_roots)
         else:
-            raise BridgeError(REASON_SCHEMA_INVALID)
+            assert isinstance(b, dict)
+            summary_lines, gap_days, comp_items, ar, an, cands = _project_daily_v22a_brief(b, target_str, extra_roots)
 
-        gap_days, comp_items = _project_comparison(v20, extra_roots)
-        ar, an = _project_risks(v20, extra_roots)
-        cands = _project_candidates(v20, extra_roots)
-        etf300 = _project_etf(doc, v20, "510300", extra_roots)
-        etf310 = _project_etf(doc, v20, "510310", extra_roots)
+        etf300 = _project_etf(doc, "510300", extra_roots)
+        etf310 = _project_etf(doc, "510310", extra_roots)
         md = _read_optional_markdown(root_str, d.strftime("%Y%m%d"), extra_roots)
 
         file_sha = hashlib.sha256(raw).hexdigest()
@@ -835,6 +1005,50 @@ def get_daily(root_str: str, raw_date: str | None, now: datetime | None = None) 
         return _unavailable_daily(checked_at, exc.reason_code, target_str)
     except Exception:  # noqa: BLE001 - 防御性兜底 fail-closed，0 原始异常外泄
         return _unavailable_daily(checked_at, REASON_SCHEMA_INVALID, target_str)
+
+
+def _list_available_redlist_dates(root_str: str) -> list[str]:
+    """非递归扫描 root 直属合法交易日 redlist_YYYYMMDD.json（拒 symlink/junction/非普通文件）。"""
+    real_root = _checked_root_dir(root_str)
+    found: set[str] = set()
+    try:
+        with os.scandir(real_root) as it:
+            for entry in it:
+                m = _REDLIST_NAME_RE.fullmatch(entry.name)
+                if not m:
+                    continue
+                compact = m.group(1)
+                try:
+                    d = datetime.strptime(compact, "%Y%m%d").date()
+                except ValueError:
+                    continue
+                if d.strftime("%Y%m%d") != compact or is_cn_trading_day_offline(d) is not True:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    p_entry = Path(entry.path)
+                    if _has_link_or_junction(p_entry):
+                        continue
+                except OSError:
+                    continue
+                found.add(d.isoformat())
+    except BridgeError:
+        raise
+    except OSError:
+        raise BridgeError(REASON_ROOT_UNAVAILABLE) from None
+    return sorted(found, reverse=True)[:MAX_AVAILABLE_DATES]
+
+
+def _resolve_redlist_date(root_str: str, raw_date: str | None) -> date:
+    if raw_date is not None:
+        d = parse_strict_date(raw_date)
+        trading_day_verdict(d)
+        return d
+    dates = _list_available_redlist_dates(root_str)
+    if not dates:
+        raise BridgeError(REASON_NO_AVAILABLE_DATE)
+    return date.fromisoformat(dates[0])
 
 
 def _unavailable_redlist(checked_at: str, symbol: str, as_of: str | None = None) -> RedlistResponse:
@@ -865,9 +1079,9 @@ def get_redlist(
         # API 层已做 422 校验，此处防御性兜底
         raise BridgeError(REASON_SCHEMA_INVALID)
     try:
-        d, _ = _resolve_date_and_path(root_str, raw_date)
+        d = _resolve_redlist_date(root_str, raw_date)
     except BridgeError:
-        # 日期非法/非交易日：格式合法但不可用快照 → 结构化 redlist_unavailable（不泄露路径）
+        # 日期非法/非交易日/无可用红榜文件：格式合法但无可用快照 → 结构化 redlist_unavailable
         return _unavailable_redlist(checked_at, norm_sym)
 
     try:
@@ -883,7 +1097,6 @@ def _get_redlist_inner(
     norm_sym: str,
     now: datetime | None,
 ) -> RedlistResponse:
-    bare6 = norm_sym[:6]
     compact = d.strftime("%Y%m%d")
     try:
         raw, _ = read_regular_file_bytes(root_str, f"redlist_{compact}.json")
@@ -913,7 +1126,7 @@ def _get_redlist_inner(
         ns = normalize_symbol(s)
         if ns is None:
             return _unavailable_redlist(checked_at, norm_sym, as_of=snap_date_str)
-        member_set.add(ns[:6])
+        member_set.add(ns)
 
     sha = valid_source_hash(snap.source_snapshot_hash)
     qid = snap.query_snapshot_id if isinstance(snap.query_snapshot_id, str) and _SAFE_TOKEN_RE.fullmatch(snap.query_snapshot_id) else None
@@ -930,7 +1143,7 @@ def _get_redlist_inner(
     # - 非榜内标的：严禁把昨日快照当作今日 not_on_redlist，降级 redlist_unavailable，
     #   同时保留跨日过期 redlist_stale=True（过期事实本身独立阻断 UX-2 步 3）。
     if is_cross_day:
-        if bare6 in member_set:
+        if norm_sym in member_set:
             return RedlistResponse(
                 redlist_status="on_redlist",
                 redlist_version=ver,
@@ -958,7 +1171,7 @@ def _get_redlist_inner(
             source_snapshot_hash=sha,
         )
 
-    on_list = bare6 in member_set
+    on_list = norm_sym in member_set
     if on_list:
         return RedlistResponse(
             redlist_status="on_redlist",
@@ -974,8 +1187,8 @@ def _get_redlist_inner(
             source_snapshot_hash=sha,
         )
 
-    # not_on_redlist 必须同时具备完整同源字段：非空合法 source_snapshot_hash、as_of、query_snapshot_id、checked_at
-    if sha is not None and qid and checked_at:
+    # not_on_redlist 必须同时具备完整同源字段与正常数据状态，且红榜源哈希非空合法
+    if sha is not None and qid and checked_at and data_status in ("ok", "fresh", "ready"):
         return RedlistResponse(
             redlist_status="not_on_redlist",
             redlist_version=None,

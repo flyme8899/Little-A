@@ -1140,3 +1140,230 @@ def test_frozen_news_sha_and_no_forbidden_imports_or_paths():
                     assert not any(k in alias.name for k in ("httpx", "requests", "urllib", "subprocess", "v9_watch_plan"))
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not any(k in node.module for k in ("v9_watch_plan", "news", "httpx", "requests"))
+# ---------------------------------------------------------------------------
+# R1 预检加固新增回归测试（P1-1 / P1-2 / P2-1 / P2-2 / P2-3）
+# ---------------------------------------------------------------------------
+def _v22a_only_doc(trade_date: str = TODAY) -> dict:
+    prev_date = PREV if trade_date == TODAY else "2026-12-25"
+    return {
+        "extract_version": "v22a_funnel_desensitized_extract_v1",
+        "meta": {
+            "trade_date": trade_date,
+            "prev_trade_date": prev_date,
+            "calendar_source": "offline_test",
+            "rule_contract_path": r"D:\tsp_research\secret\rule_contract.json",
+        },
+        "v22a_brief": {
+            "schema_version": "pro_lite_v22a_brief_v1",
+            "source_as_of": trade_date,
+            "previous_trade_date": prev_date,
+            "gap_days": 3,
+            "tldr_5_lines": [
+                {"index": i, "text": f"**速览{i}**：涨停 `77`｜原文「缩量企稳」", "evidence_refs": [f"ev:t:{i}"]}
+                for i in range(1, 6)
+            ],
+            "market_compare_8": [
+                {
+                    "metric_key": "sh_close", "current": 3553.67, "previous": 3557.74,
+                    "delta": -4.07, "unit": "点", "comparison_status": "comparable",
+                    "missing_reason": None, "evidence_ref": f"ev:{trade_date}:MKT:sh_close",
+                },
+                {
+                    "metric_key": "market_median_pct", "current": None, "previous": None,
+                    "delta": None, "unit": "%", "comparison_status": "unavailable",
+                    "missing_reason": "missing_previous_metric", "evidence_ref": f"ev:{trade_date}:MKT:median",
+                },
+            ],
+            "three_powers": {
+                "etf_rows": [
+                    {"symbol": "510300.SH", "name": "华泰柏瑞300", "pct": 0.91, "amount_yi": 180.5,
+                     "vol_ratio": 2.1, "tail30m_pct": 40.2},
+                    {"symbol": "510310.SH", "name": "易方达300", "pct": 0.88, "amount_yi": 21.3,
+                     "vol_ratio": 1.9, "tail30m_pct": 55.0},
+                ]
+            },
+            "risk_red_list": {
+                "high": [
+                    {
+                        "symbol": "000088", "name": "盐田港", "risk_types": ["临近解禁"],
+                        "announcement": [{
+                            "severity": "high", "event_time": "2026-12-25",
+                            "raw_text": "2027-01-11解禁 原文：「占流通64.39%」",
+                            "evidence_ref": f"ev:{trade_date}:000088:AR:1",
+                        }],
+                        "anomaly": [{
+                            "severity": "medium", "event_time": trade_date,
+                            "raw_text": "龙虎榜机构净卖出居前（原文：“异常波动”）",
+                            "evidence_ref": f"ev:{trade_date}:000088:AN:1",
+                        }],
+                    }
+                ],
+                "high_count": 1,
+            },
+            "selected_dedup": {
+                "breakout_and_lurk": [{
+                    "symbol": "688239", "name": "航宇科技", "pool_tag": "breakout_and_lurk",
+                    "primary_tag": "B突破", "close": 38.27, "pct_chg": 3.26,
+                    "clean_status_text": "本次已检查项未触发", "evidence_refs": [f"ev:{trade_date}:B:1"],
+                }],
+                "inst_resonance": [{
+                    "symbol": "300308", "name": "中际旭创", "pool_tag": "inst_resonance",
+                    "primary_tag": "E.4", "close": 369.02, "pct_chg": None,
+                    "clean_status_text": "本次已检查项未触发", "evidence_refs": [f"ev:{trade_date}:E4:1"],
+                }],
+                "trend_pullback": [{
+                    "symbol": "688239", "name": "航宇科技", "pool_tag": "trend_pullback",
+                    "primary_tag": "T.2", "close": 38.27, "pct_chg": 3.26,
+                    "clean_status_text": "本次已检查项未触发", "evidence_refs": [f"ev:{trade_date}:T2:1"],
+                }],
+            },
+            "watchlist_checkup": {"tier0_holdings_included": True, "secret": "V22A_PRIVATE_HOLDINGS_SENTINEL"},
+        },
+    }
+
+
+def test_p1_1_daily_pure_v22a_brief_without_v20a_available(env: _Env):
+    doc = _v22a_only_doc(TODAY)
+    assert set(doc.keys()) == {"extract_version", "meta", "v22a_brief"}
+    raw = _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc)
+    compact = TODAY.replace("-", "")
+    (env.root / f"daily_brief_{compact}.md").write_text(
+        f"# {TODAY} 盘后简报\n- 机构净买入 Top10 原件含路径 D:\\tsp_research\\daily_review\\x.md\n",
+        encoding="utf-8",
+    )
+    r = env.client().get("/api/local-briefing/daily", params={"date": TODAY})
+    assert r.status_code == 200
+    b = r.json()
+    assert b["status"] == "available", b
+    assert b["reason_code"] == "ok" and b["date"] == TODAY and b["as_of"] == TODAY
+    assert b["source_snapshot_hash"] == hashlib.sha256(raw).hexdigest()
+    assert b["gap_days"] == 3
+    assert len(b["summary_lines"]) == 5 and "速览1" in b["summary_lines"][0] and "「缩量企稳」" in b["summary_lines"][0]
+
+    comp = b["previous_day_comparison"]
+    assert len(comp) == 2 and all(set(row) == _F12_KEYS for row in comp)
+    r0, r1 = comp
+    assert r0["report_date"] == TODAY and r0["previous_trade_date"] == PREV and r0["as_of"] == TODAY
+    assert r0["current_value"] == 3553.67 and r0["previous_value"] == 3557.74 and r0["delta"] == -4.07
+    assert r0["source_ref"] == f"ev:{TODAY}:MKT:sh_close"
+    assert r1["current_value"] is None and r1["previous_value"] is None and r1["delta"] is None
+
+    assert b["etf_510300"] and b["etf_510300"]["symbol"] == "510300.SH" and b["etf_510300"]["pct_chg"] == 0.91
+    assert b["etf_510310"] and b["etf_510310"]["symbol"] == "510310.SH" and b["etf_510310"]["pct_chg"] == 0.88
+
+    ar, an = b["risk_announcement_regulatory"], b["risk_market_anomaly"]
+    assert len(ar) == 1 and len(an) == 1
+    assert "「占流通64.39%」" in ar[0]["trigger"] and ar[0]["severity"] == "high"
+    assert "机构净卖出" in an[0]["trigger"] and "“异常波动”" in an[0]["trigger"]
+
+    cands = b["selected_candidates"]
+    assert [c["symbol"] for c in cands] == ["688239.SH", "300308.SZ"]  # 跨子池按 symbol 去重保序
+    assert cands[1]["pct_chg"] is None and cands[0]["close"] == 38.27
+
+    assert b["markdown"] and "机构净买入" in b["markdown"]
+    assert "V22A_PRIVATE_HOLDINGS_SENTINEL" not in r.text
+    assert b["tier0_holdings_included"] is False
+    _assert_no_leak(r.text)
+
+
+def test_p1_1_pure_v22a_source_as_of_mismatch_rejected(env: _Env):
+    doc = _v22a_only_doc(TODAY)
+    doc["v22a_brief"]["source_as_of"] = PREV
+    _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc)
+    b = env.client().get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b["status"] == "unavailable" and b["reason_code"] == "trade_date_mismatch"
+
+
+def test_p1_2_redlist_default_date_scans_redlist_only_and_newer_than_daily(env: _Env, monkeypatch: pytest.MonkeyPatch):
+    # 场景 A：目录仅有 redlist_*.json、完全无 daily_funnel_*.json，缺省 date 也能命中最新红榜日
+    _write_redlist(env.root, PREV)
+    prev_evening = datetime(2026, 12, 30, 20, 0, 0, tzinfo=SH_TZ)
+
+    class _PrevDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            base = prev_evening if tz is None else prev_evening.astimezone(tz)
+            return cls.fromtimestamp(base.timestamp()) if tz is None else cls.fromtimestamp(base.timestamp(), tz)
+
+    with monkeypatch.context() as m:
+        m.setattr(bridge, "datetime", _PrevDT)
+        r_a = env.client().get("/api/local-briefing/redlist", params={"symbol": "600519"})
+        ba = r_a.json()
+        assert ba["redlist_status"] == "on_redlist" and ba["as_of"] == PREV and ba["redlist_stale"] is False
+
+    # 场景 B：redlist 日期比 daily_funnel 更新 → 缺省 date 选最新 redlist 日（TODAY 而非 PREV）
+    _write_funnel(env.root, PREV)  # 仅 PREV 的 daily_funnel（注意 PREV 比 TODAY 旧）
+    _write_redlist(env.root, TODAY)
+    b_only_prev_funnel = env.client().get("/api/local-briefing/redlist", params={"symbol": "600519"}).json()
+    assert b_only_prev_funnel["redlist_status"] == "on_redlist" and b_only_prev_funnel["as_of"] == TODAY
+
+    # 场景 C（反向）：daily_funnel 更新于 redlist 时，仍按 redlist 最新交易日 PREV（缺省不误用 daily 日）
+    _write_funnel(env.root, TODAY)
+    (env.root / f"redlist_{TODAY.replace('-', '')}.json").unlink()
+    b_c = env.client().get("/api/local-briefing/redlist", params={"symbol": "600519"}).json()
+    assert b_c["as_of"] == PREV and b_c["redlist_stale"] is True and b_c["redlist_stale_reason"] == "cross_day_expired"
+
+
+def test_p2_1_markdown_unsafe_and_oversize_fail_closed(env: _Env, monkeypatch: pytest.MonkeyPatch):
+    _write_funnel(env.root)  # 同时写入合法 JSON 与 daily_funnel_*.md
+    compact = TODAY.replace("-", "")
+    md_path = env.root / f"daily_funnel_{compact}.md"
+    # 放一个可用 daily_brief 原件，验证主 md 超限时绝不静默回退冒充 available
+    (env.root / f"daily_brief_{compact}.md").write_text("fallback brief", encoding="utf-8")
+    c = env.client()
+
+    md_path.write_bytes(b"#" * (bridge.MAX_FILE_BYTES + 1))
+    b = c.get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b["status"] == "unavailable" and b["reason_code"] == "file_too_large"
+
+    md_path.write_bytes(b"# normal md")
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink",
+        lambda self: True if str(self) == str(md_path) else real_is_symlink(self),
+    )
+    b2 = c.get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b2["status"] == "unavailable" and b2["reason_code"] == "unsafe_path"
+
+
+def test_p2_2_not_on_redlist_requires_ok_data_status(env: _Env):
+    c = env.client()
+    for ds in ("unavailable", "stale", "error", "degraded", "OK"):
+        _write_redlist(env.root, TODAY, data_status=ds)
+        off = c.get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "300750"}).json()
+        assert off["redlist_status"] == "redlist_unavailable", ds
+        assert off["redlist_version"] is None
+    for ds in ("ok", "fresh", "ready"):
+        _write_redlist(env.root, TODAY, data_status=ds)
+        off = c.get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "300750"}).json()
+        assert off["redlist_status"] == "not_on_redlist" and off["data_status"] == ds
+
+
+@pytest.mark.parametrize("hdr", [
+    "briefing-root", "x-briefing-root", "local-briefing-path", "x-local-briefing-path",
+    "briefing-path", "x-briefing-path", "local_briefing_path", "x_local_briefing_root",
+])
+def test_p2_3_normalized_forbidden_headers_422(env: _Env, hdr: str):
+    c = env.client()
+    for url in ("/api/local-briefing/status", "/api/local-briefing/daily", "/api/local-briefing/redlist?symbol=600519"):
+        r = c.get(url, headers={hdr: r"D:\evil"})
+        assert r.status_code == 422, (url, hdr)
+        _assert_no_leak(r.text)
+
+
+def test_p2_3_anchor_component_skipped_in_link_checks(env: _Env, monkeypatch: pytest.MonkeyPatch):
+    _write_funnel(env.root)
+    anchor_path = Path(Path(os.path.abspath(str(env.root))).anchor)
+    seen: list[str] = []
+    real_fn = bridge._has_link_or_junction
+
+    def spy_has(comp: Path) -> bool:
+        seen.append(str(comp))
+        return real_fn(comp)
+
+    monkeypatch.setattr(bridge, "_has_link_or_junction", spy_has)
+    c = env.client()
+    assert c.get("/api/local-briefing/status").status_code == 200
+    assert c.get("/api/local-briefing/daily", params={"date": TODAY}).json()["status"] == "available"
+    assert str(anchor_path) not in seen
+    assert str(env.root) in seen  # 非 anchor 分量仍照常逐级检查
