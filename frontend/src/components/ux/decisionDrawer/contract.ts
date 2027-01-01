@@ -79,7 +79,12 @@ export function normalizeRedlistState(input: unknown): RedlistState {
     }
     return Object.freeze({ ...common, redlist_status: 'not_on_redlist', redlist_version: null })
   }
-  return Object.freeze({ ...common, redlist_status: 'on_redlist', redlist_version: nonEmptyOrNull(raw.redlist_version) })
+  const onListVersion = nonEmptyOrNull(raw.redlist_version)
+  if (onListVersion === null) {
+    // on_redlist 缺可追溯版本号无法核验来源，固定降级为不可用。
+    return Object.freeze({ ...common, redlist_status: 'redlist_unavailable', redlist_version: null })
+  }
+  return Object.freeze({ ...common, redlist_status: 'on_redlist', redlist_version: onListVersion })
 }
 
 export interface RedlistCheckContext {
@@ -108,26 +113,19 @@ export function evaluateRedlistGate(raw: unknown, ctx?: RedlistCheckContext): Re
   if (state.redlist_status === 'not_on_redlist' && (state.query_snapshot_id === null || state.checked_at === null)) {
     reasons.push('不在红榜缺少有效查询快照或核对时间，已降级为不可用')
   }
-  if (ctx) {
-    if (state.symbol !== null && state.symbol !== undefined && state.symbol !== ctx.symbol) {
-      reasons.push('核对不一致：红榜样本标的与当前标的不符')
+  // 4 项严格核对：仅当非 unavailable 且传入 ctx 时逐项严格相等，字段缺失或为 null 不等时一律阻断。
+  if (ctx && state.redlist_status !== 'redlist_unavailable') {
+    if (state.symbol !== ctx.symbol) {
+      reasons.push('核对不一致或缺失：红榜标的 symbol 与当前标的不符或未提供')
     }
-    if (state.as_of !== null && state.as_of !== undefined && state.as_of !== ctx.as_of) {
-      reasons.push('核对不一致：红榜数据日期与当前 as_of 不符')
+    if (state.as_of !== ctx.as_of) {
+      reasons.push('核对不一致或缺失：红榜数据日期 as_of 与当前 as_of 不符或未提供')
     }
-    if (
-      state.source_snapshot_hash !== null
-      && state.source_snapshot_hash !== undefined
-      && state.source_snapshot_hash !== ctx.source_snapshot_hash
-    ) {
-      reasons.push('核对不一致：source_snapshot_hash 不符')
+    if (state.source_snapshot_hash !== ctx.source_snapshot_hash) {
+      reasons.push('核对不一致或缺失：source_snapshot_hash 不符或未提供')
     }
-    if (
-      state.bar_data_hash !== null
-      && state.bar_data_hash !== undefined
-      && state.bar_data_hash !== ctx.bar_data_hash
-    ) {
-      reasons.push('核对不一致：bar_data_hash 不符')
+    if (state.bar_data_hash !== ctx.bar_data_hash) {
+      reasons.push('核对不一致或缺失：bar_data_hash 不符或未提供')
     }
   }
   return Object.freeze({ executable: reasons.length === 0, reasons: Object.freeze(reasons), state })

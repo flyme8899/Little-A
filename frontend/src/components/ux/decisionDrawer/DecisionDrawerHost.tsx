@@ -56,7 +56,7 @@ export function DecisionDrawerHost({ session, loaded, closeDrawer, redlistState,
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.defaultPrevented) return
       e.preventDefault()
       if (confirmOpenRef.current) {
         setConfirmOpen(false)
@@ -80,17 +80,32 @@ export function DecisionDrawerHost({ session, loaded, closeDrawer, redlistState,
   const matchedEvidenceRefs = useMemo(() => {
     if (derivedFacts.evidence_status !== 'available') return []
     const validIds = new Set(derivedFacts.fact_ids)
+    const seen = new Set<string>()
     const out: Array<Record<string, unknown>> = []
     for (const item of session.input.evidenceRefs ?? []) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       const ref = item as Record<string, unknown>
+      // 与 deriveFactIdsFromEvidenceRefs 完全一致的上下文过滤，防异标的重名 uid 混入左栏。
+      if (typeof ref.symbol === 'string' && ref.symbol.trim() && ref.symbol !== envelope.symbol) continue
+      if (envelope.as_of !== null && typeof ref.as_of === 'string' && ref.as_of.trim() && ref.as_of !== envelope.as_of) continue
+      if (
+        envelope.source_snapshot_hash !== null
+        && typeof ref.source_snapshot_hash === 'string'
+        && ref.source_snapshot_hash.trim()
+        && ref.source_snapshot_hash !== envelope.source_snapshot_hash
+      ) {
+        continue
+      }
       const id = typeof ref.uid === 'string' && ref.uid.trim()
         ? ref.uid
         : typeof ref.id === 'string' && ref.id.trim() ? ref.id : null
-      if (id !== null && validIds.has(id)) out.push(ref)
+      if (id !== null && validIds.has(id) && !seen.has(id)) {
+        seen.add(id)
+        out.push(ref)
+      }
     }
     return out
-  }, [derivedFacts, session.input.evidenceRefs])
+  }, [derivedFacts, session.input.evidenceRefs, envelope])
 
   const resolvedRedlist = typeof redlistState === 'function' ? redlistState(session.input) : redlistState
   const headerRedlistGate = useMemo(

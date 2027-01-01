@@ -33,14 +33,21 @@ export function readUxDecisionDrawerKeyUrlParam(search: string): boolean | null 
 }
 
 /** URL 显式参数 > session ?? local > 默认 false；显式 false 永远不被预览资格覆盖。 */
+export function resolveUxDecisionDrawerUrlOverride(search: string): boolean | null {
+  const fromKeyUrl = readUxDecisionDrawerKeyUrlParam(search)
+  const fromUrl = readUxDrawerUrlParam(search)
+  // 显式关闭永久优先：两个 URL 参数任一显式为 0 即为 false。
+  if (fromKeyUrl === false || fromUrl === false) return false
+  if (fromKeyUrl === true || fromUrl === true) return true
+  return null
+}
+
 export function resolveUxDecisionDrawerEnabled(
   search: string,
   localPref: string | null,
   sessionPref: string | null,
 ): boolean {
-  const fromKeyUrl = readUxDecisionDrawerKeyUrlParam(search)
-  if (fromKeyUrl !== null) return fromKeyUrl
-  const fromUrl = readUxDrawerUrlParam(search)
+  const fromUrl = resolveUxDecisionDrawerUrlOverride(search)
   if (fromUrl !== null) return fromUrl
   const sessionVal = sessionPref === '1' ? true : sessionPref === '0' ? false : null
   if (sessionVal !== null) return sessionVal
@@ -108,6 +115,15 @@ function writeSessionRaw(value: string): boolean {
   }
 }
 
+function removeSessionRaw(): boolean {
+  try {
+    window.sessionStorage.removeItem(UX_DECISION_DRAWER_LOCAL_STORAGE_KEY)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function getLocalItem(store: KVStoreLike | null): string | null {
   try {
     return store ? store.getItem(UX_DECISION_DRAWER_LOCAL_STORAGE_KEY) : getRawStorageItem(UX_DECISION_DRAWER_LOCAL_STORAGE_KEY)
@@ -132,7 +148,10 @@ function subscribeState(state: UxDrawerStoreState, onChange: () => void): () => 
   state.subscribers.add(onChange)
   if (!state.storageListener && typeof window !== 'undefined') {
     state.storageListener = (e: StorageEvent) => {
-      if (e.key === null || e.key === UX_DECISION_DRAWER_LOCAL_STORAGE_KEY) bump(state)
+      if (e.key === null || e.key === UX_DECISION_DRAWER_LOCAL_STORAGE_KEY) {
+        state.sessionFallback = null
+        bump(state)
+      }
     }
     window.addEventListener('storage', state.storageListener)
   }
@@ -211,7 +230,7 @@ export function useUxDecisionDrawerFlag(localStore: KVStoreLike | null): UxDecis
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   useEffect(() => {
-    const urlVal = readUxDecisionDrawerKeyUrlParam(location.search) ?? readUxDrawerUrlParam(location.search)
+    const urlVal = resolveUxDecisionDrawerUrlOverride(location.search)
     if (urlVal === null) return
     const ok = writeSessionRaw(urlVal ? '1' : '0')
     state.sessionFallback = ok ? null : (urlVal ? '1' : '0')
@@ -220,9 +239,15 @@ export function useUxDecisionDrawerFlag(localStore: KVStoreLike | null): UxDecis
 
   const setEnabled = useCallback((next: boolean) => {
     const raw = next ? '1' : '0'
-    setLocalItem(localStore, raw)
-    const sessionOk = writeSessionRaw(raw)
-    state.sessionFallback = sessionOk ? null : raw
+    const localOk = setLocalItem(localStore, raw)
+    if (localOk) {
+      // 写 local 成功即清 session 残留，确保同源其它标签页收到 storage 事件后不被旧 session 遮蔽。
+      if (!removeSessionRaw()) writeSessionRaw(raw)
+      state.sessionFallback = null
+    } else {
+      const sessionOk = writeSessionRaw(raw)
+      state.sessionFallback = sessionOk ? null : raw
+    }
     bump(state)
     const loc = locationRef.current
     if (readUxDrawerUrlParam(loc.search) !== null || readUxDecisionDrawerKeyUrlParam(loc.search) !== null) {

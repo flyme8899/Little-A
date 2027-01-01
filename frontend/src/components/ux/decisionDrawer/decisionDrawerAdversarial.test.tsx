@@ -501,6 +501,7 @@ describe('UX-2A §四 14 项硬阻断对抗反例（组件集成层）', () => {
     const redlist: RedlistState = {
       redlist_status: 'not_on_redlist', redlist_version: null, redlist_stale: false, redlist_stale_reason: null,
       query_snapshot_id: 'qs-kb', checked_at: '2027-01-01T10:00:00+08:00',
+      symbol: '600000.SH', as_of: TODAY, source_snapshot_hash: 'sig-600000.SH', bar_data_hash: null,
     }
     renderHarness({ redlistState: redlist })
     const trigger = requiredQ<HTMLButtonElement>('[data-testid="open-btn-600000.SH"]')
@@ -665,6 +666,42 @@ describe('UX-2A §四 14 项硬阻断对抗反例（组件集成层）', () => {
       expect(u).not.toContain('/api/event-attribution')
       expect(u).not.toContain('/api/redlist')
     }
+  })
+
+  it('预检加固：同名 uid 异标的引用被严格过滤不重复渲染，且 Escape 尊重已 defaultPrevented 事件', async () => {
+    renderHarness()
+    act(() => openWithInput({
+      symbol: '600000.SH',
+      asOf: TODAY,
+      sourceSnapshotHash: 's-cur',
+      barDataHash: null,
+      evidenceRefs: [
+        { uid: 'dup-uid', symbol: '600000.SH', title: '本标的有效催化' },
+        { uid: 'dup-uid', symbol: '000001.SZ', title: '异标的重名污染项' },
+        { id: 'dup-uid', symbol: '600000.SH', title: '同标识重复项' },
+        { uid: 'other-uid', symbol: '000001.SZ', title: '纯异标的证据' },
+      ],
+    }))
+    await flush()
+    expect(requiredQ('[data-testid="risk-strip-row-facts"]').getAttribute('data-fact-ids')).toBe('dup-uid')
+    expect(requiredQ('[data-testid="drawer-fact-ids-detail"]').getAttribute('data-fact-ids')).toBe('dup-uid')
+    const items = Array.from(requiredQ('[data-testid="drawer-evidence-list"]').querySelectorAll('li'))
+    expect(items.length).toBe(1)
+    expect(items[0].textContent).toContain('本标的有效催化')
+    expect(items[0].textContent).not.toContain('异标的重名污染项')
+    expect(items[0].textContent).not.toContain('同标识重复项')
+
+    // 已被前置处理者 preventDefault 的 Escape 不应关闭抽屉
+    act(() => {
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape') e.preventDefault()
+      }, { capture: true, once: true })
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(q('[data-testid="ux2-decision-drawer"]')).not.toBeNull()
+
+    pressEscape()
+    expect(q('[data-testid="ux2-decision-drawer"]')).toBeNull()
   })
 
   it('#14 news_hub_v2 freshness_status UI 映射精确、延迟带副标且 freshness_status_raw 原样保留', async () => {

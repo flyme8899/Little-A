@@ -120,6 +120,59 @@ describe('tf-ux-2-decision-drawer 独立默认 OFF 开关', () => {
     expect(latest!.enabled).toBe(false)
   })
 
+  it('预检加固：local 写成功清 session 残留实现跨标签同步；写失败回退 session；URL 双参数显式关闭优先', () => {
+    const KEY = UX_DECISION_DRAWER_LOCAL_STORAGE_KEY
+    // ① local 写成功清除 session 残留 + storage 事件跨标签同步
+    window.sessionStorage.setItem(KEY, '0')
+    const store = makeMemoryStore()
+    renderProbe(store, '')
+    expect(latest!.enabled).toBe(false)
+    act(() => { latest!.enableDrawer() })
+    expect(store.getItem(KEY)).toBe('1')
+    expect(window.sessionStorage.getItem(KEY)).toBeNull()
+    expect(latest!.enabled).toBe(true)
+
+    // 模拟其它标签页改写 localStorage 并派发 storage 事件：不被本标签旧 session 遮蔽
+    store.data[KEY] = '0'
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '0' })) })
+    expect(latest!.enabled).toBe(false)
+    store.data[KEY] = '1'
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '1' })) })
+    expect(latest!.enabled).toBe(true)
+
+    // ② local 已有 '1' 且 setItem 抛错 → disableDrawer 回退 session='0' 立刻生效；恢复后 enable 清除 session
+    const inner: Record<string, string> = { [KEY]: '1' }
+    let failWrites = false
+    const flakyStore: KVStoreLike = {
+      getItem: k => (k in inner ? inner[k] : null),
+      setItem: (k, v) => {
+        if (failWrites) throw new DOMException('QuotaExceededError')
+        inner[k] = v
+      },
+    }
+    renderProbe(flakyStore, '?case=flaky')
+    expect(latest!.enabled).toBe(true)
+    failWrites = true
+    act(() => { latest!.disableDrawer() })
+    expect(inner[KEY]).toBe('1')
+    expect(window.sessionStorage.getItem(KEY)).toBe('0')
+    expect(latest!.enabled).toBe(false)
+
+    failWrites = false
+    act(() => { latest!.enableDrawer() })
+    expect(inner[KEY]).toBe('1')
+    expect(window.sessionStorage.getItem(KEY)).toBeNull()
+    expect(latest!.enabled).toBe(true)
+
+    // ③ URL 双参数冲突：任一显式 0 一律关闭
+    expect(resolveUxDecisionDrawerEnabled('?tf-ux-2-decision-drawer=1&ux_drawer=0', '1', '1')).toBe(false)
+    expect(resolveUxDecisionDrawerEnabled('?tf-ux-2-decision-drawer=0&ux_drawer=1', '1', '1')).toBe(false)
+    expect(resolveUxDecisionDrawerEnabled('?tf-ux-2-decision-drawer=1&ux_drawer=1', null, null)).toBe(true)
+    renderProbe(makeMemoryStore(), '?tf-ux-2-decision-drawer=1&ux_drawer=0')
+    expect(latest!.enabled).toBe(false)
+    expect(window.sessionStorage.getItem(KEY)).toBe('0')
+  })
+
   it('存储原始工具读取独立键不与主题开关键串扰', () => {
     trySetRawStorageItem(UX_DECISION_DRAWER_LOCAL_STORAGE_KEY, '1')
     expect(getRawStorageItem(UX_DECISION_DRAWER_LOCAL_STORAGE_KEY)).toBe('1')

@@ -154,11 +154,36 @@ describe('UX-2A 契约纯函数（双哈希 / freshness 映射 / fact_ids 派生
       expect(gate.reasons.join(' ')).toContain('cross_day_expired')
     }
 
-    // 4 项核对不一致阻断（含双哈希各自独立比对）
+    // 4 项核对不一致阻断（含双哈希各自独立比对）；正例须完整携带 4 项匹配字段
     const baseCtx = { symbol: '600000.SH', as_of: '2027-01-01', source_snapshot_hash: 's1', bar_data_hash: 'b1' }
-    expect(evaluateRedlistGate({ ...validNotOn }, baseCtx).executable).toBe(true)
-    expect(evaluateRedlistGate({ ...validNotOn, bar_data_hash: 'b-other' }, baseCtx).executable).toBe(false)
-    expect(evaluateRedlistGate({ ...validNotOn, source_snapshot_hash: 's-other' }, baseCtx).executable).toBe(false)
+    const fullMatch = { ...validNotOn, ...baseCtx }
+    expect(evaluateRedlistGate(fullMatch, baseCtx).executable).toBe(true)
+    expect(evaluateRedlistGate({ ...fullMatch, bar_data_hash: 'b-other' }, baseCtx).executable).toBe(false)
+    expect(evaluateRedlistGate({ ...fullMatch, source_snapshot_hash: 's-other' }, baseCtx).executable).toBe(false)
+
+    // 新增回归：4 项任一缺失或任一方为 null 而另一方非空均阻断步 3（含 as_of/ctx 为 null 的不对称）
+    for (const partial of [
+      { ...fullMatch, symbol: null },
+      { ...fullMatch, symbol: undefined },
+      { ...fullMatch, as_of: null },
+      { ...fullMatch, source_snapshot_hash: null },
+      { ...fullMatch, bar_data_hash: null },
+    ]) {
+      expect(evaluateRedlistGate(partial, baseCtx).executable).toBe(false)
+    }
+    expect(evaluateRedlistGate(fullMatch, { ...baseCtx, bar_data_hash: null }).executable).toBe(false)
+    expect(evaluateRedlistGate({ ...fullMatch, bar_data_hash: null }, { ...baseCtx, bar_data_hash: null }).executable).toBe(true)
+
+    // 新增回归：on_redlist 缺 redlist_version 自动降级 redlist_unavailable
+    for (const badVersion of [undefined, null, '', '   ']) {
+      const degraded = normalizeRedlistState({
+        redlist_status: 'on_redlist', redlist_version: badVersion, redlist_stale: false, ...baseCtx,
+      })
+      expect(degraded.redlist_status).toBe('redlist_unavailable')
+      expect(degraded.redlist_version).toBeNull()
+      expect(evaluateRedlistGate(degraded, baseCtx).executable).toBe(false)
+    }
+    expect(evaluateRedlistGate({ ...fullMatch, redlist_status: 'on_redlist', redlist_version: 'rl-ok' }, baseCtx).executable).toBe(true)
     expect(DEFAULT_UNAVAILABLE_REDLIST.redlist_stale).toBe(false)
   })
 

@@ -8,7 +8,7 @@ import { Layout } from '@/components/Layout'
 import { CORE_ROUTE_PATHS } from '@/lib/coreRoutes'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { clearRawStorageItems, getRawStorageItem } from '@/lib/storage'
-import { StockPicker } from '@/pages/StockPicker'
+import { normalizePickerTextOrNull, StockPicker } from '@/pages/StockPicker'
 import { DecisionDrawerProvider, useDecisionDrawer } from './DecisionDrawerContext'
 
 const layoutTestState = vi.hoisted(() => ({
@@ -322,6 +322,50 @@ describe('Layout 接入与 StockPicker 首入口（#12 默认 OFF 四零、39 �
     expect(main.scrollTop).toBe(0)
     expect(document.activeElement).toBe(trigger)
     expect((capInput as HTMLInputElement).value).toBe('100')
+  })
+})
+
+describe('预检加固：StockPicker 空串字段防崩溃', () => {
+  it('normalizePickerTextOrNull 将空串/纯空白/undefined/null 归一为 null；as_of 空串时正常打开抽屉降级只读', async () => {
+    expect(normalizePickerTextOrNull('')).toBeNull()
+    expect(normalizePickerTextOrNull('   ')).toBeNull()
+    expect(normalizePickerTextOrNull(undefined)).toBeNull()
+    expect(normalizePickerTextOrNull(null)).toBeNull()
+    expect(normalizePickerTextOrNull(' 2027-01-01 ')).toBe('2027-01-01')
+
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('offline'))))
+    // 模拟后端 pickerRun 返回空串 as_of
+    const mutableSummary = pickerResultMock.summary as { as_of: string | null }
+    const originalAsOf = mutableSummary.as_of
+    mutableSummary.as_of = ''
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={qc}>
+            <MemoryRouter initialEntries={['/stock-picker']} future={{ v7_startTransition: false, v7_relativeSplatPath: false }}>
+              <DecisionDrawerProvider enabled>
+                <StockPicker />
+              </DecisionDrawerProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        )
+      })
+      await flush()
+      act(() => { (host.querySelector('[data-testid="mock-source-基本面"]') as HTMLButtonElement).click() })
+      const runBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === '运行')!
+      act(() => runBtn.click())
+      await flush(12)
+
+      const trigger = document.querySelector<HTMLElement>('[data-testid="ux2-open-drawer-600000.SH"]')!
+      act(() => trigger.click())
+      await flush()
+      expect(document.querySelector('[data-testid="ux2-decision-drawer"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="header-as-of"]')?.textContent).toContain('暂无')
+      expect(document.querySelector('[data-testid="steps-readonly-mode"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="ro-meta-decision-cutoff"]')?.textContent).toContain('暂无')
+    } finally {
+      mutableSummary.as_of = originalAsOf
+    }
   })
 })
 

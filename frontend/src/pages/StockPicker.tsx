@@ -174,6 +174,11 @@ function SourcesMenu({
   )
 }
 
+/** 后端空串/纯空白字段归一为严格 null，防 createMarketStateEnvelope 校验抛错。 */
+export function normalizePickerTextOrNull(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
 export function StockPicker() {
   const navigate = useNavigate()
   const sources = useQuery({
@@ -204,12 +209,14 @@ export function StockPicker() {
 
   const openRowDecisionDrawer = (row: PickerRow, triggerEl: HTMLButtonElement) => {
     if (!decisionDrawerEnabled) return
+    const asOf = normalizePickerTextOrNull(summary?.as_of)
+    const signature = normalizePickerTextOrNull(snapshot?.signature)
     decisionDrawer.openDrawer({
       symbol: row.symbol,
       name: row.name || null,
-      asOf: summary?.as_of ?? null,
+      asOf,
       decisionCutoff: null,
-      sourceSnapshotHash: snapshot?.signature ?? null,
+      sourceSnapshotHash: signature,
       barDataHash: null,
       adjustment: 'none',
       shareAsofMode: 'display_compat',
