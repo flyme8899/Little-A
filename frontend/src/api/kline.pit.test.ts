@@ -284,3 +284,65 @@ describe('快切 10 票 + 延迟第 1 票晚返回', () => {
     expect(value).toBe(10)
   })
 })
+
+describe('Grok R1 五项 P3 加固', () => {
+  it('P3-3：rollup 计数字段缺失或 NaN 一律严格 null（零伪造 0）', async () => {
+    const bar0 = REAL_ROLLUP_PAYLOAD.bars[0] as Record<string, unknown>
+    const { bar_count: _bc, expected_trading_days: _etd, ...barNoCounts } = bar0
+    const { excluded_provisional_bars: _epb, dropped_invalid_rows: _dir, ...payloadNoCounts } = REAL_ROLLUP_PAYLOAD
+    requestMock.fn.mockResolvedValue({
+      ...payloadNoCounts,
+      bars: [{ ...barNoCounts, bar_count: Number.NaN, expected_trading_days: 'x' }],
+    })
+    const res = await fetchKlineRollup('600000.SH', VALID)
+    expect(res.bars[0].bar_count).toBeNull()
+    expect(res.bars[0].expected_trading_days).toBeNull()
+    expect(res.excluded_provisional_bars).toBeNull()
+    expect(res.dropped_invalid_rows).toBeNull()
+  })
+
+  it('P3-5：dateRange 空串/纯空白 与非法 days 均 reject 422 且 0 发请求', async () => {
+    for (const range of [
+      { start: '', end: '2026-12-31' },
+      { start: '2026-12-01', end: '' },
+      { start: '  ', end: '2026-12-31' },
+    ]) {
+      await expect(fetchKlineDailyPit('600000.SH', { adjustment: 'none', dateRange: range }))
+        .rejects.toMatchObject({ status: 422 })
+    }
+    for (const badDays of [0, -1, 1.5, Number.NaN]) {
+      await expect(fetchKlineDailyPit('600000.SH', { adjustment: 'none', days: badDays }))
+        .rejects.toMatchObject({ status: 422 })
+    }
+    expect(requestMock.fn).toHaveBeenCalledTimes(0)
+  })
+
+  it('P3-5：非法 pitContext 构造 queryKey 不抛错、shouldPersistQuery 恒 false，queryFn 执行时 reject 422 且 0 请求', async () => {
+    const opts = klineDailyQueryOptions(
+      '600000.SH', { start: '2026-12-01', end: '2026-12-31' }, '', null,
+      { as_of: '2026-02-31', share_asof_mode: 'strict_pit', adjustment: 'none' },
+    )
+    expect(opts.queryKey[6]).toBe('__invalid_pit__')
+    persistFalse(opts.queryKey)
+    expect(JSON.stringify(opts.queryKey)).not.toContain('latest_bar_time')
+    await expect(opts.queryFn({})).rejects.toMatchObject({ status: 422 })
+    expect(requestMock.fn).toHaveBeenCalledTimes(0)
+  })
+
+  it('P3-1/M8：placeholderData 对 PIT 尾四维逐一严格比对（变异锁定）', () => {
+    const base = QK.kline('600000.SH', '2026-12-01', '2026-12-31', '', null)
+    const opts = klineDailyQueryOptions(
+      '600000.SH', { start: '2026-12-01', end: '2026-12-31' }, '', null,
+      { as_of: '2026-12-31', share_asof_mode: 'strict_pit', adjustment: 'none', source_snapshot_hash: 'snap-A' },
+    )
+    const prev = { rows: [] }
+    const prevQuery = (tail: unknown[]) => ({ queryKey: [...base, ...tail] })
+    expect(opts.placeholderData(prev, prevQuery(['2026-12-31', 'strict_pit', 'none', 'snap-A']))).toBe(prev)
+    // 删除 prevKey[6] 比较（M8）时 as_of 不同仍返回 prev → 红灯
+    expect(opts.placeholderData(prev, prevQuery(['2026-12-30', 'strict_pit', 'none', 'snap-A']))).toBeUndefined()
+    expect(opts.placeholderData(prev, prevQuery(['2026-12-31', 'display_compat', 'none', 'snap-A']))).toBeUndefined()
+    expect(opts.placeholderData(prev, prevQuery(['2026-12-31', 'strict_pit', 'forward', 'snap-A']))).toBeUndefined()
+    expect(opts.placeholderData(prev, prevQuery(['2026-12-31', 'strict_pit', 'none', 'snap-B']))).toBeUndefined()
+    expect(opts.placeholderData(prev, { queryKey: base })).toBeUndefined()
+  })
+})

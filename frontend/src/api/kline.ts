@@ -51,8 +51,8 @@ export interface KlineRollupBar {
   readonly period_end: string | null
   readonly first_bar_time: string | null
   readonly last_bar_time: string | null
-  readonly bar_count: number
-  readonly expected_trading_days: number
+  readonly bar_count: number | null
+  readonly expected_trading_days: number | null
   readonly is_closed: boolean
   readonly coverage: string | null
   readonly [key: string]: unknown
@@ -68,8 +68,8 @@ export interface KlineRollupResponse extends KlinePitContextResult {
   readonly has_provisional_bar: boolean
   readonly provisional_notice: string | null
   readonly exclude_provisional: boolean
-  readonly excluded_provisional_bars: number
-  readonly dropped_invalid_rows: number
+  readonly excluded_provisional_bars: number | null
+  readonly dropped_invalid_rows: number | null
   readonly bars: readonly KlineRollupBar[]
   readonly [key: string]: unknown
 }
@@ -246,6 +246,12 @@ function extractContextStatus(
 /**
  * 全上下文日 K 只读请求：422 原样抛出，不静默降级重发。
  * 仅在 options 显式提供上下文参数时追加查询参数，默认调用零额外 query 参数。
+ *
+ * P3-2 后端对接口径（main@148448ba 实测）：主仓 `GET /api/kline/daily` 当前仅接受
+ * `symbol/days/start_date/end_date/ext_columns/adjustment`，不接受也不回显
+ * `as_of` / `share_asof_mode` / `source_snapshot_hash`。在后端扩展回显之前，
+ * 显式传入 PIT 上下文的请求 `context_status` 诚实保持 `unavailable`；
+ * `verified` 仅在后端真实回显全部显式上下文时可达（不做任何前端伪造）。
  */
 export async function fetchKlineDailyPit(
   symbol: string,
@@ -256,11 +262,19 @@ export async function fetchKlineDailyPit(
   }
   const query = new URLSearchParams({ symbol })
   if (options.dateRange) {
-    normalizeOptionalDate(options.dateRange.start, 'dateRange.start')
-    normalizeOptionalDate(options.dateRange.end, 'dateRange.end')
+    // P3-5：dateRange.start/end 必须为非空且严格合法公历 YYYY-MM-DD（空串/纯空白/2026-02-31 一律 422 且 0 发请求）
+    for (const [name, value] of [['dateRange.start', options.dateRange.start], ['dateRange.end', options.dateRange.end]] as const) {
+      if (typeof value !== 'string' || value.trim().length === 0 || !isStrictCalendarDate(value)) {
+        throw new ApiError(`${name} 必须为非空且真实公历 YYYY-MM-DD`, 422)
+      }
+    }
     query.set('start_date', options.dateRange.start)
     query.set('end_date', options.dateRange.end)
   } else if (options.days !== undefined) {
+    // P3-5：days 必须为正安全整数
+    if (!Number.isSafeInteger(options.days) || options.days < 1) {
+      throw new ApiError('days 必须为正安全整数', 422)
+    }
     query.set('days', String(options.days))
   }
   if (options.extColumns) query.set('ext_columns', options.extColumns)
@@ -309,8 +323,11 @@ export async function fetchKlineRollup(
       period_end: typeof b.period_end === 'string' ? b.period_end : null,
       first_bar_time: typeof b.first_bar_time === 'string' ? b.first_bar_time : null,
       last_bar_time: typeof b.last_bar_time === 'string' ? b.last_bar_time : null,
-      bar_count: typeof b.bar_count === 'number' ? b.bar_count : 0,
-      expected_trading_days: typeof b.expected_trading_days === 'number' ? b.expected_trading_days : 0,
+      // P3-3：计数字段缺失/非法一律严格 null（零伪造 0）
+      bar_count: typeof b.bar_count === 'number' && Number.isFinite(b.bar_count) ? b.bar_count : null,
+      expected_trading_days: typeof b.expected_trading_days === 'number' && Number.isFinite(b.expected_trading_days)
+        ? b.expected_trading_days
+        : null,
       is_closed: b.is_closed === true,
       coverage: typeof b.coverage === 'string' ? b.coverage : null,
     }) as KlineRollupBar
@@ -332,8 +349,13 @@ export async function fetchKlineRollup(
     exclude_provisional: typeof payload.exclude_provisional === 'boolean'
       ? payload.exclude_provisional
       : params.exclude_provisional === true,
-    excluded_provisional_bars: typeof payload.excluded_provisional_bars === 'number' ? payload.excluded_provisional_bars : 0,
-    dropped_invalid_rows: typeof payload.dropped_invalid_rows === 'number' ? payload.dropped_invalid_rows : 0,
+    // P3-3：计数字段缺失/非法一律严格 null（零伪造 0）
+    excluded_provisional_bars: typeof payload.excluded_provisional_bars === 'number' && Number.isFinite(payload.excluded_provisional_bars)
+      ? payload.excluded_provisional_bars
+      : null,
+    dropped_invalid_rows: typeof payload.dropped_invalid_rows === 'number' && Number.isFinite(payload.dropped_invalid_rows)
+      ? payload.dropped_invalid_rows
+      : null,
     bars: Object.freeze(bars),
     source_snapshot_hash: null,
   }) as KlineRollupResponse

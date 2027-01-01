@@ -71,4 +71,22 @@ describe('B-02 6 元组严格定位契约', () => {
     expectUnavailable(resolveChartNavigationTarget(noRule), 'missing_field')
     expectUnavailable(resolveChartNavigationTarget(null), 'missing_target')
   })
+
+  it('P3-4：symbol/source_snapshot_hash/rule_version 统一 trim；纯空白一律拒绝', () => {
+    const result = resolveChartNavigationTarget({
+      ...VALID,
+      symbol: ' 600000.SH ',
+      source_snapshot_hash: ' snap-real-001 ',
+      rule_version: ' rule_v1 ',
+    })
+    expect(result.status).toBe('ready')
+    if (result.status === 'ready') {
+      expect(result.target.symbol).toBe('600000.SH')
+      expect(result.target.source_snapshot_hash).toBe('snap-real-001')
+      expect(result.target.rule_version).toBe('rule_v1')
+    }
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, source_snapshot_hash: ' \t ' }), 'invalid_source_snapshot_hash')
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, rule_version: '   ' }), 'invalid_rule_version')
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, symbol: '   ' }), 'invalid_symbol')
+  })
 })

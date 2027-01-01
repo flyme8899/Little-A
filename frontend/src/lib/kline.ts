@@ -21,7 +21,25 @@ export function klineDailyQueryOptions(
   chartState?: ChartStateV1 | null,
   pitContext?: Partial<KlinePitRequestContext> | null,
 ) {
-  const queryKey = buildKlineQueryKey(symbol, dateRange.start, dateRange.end, extColumns, chartState, pitContext)
+  // P3-5：非法 pitContext（如 as_of='2026-02-31'）不得在 React render 期同步抛错炸 ErrorBoundary ——
+  // 构造 queryKey 用安全包装降级为确定性不可持久化哨兵尾（仍不入 latest_bar_time、shouldPersistQuery 恒 false）；
+  // 真正的 422 校验由 queryFn 内实际调用 fetchKlineDailyPit 时抛出，进入标准 Query error 状态。
+  let queryKey: readonly unknown[]
+  if (pitContext) {
+    try {
+      queryKey = buildKlineQueryKey(symbol, dateRange.start, dateRange.end, extColumns, chartState, pitContext)
+    } catch {
+      queryKey = [
+        ...QK.kline(symbol, dateRange.start, dateRange.end, extColumns, chartState),
+        '__invalid_pit__',
+        String(pitContext.as_of ?? ''),
+        String(pitContext.share_asof_mode ?? ''),
+        String(pitContext.adjustment ?? ''),
+      ] as const
+    }
+  } else {
+    queryKey = QK.kline(symbol, dateRange.start, dateRange.end, extColumns, chartState)
+  }
   // 统一查询函数类型，保持既有 useQuery 对 TQueryFnData=any 的推断（StockDailyKChart/StockPanel 零改动）
   const queryFn: (ctx: { signal?: AbortSignal }) => Promise<any> = pitContext
     ? ({ signal }) => fetchKlineDailyPit(symbol, {

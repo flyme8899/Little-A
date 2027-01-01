@@ -100,6 +100,15 @@ async function resolveLatest(close: number, extra: Record<string, unknown> = {},
   return payload
 }
 
+/** P3-2/M7 专用：以完全自定义的最小载荷回包（可不含 adjustment / share_asof_mode 等 PIT 字段）。 */
+async function resolveLatestRaw(payload: Record<string, unknown>) {
+  const call = latestState.calls.splice(0, 1)[0]
+  expect(call).toBeTruthy()
+  await act(async () => { call.resolve(payload) })
+  await settle()
+  return payload
+}
+
 function chartStateDimension(overrides: Record<number, unknown> = {}) {
   return JSON.stringify([
     'chart_state_v1', SYMBOL_A, 'day', null, null, 'display_compat', 'none', 'snap-1', null,
@@ -354,5 +363,86 @@ describe('P2-2 深冻结缓存 0 字节污染实证', () => {
     expect(latestState.calls).toHaveLength(1)
     await resolveLatest(21.11)
     expect(client.getQueryData<any>(key)?.rows.at(-1)?.close).toBe(21.11)
+  })
+})
+
+describe('P3-1 变异锁定与 P3-2 复权防混价', () => {
+  it('P3-1/M3：仅 legacy K 线缓存带脏 PIT data（klineLatest 干净缺席）→ 0 请求、0 字节污染', async () => {
+    const key = QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null)
+    const dirtyExtras = [
+      { share_asof_mode: 'strict_pit', adjustment: 'none', as_of: null, context_status: 'verified', stale: false },
+      { share_asof_mode: 'display_compat', adjustment: 'none', as_of: '2026-12-29', context_status: 'verified', stale: false },
+      { share_asof_mode: 'display_compat', adjustment: 'none', as_of: null, context_status: 'verified', stale: true },
+      { share_asof_mode: 'display_compat', adjustment: 'none', as_of: null, context_status: 'unavailable', stale: false },
+    ]
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
+    act(() => currentEs().emitOpen())
+    let ts = 1_792_000_300_000
+    for (const extra of dirtyExtras) {
+      ts += 1000
+      const frozen = makeDaily(SYMBOL_A, 20, extra)
+      // 每轮清键重置，保证 setQueryData 后缓存引用即 frozen 本体（结构共享不改写引用）
+      client.removeQueries({ queryKey: key })
+      client.setQueryData(key, frozen)
+      await tick(ts)
+      // 数据层校验被删（M3）时此处会发起请求并被合并 → 双重红灯
+      if (latestState.calls.length > 0) await resolveLatest(21.11)
+      expect(latestState.calls).toHaveLength(0)
+      expect(client.getQueryData(key)).toBe(frozen)
+      expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBeUndefined()
+    }
+  })
+
+  it('P3-1/M7：干净 legacy 缓存放行后，latest 回包自身 strict_pit/stale/unavailable/历史 as_of → 0 写入', async () => {
+    const key = QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null)
+    const clean = makeDaily(SYMBOL_A, 20)
+    client.setQueryData(key, clean)
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
+    act(() => currentEs().emitOpen())
+    const dirtyPayloads = [
+      { share_asof_mode: 'strict_pit' },
+      { stale: true },
+      { context_status: 'unavailable' },
+      { as_of: '2026-12-29' },
+    ]
+    let ts = 1_792_000_400_000
+    for (const extra of dirtyPayloads) {
+      ts += 1000
+      await tick(ts)
+      expect(latestState.calls).toHaveLength(1)
+      await resolveLatest(21.11, extra)
+      // latest 自身 PIT 校验被删（M7）时 strict_pit 回包会写缓存与 latestKey → 双重红灯
+      expect(client.getQueryData(key)).toBe(clean)
+      expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBeUndefined()
+    }
+  })
+
+  it('P3-2：latest 未回显 adjustment（缺省前复权）→ legacy 无显式声明缓存正常更新，显式 none PIT 缓存 0 字节污染', async () => {
+    const legacyKey = QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null)
+    const pitNoneKey = [...legacyKey, null, 'display_compat', 'none', 'snap-1']
+    const legacy = makeDaily(SYMBOL_A, 20)
+    const pitNone = makeDaily(SYMBOL_A, 30, {
+      share_asof_mode: 'display_compat', adjustment: 'none', as_of: null,
+      context_status: 'verified', stale: false,
+    })
+    client.setQueryData(legacyKey, legacy)
+    client.setQueryData(pitNoneKey, pitNone)
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
+    act(() => currentEs().emitOpen())
+    await tick(1_792_000_500_000)
+    expect(latestState.calls).toHaveLength(1)
+    // 完全不含 adjustment 字段的回包 = 真实后端缺省前复权行为
+    const payload = await resolveLatestRaw({
+      symbol: SYMBOL_A,
+      row: { date: '2026-12-30', open: 21.11, high: 21.11, low: 21.11, close: 21.11, volume: 1000 },
+    })
+    // legacy 无显式声明缓存（同为缺省前复权口径）正常合并
+    expect(client.getQueryData<any>(legacyKey)?.rows.at(-1)?.close).toBe(21.11)
+    // 显式声明 adjustment:'none'（原始价）的 PIT 缓存 fail-closed 0 字节污染
+    expect(client.getQueryData(pitNoneKey)).toBe(pitNone)
+    expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBe(payload)
   })
 })

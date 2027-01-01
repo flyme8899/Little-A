@@ -231,6 +231,14 @@ function hasExplicitPitContext(d: unknown): boolean {
   )
 }
 
+/**
+ * 解析缓存口径。
+ *
+ * P3-2 后端对接口径（main@148448ba 实测）：`GET /api/kline/daily/latest` 当前不接受
+ * 也不回显 `adjustment`，且后端缺省实际返回**前复权** OHLC；legacy 无显式 `adjustment`
+ * 声明的旧缓存同样默认前复权口径。因此本函数返回的 `'none'` 仅代表「无显式声明的
+ * legacy 默认口径」，真实复权语义以 P3-2 合并段的无回显 fail-closed 规则为准。
+ */
 function resolveCachedAdjustment(data: unknown, queryKey: readonly unknown[]): unknown {
   if (data && typeof data === 'object' && _hasOwn(data as object, 'adjustment')) {
     return (data as Record<string, unknown>).adjustment
@@ -239,6 +247,15 @@ function resolveCachedAdjustment(data: unknown, queryKey: readonly unknown[]): u
   const cs = _parseChartStateDimension(queryKey[5])
   if (cs && cs.adjustment !== undefined) return cs.adjustment
   return 'none'
+}
+
+/** P3-2：缓存是否在 data / queryKey[8]（PIT 尾）/ cs.adjustment 任一处显式声明了 adjustment 口径。 */
+function _hasExplicitAdjustmentDeclaration(data: unknown, queryKey: readonly unknown[]): boolean {
+  if (data && typeof data === 'object' && _hasOwn(data as object, 'adjustment')) return true
+  if (queryKey.length >= 10 && queryKey[8] !== undefined && queryKey[8] !== null) return true
+  const cs = _parseChartStateDimension(queryKey[5])
+  if (cs && cs.adjustment !== undefined && cs.adjustment !== null) return true
+  return false
 }
 
 // ===== 焦点股票注册表 (个股对话框用) =====
@@ -403,15 +420,26 @@ export function useQuoteStream(
               if (latestRecord.stale === true || latestRecord.context_status === 'unavailable') return
               const latestAsOf = latestRecord.as_of
               if (latestAsOf !== undefined && latestAsOf !== null && latestAsOf !== '' && latestAsOf !== todayCn) return
-              const latestAdjustment = _hasOwn(latestRecord, 'adjustment') ? latestRecord.adjustment : 'none'
-              if (latestAdjustment !== 'none' && latestAdjustment !== 'forward') return
+              // P3-2：区分 latest 响应是否显式回显 adjustment。
+              // 回显合法 none/forward → 按精确相等口径合并同口径缓存；
+              // 未回显（真实后端缺省实际返回前复权价）→ latestAdjustment=null，仅允许合并进
+              // 无显式 adjustment 声明的 legacy 旧缓存（同为后端默认前复权口径），
+              // 对任何显式声明 none/forward 的 PIT/chartState 缓存 fail-closed 跳过写入（防复权混价）。
+              const latestEchoesAdjustment = _hasOwn(latestRecord, 'adjustment')
+                && (latestRecord.adjustment === 'none' || latestRecord.adjustment === 'forward')
+              if (_hasOwn(latestRecord, 'adjustment') && !latestEchoesAdjustment) return
+              const latestAdjustment: 'none' | 'forward' | null = latestEchoesAdjustment
+                ? latestRecord.adjustment as 'none' | 'forward'
+                : null
               const latestDate = String(latest.row.date).slice(0, 10)
               const latestKey = klineDailyLatestQueryOptions(symbol).queryKey
               const currentLatest = qc.getQueryData<KlineDailyLatestResponse>(latestKey)
               if (currentLatest && !_isSseMergeAllowedForCachedData(symbol, currentLatest, todayCn)) return
               const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
               const eligibleQueries = queries.filter(q =>
-                _isQueryEligible(q.queryKey, q.state.data, latestAdjustment, todayCn, symbol),
+                (latestAdjustment === null && _hasExplicitAdjustmentDeclaration(q.state.data, q.queryKey))
+                  ? false
+                  : _isQueryEligible(q.queryKey, q.state.data, latestAdjustment ?? 'none', todayCn, symbol),
               )
               const candidateDates = [
                 currentLatest?.row?.date,
@@ -441,7 +469,7 @@ export function useQuoteStream(
                 const end = String(query.queryKey[3] ?? '')
                 if (latestDate < start || latestDate > end) continue
                 const currentData = qc.getQueryData<KlineDailyResponse>(query.queryKey)
-                if (currentData && !_isQueryEligible(query.queryKey, currentData, latestAdjustment, todayCn, symbol)) continue
+                if (currentData && !_isQueryEligible(query.queryKey, currentData, latestAdjustment ?? 'none', todayCn, symbol)) continue
                 qc.setQueryData<KlineDailyResponse>(
                   query.queryKey,
                   current => mergeLatestKlineRow(current, latest, { version: eventTs, acceptedVersion }),

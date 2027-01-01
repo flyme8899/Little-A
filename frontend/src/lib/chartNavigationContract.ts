@@ -120,10 +120,10 @@ function deepFreeze<T>(value: T): T {
 /**
  * 严格解析 6 元组图表定位目标。
  * 默认只接受真实 `source_snapshot_hash`；`bar_data_hash` 一律不得冒充。
+ * `symbol` / `source_snapshot_hash` / `rule_version` 统一非空非纯空白校验并在冻结输出中 trim。
  */
 export function resolveChartNavigationTarget(
   input: unknown,
-  options?: { readonly allowBarDataHashFallback?: boolean },
 ): ChartNavigationResult {
   if (!isPlainObject(input)) return unavailable('missing_target')
 
@@ -135,9 +135,6 @@ export function resolveChartNavigationTarget(
   if (hashMissing && 'bar_data_hash' in input) {
     return unavailable('bar_data_hash_not_accepted')
   }
-  if (options?.allowBarDataHashFallback === true) {
-    return unavailable('bar_data_hash_not_accepted')
-  }
 
   for (const field of REQUIRED_FIELDS) {
     if (!(field in input) || input[field] === undefined || input[field] === null) {
@@ -147,29 +144,29 @@ export function resolveChartNavigationTarget(
 
   const { symbol, bar_time, adjustment, as_of, source_snapshot_hash, rule_version } = input
 
-  if (typeof symbol !== 'string' || symbol.trim().length === 0) return unavailable('invalid_symbol')
+  const symbolTrimmed = typeof symbol === 'string' ? symbol.trim() : ''
+  if (symbolTrimmed.length === 0) return unavailable('invalid_symbol')
   if (!isValidBarTime(bar_time)) return unavailable('invalid_bar_time')
   if (!isIsoDate(as_of)) return unavailable('invalid_as_of')
   if (adjustment !== 'none' && adjustment !== 'forward') return unavailable('invalid_adjustment')
-  if (
-    typeof source_snapshot_hash !== 'string'
-    || source_snapshot_hash.trim().length === 0
-  ) {
+  const hashTrimmed = typeof source_snapshot_hash === 'string' ? source_snapshot_hash.trim() : ''
+  if (hashTrimmed.length === 0) {
     return unavailable('invalid_source_snapshot_hash')
   }
-  if (typeof rule_version !== 'string' || rule_version.trim().length === 0) {
+  const ruleTrimmed = typeof rule_version === 'string' ? rule_version.trim() : ''
+  if (ruleTrimmed.length === 0) {
     return unavailable('invalid_rule_version')
   }
 
   return Object.freeze({
     status: 'ready',
     target: deepFreeze<ChartNavigationTarget>({
-      symbol: symbol.trim(),
+      symbol: symbolTrimmed,
       bar_time,
       adjustment,
       as_of,
-      source_snapshot_hash,
-      rule_version,
+      source_snapshot_hash: hashTrimmed,
+      rule_version: ruleTrimmed,
     }),
   })
 }
