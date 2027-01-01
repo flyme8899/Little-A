@@ -3,8 +3,10 @@
  *
  * 设计边界：
  * - 全部导出均为纯前端只读/无副作用封装，默认 OFF 时零额外请求、零持久化、零开关读写。
- * - `source_snapshot_hash` 仅承接上游真实回显；缺失严格 `null` + `context_status: 'unavailable'`，
+ * - `source_snapshot_hash` 仅承接上游真实回显的选股快照原串；缺失严格 `null` + `context_status: 'unavailable'`，
  *   严禁以空串、前端重算、或 `bar_data_hash` / `snapshot_version` 冒充回填。
+ * - rollup 端点 `source_snapshot_hash` 按 Item 181 实为 K 线柱内容哈希，一律显式映射为 `bar_data_hash`，
+ *   并将 `source_snapshot_hash` 严格锁为 `null`。
  * - `latest_bar_time` 严禁进入任何 queryKey（仅为只读回执）。
  * - HTTP 422 由底层 ApiError 原样抛出，不降级重发。
  */
@@ -19,7 +21,7 @@ import { QK } from '@/lib/queryKeys'
 export type KlinePitAdjustment = ChartStateAdjustment
 export type KlinePitShareAsofMode = ChartStateShareAsofMode
 export type KlinePitContextStatus = 'verified' | 'unavailable'
-export type KlineRollupInterval = 'week' | 'month'
+export type KlineRollupPeriod = 'week' | 'month'
 
 export interface KlinePitRequestContext {
   readonly as_of?: string | null
@@ -45,17 +47,29 @@ export interface KlineDailyPitResponse extends KlinePitContextResult {
 }
 
 export interface KlineRollupBar {
+  readonly period_start: string | null
+  readonly period_end: string | null
+  readonly first_bar_time: string | null
+  readonly last_bar_time: string | null
+  readonly bar_count: number
+  readonly expected_trading_days: number
+  readonly is_closed: boolean
+  readonly coverage: string | null
   readonly [key: string]: unknown
 }
 
 export interface KlineRollupResponse extends KlinePitContextResult {
   readonly symbol: string
-  readonly interval: KlineRollupInterval
-  readonly is_closed: boolean
+  readonly period: KlineRollupPeriod
+  readonly adjustment: KlinePitAdjustment | null
+  readonly timezone: string | null
+  readonly as_of: string | null
   readonly data_synced_as_of: string | null
-  readonly period_start: string | null
-  readonly period_end: string | null
-  readonly coverage: unknown
+  readonly has_provisional_bar: boolean
+  readonly provisional_notice: string | null
+  readonly exclude_provisional: boolean
+  readonly excluded_provisional_bars: number
+  readonly dropped_invalid_rows: number
   readonly bars: readonly KlineRollupBar[]
   readonly [key: string]: unknown
 }
@@ -67,16 +81,11 @@ export interface FetchKlinePitOptions extends KlinePitRequestContext {
   readonly signal?: AbortSignal
 }
 
-export interface FetchKlineRollupParams extends KlinePitRequestContext {
-  readonly interval: KlineRollupInterval
-  readonly limit?: number
-}
-
-export interface KlineQueryTail {
-  readonly as_of: string | null
-  readonly share_asof_mode: string | null
-  readonly adjustment: string | null
-  readonly source_snapshot_hash: string | null
+export interface FetchKlineRollupParams {
+  readonly period: KlineRollupPeriod
+  readonly adjustment: KlinePitAdjustment
+  readonly as_of?: string | null
+  readonly exclude_provisional?: boolean
 }
 
 const VALID_ADJUSTMENTS: ReadonlySet<string> = new Set(['none', 'forward'])
@@ -109,6 +118,13 @@ function normalizeSourceSnapshotHash(value: string | null | undefined): string |
   if (value === undefined || value === null || value === '') return null
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new ApiError('source_snapshot_hash 必须为非空字符串或 null', 422)
+  }
+  return value
+}
+
+function normalizePeriod(value: unknown): KlineRollupPeriod {
+  if (value !== 'week' && value !== 'month') {
+    throw new ApiError('period 仅支持 week 或 month', 422)
   }
   return value
 }
@@ -148,21 +164,18 @@ export function buildKlineQueryKey(
   return context ? [...base, ...buildKlinePitQueryTail(context)] as const : base
 }
 
-/** 只读周/月 rollup 独立 queryKey（与前段分开，PIT 四维严格末尾追加）。 */
+/** 只读周/月 rollup 独立 queryKey（严格按真实 period + exclude_provisional + 四维 PIT 尾构造）。 */
 export function buildKlineRollupQueryKey(
   symbol: string,
-  interval: KlineRollupInterval,
+  period: KlineRollupPeriod,
   params?: Partial<FetchKlineRollupParams> | null,
 ) {
-  const limit = params?.limit === undefined || params.limit === null ? null : params.limit
-  if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1)) {
-    throw new ApiError('limit 必须为正整数', 422)
-  }
+  const p = normalizePeriod(period)
   return [
     'kline-rollup',
     symbol,
-    interval,
-    limit,
+    p,
+    params?.exclude_provisional === true,
     ...buildKlinePitQueryTail(params),
   ] as const
 }
@@ -180,30 +193,51 @@ function appendContextParams(query: URLSearchParams, context: KlinePitRequestCon
 }
 
 /**
- * 从响应中提取可验证上下文。只有 `adjustment` 与 `source_snapshot_hash` 均由后端真实回显，
- * 才标记 `context_status: 'verified'`；否则严格 `unavailable` + `source_snapshot_hash: null`。
+ * 从响应中提取可验证上下文。请求中显式传入的 as_of / share_asof_mode / adjustment /
+ * source_snapshot_hash 必须逐项精确回显一致；任一缺失或不一致一律
+ * `context_status: 'unavailable'` + `source_snapshot_hash: null`。
  * `bar_data_hash` 单独保留，绝不冒充 `source_snapshot_hash`。
  */
-function extractContextStatus(payload: Record<string, unknown>, expected: KlinePitRequestContext): KlinePitContextResult {
+function extractContextStatus(
+  payload: Record<string, unknown>,
+  expected: KlinePitRequestContext,
+  options?: { readonly ignoreBarHashEcho?: boolean; readonly forceUnavailable?: boolean },
+): KlinePitContextResult {
   const rawHash = payload.source_snapshot_hash
   const echoedHash = typeof rawHash === 'string' && rawHash.trim().length > 0 ? rawHash : null
   const echoedAdjustment = payload.adjustment
-  const adjustmentOk = expected.adjustment === undefined || expected.adjustment === null
-    ? typeof echoedAdjustment === 'string' && VALID_ADJUSTMENTS.has(echoedAdjustment)
-    : echoedAdjustment === expected.adjustment
-  const verified = adjustmentOk && echoedHash !== null
+  const echoedShareMode = payload.share_asof_mode
+  const echoedAsOf = payload.as_of
   const rawBarHash = payload.bar_data_hash
+
+  const checkAdjustment = expected.adjustment === undefined || expected.adjustment === null
+    ? echoedAdjustment === undefined || (typeof echoedAdjustment === 'string' && VALID_ADJUSTMENTS.has(echoedAdjustment))
+    : echoedAdjustment === expected.adjustment
+  const checkShare = expected.share_asof_mode === undefined || expected.share_asof_mode === null
+    ? true
+    : echoedShareMode === expected.share_asof_mode
+  const checkAsOf = expected.as_of === undefined || expected.as_of === null
+    ? true
+    : echoedAsOf === expected.as_of
+  const checkHash = expected.source_snapshot_hash === undefined || expected.source_snapshot_hash === null
+    ? true
+    : !options?.ignoreBarHashEcho && echoedHash === expected.source_snapshot_hash
+
+  const verified = checkAdjustment && checkShare && checkAsOf && checkHash && echoedHash !== null
+    && !options?.forceUnavailable
   return Object.freeze({
     context_status: verified ? 'verified' : 'unavailable',
     source_snapshot_hash: verified ? echoedHash : null,
     adjustment: typeof echoedAdjustment === 'string' && VALID_ADJUSTMENTS.has(echoedAdjustment)
       ? echoedAdjustment as KlinePitAdjustment
       : null,
-    share_asof_mode: typeof payload.share_asof_mode === 'string' && VALID_SHARE_ASOF_MODES.has(payload.share_asof_mode)
-      ? payload.share_asof_mode as KlinePitShareAsofMode
+    share_asof_mode: typeof echoedShareMode === 'string' && VALID_SHARE_ASOF_MODES.has(echoedShareMode)
+      ? echoedShareMode as KlinePitShareAsofMode
       : null,
-    as_of: typeof payload.as_of === 'string' && isStrictCalendarDate(payload.as_of) ? payload.as_of : null,
-    bar_data_hash: typeof rawBarHash === 'string' && rawBarHash.trim().length > 0 ? rawBarHash : null,
+    as_of: typeof echoedAsOf === 'string' && isStrictCalendarDate(echoedAsOf) ? echoedAsOf : null,
+    bar_data_hash: typeof rawBarHash === 'string' && rawBarHash.trim().length > 0
+      ? rawBarHash
+      : options?.ignoreBarHashEcho && echoedHash !== null ? echoedHash : null,
   })
 }
 
@@ -220,6 +254,8 @@ export async function fetchKlineDailyPit(
   }
   const query = new URLSearchParams({ symbol })
   if (options.dateRange) {
+    normalizeOptionalDate(options.dateRange.start, 'dateRange.start')
+    normalizeOptionalDate(options.dateRange.end, 'dateRange.end')
     query.set('start_date', options.dateRange.start)
     query.set('end_date', options.dateRange.end)
   } else if (options.days !== undefined) {
@@ -241,43 +277,60 @@ export async function fetchKlineDailyPit(
 }
 
 /**
- * 只读周/月 rollup 请求（严格对接 PR #351 `GET /api/kline/{symbol}/rollup`）。
- * `bar_data_hash` 只作为内容哈希独立透出，绝不回填 `source_snapshot_hash`。
+ * 只读周/月 rollup 请求，严格对接真实 `GET /api/kline/{symbol}/rollup`：
+ * 查询参数为 `period`('week'|'month') / `adjustment`('none'|'forward') / `as_of?` / `exclude_provisional?`。
+ * 真实响应的 `source_snapshot_hash` 实为 K 线柱内容 sha256，按 Item 181 一律显式映射到
+ * `bar_data_hash`，并将 `source_snapshot_hash` 严格保持 `null`（绝不混充选股快照哈希）。
  */
 export async function fetchKlineRollup(
   symbol: string,
   params: FetchKlineRollupParams,
   signal?: AbortSignal,
 ): Promise<KlineRollupResponse> {
-  if (params.adjustment !== undefined && params.adjustment !== null) {
-    assertKlinePitAdjustment(params.adjustment)
-  }
-  if (params.interval !== 'week' && params.interval !== 'month') {
-    throw new ApiError('interval 仅支持 week 或 month', 422)
-  }
-  const query = new URLSearchParams({ interval: params.interval })
-  appendContextParams(query, params)
-  if (params.limit !== undefined && params.limit !== null) {
-    if (!Number.isSafeInteger(params.limit) || params.limit < 1) {
-      throw new ApiError('limit 必须为正整数', 422)
-    }
-    query.set('limit', String(params.limit))
-  }
+  const period = normalizePeriod(params.period)
+  assertKlinePitAdjustment(params.adjustment)
+  const asOf = normalizeOptionalDate(params.as_of, 'as_of')
+  const query = new URLSearchParams({ period, adjustment: params.adjustment })
+  if (asOf !== null) query.set('as_of', asOf)
+  if (params.exclude_provisional === true) query.set('exclude_provisional', 'true')
+
   const payload = await request<Record<string, unknown>>(
     `/api/kline/${encodeURIComponent(symbol)}/rollup?${query}`,
     { ...(signal ? { signal } : {}), quiet: true },
   )
+  const rawBars = Array.isArray(payload.bars) ? payload.bars : []
+  const bars = rawBars.map((bar) => {
+    const b = (bar && typeof bar === 'object' ? bar : {}) as Record<string, unknown>
+    return Object.freeze({
+      ...b,
+      period_start: typeof b.period_start === 'string' ? b.period_start : null,
+      period_end: typeof b.period_end === 'string' ? b.period_end : null,
+      first_bar_time: typeof b.first_bar_time === 'string' ? b.first_bar_time : null,
+      last_bar_time: typeof b.last_bar_time === 'string' ? b.last_bar_time : null,
+      bar_count: typeof b.bar_count === 'number' ? b.bar_count : 0,
+      expected_trading_days: typeof b.expected_trading_days === 'number' ? b.expected_trading_days : 0,
+      is_closed: b.is_closed === true,
+      coverage: typeof b.coverage === 'string' ? b.coverage : null,
+    }) as KlineRollupBar
+  })
+  const context = extractContextStatus(payload, {
+    adjustment: params.adjustment,
+    as_of: asOf,
+  }, { ignoreBarHashEcho: true, forceUnavailable: true })
   return Object.freeze({
     ...payload,
+    ...context,
     symbol: String(payload.symbol ?? symbol),
-    interval: params.interval,
-    is_closed: payload.is_closed === true,
+    period,
+    timezone: typeof payload.timezone === 'string' ? payload.timezone : null,
     data_synced_as_of: typeof payload.data_synced_as_of === 'string' ? payload.data_synced_as_of : null,
-    period_start: typeof payload.period_start === 'string' ? payload.period_start : null,
-    period_end: typeof payload.period_end === 'string' ? payload.period_end : null,
-    coverage: payload.coverage ?? null,
-    bars: Array.isArray(payload.bars) ? payload.bars : [],
-    ...extractContextStatus(payload, params),
+    has_provisional_bar: payload.has_provisional_bar === true,
+    provisional_notice: typeof payload.provisional_notice === 'string' ? payload.provisional_notice : null,
+    exclude_provisional: params.exclude_provisional === true,
+    excluded_provisional_bars: typeof payload.excluded_provisional_bars === 'number' ? payload.excluded_provisional_bars : 0,
+    dropped_invalid_rows: typeof payload.dropped_invalid_rows === 'number' ? payload.dropped_invalid_rows : 0,
+    bars: Object.freeze(bars),
+    source_snapshot_hash: null,
   }) as KlineRollupResponse
 }
 

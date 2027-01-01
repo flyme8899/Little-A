@@ -73,8 +73,13 @@ function unavailable(reason_code: ChartNavigationReasonCode): ChartNavigationRes
   })
 }
 
-/** 校验真实公历日期时间：YYYY-MM-DD / YYYY-MM-DD HH:MM(:SS)? / ISO8601 日期时间。 */
+/** 严格 `YYYY-MM-DD` 且为真实公历日期（含闰年判断）；用于 as_of 与 bar_time 的日期段。 */
 export function isIsoDate(value: unknown): value is string {
+  return typeof value === 'string' && isStrictCalendarDate(value)
+}
+
+/** 校验真实日历时间：YYYY-MM-DD / YYYY-MM-DD HH:MM(:SS)? / ISO8601 日期时间。 */
+export function isValidBarTime(value: unknown): value is string {
   if (typeof value !== 'string') return false
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return isStrictCalendarDate(value)
   const spaced = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value)
@@ -122,11 +127,12 @@ export function resolveChartNavigationTarget(
 ): ChartNavigationResult {
   if (!isPlainObject(input)) return unavailable('missing_target')
 
-  // 显式拒绝 bar_data_hash 冒充 source_snapshot_hash（即使 source_snapshot_hash 同时缺失）
-  if (
-    !('source_snapshot_hash' in input)
-    && 'bar_data_hash' in input
-  ) {
+  // 显式拒绝 bar_data_hash 冒充 source_snapshot_hash（缺失、null、空串/空白均不得用 K 线哈希顶替）
+  const rawHash = input.source_snapshot_hash
+  const hashMissing = !('source_snapshot_hash' in input)
+    || rawHash === undefined || rawHash === null
+    || (typeof rawHash === 'string' && rawHash.trim().length === 0)
+  if (hashMissing && 'bar_data_hash' in input) {
     return unavailable('bar_data_hash_not_accepted')
   }
   if (options?.allowBarDataHashFallback === true) {
@@ -142,7 +148,7 @@ export function resolveChartNavigationTarget(
   const { symbol, bar_time, adjustment, as_of, source_snapshot_hash, rule_version } = input
 
   if (typeof symbol !== 'string' || symbol.trim().length === 0) return unavailable('invalid_symbol')
-  if (!isIsoDate(bar_time)) return unavailable('invalid_bar_time')
+  if (!isValidBarTime(bar_time)) return unavailable('invalid_bar_time')
   if (!isIsoDate(as_of)) return unavailable('invalid_as_of')
   if (adjustment !== 'none' && adjustment !== 'forward') return unavailable('invalid_adjustment')
   if (
@@ -158,7 +164,7 @@ export function resolveChartNavigationTarget(
   return Object.freeze({
     status: 'ready',
     target: deepFreeze<ChartNavigationTarget>({
-      symbol,
+      symbol: symbol.trim(),
       bar_time,
       adjustment,
       as_of,

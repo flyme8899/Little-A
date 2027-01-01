@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   isIsoDate,
+  isValidBarTime,
   resolveChartNavigationTarget,
   type ChartNavigationTarget,
 } from './chartNavigationContract'
@@ -28,8 +29,8 @@ function expectUnavailable(result: ReturnType<typeof resolveChartNavigationTarge
 }
 
 describe('B-02 6 元组严格定位契约', () => {
-  it('完整合法六元组 → ready + 递归冻结 target', () => {
-    const result = resolveChartNavigationTarget({ ...VALID })
+  it('完整合法六元组 → ready + 递归冻结 target + symbol 去空', () => {
+    const result = resolveChartNavigationTarget({ ...VALID, symbol: '  600000.SH  ' })
     expect(result.status).toBe('ready')
     if (result.status === 'ready') {
       expect(result.target).toEqual(VALID)
@@ -43,15 +44,21 @@ describe('B-02 6 元组严格定位契约', () => {
     expectUnavailable(resolveChartNavigationTarget({ ...VALID, source_snapshot_hash: null }), 'missing_field')
   })
 
-  it('bar_data_hash 试图冒充 source_snapshot_hash → unavailable，不得回填', () => {
+  it('bar_data_hash 试图冒充 source_snapshot_hash → unavailable，不得回填（含 null / 空串）', () => {
     const { source_snapshot_hash: _drop, ...withoutHash } = VALID
     expectUnavailable(resolveChartNavigationTarget({ ...withoutHash, bar_data_hash: 'bar-hash' }), 'bar_data_hash_not_accepted')
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, source_snapshot_hash: null, bar_data_hash: 'bar-hash' }), 'bar_data_hash_not_accepted')
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, source_snapshot_hash: '', bar_data_hash: 'bar-hash' }), 'bar_data_hash_not_accepted')
     expect(resolveChartNavigationTarget({ ...VALID, bar_data_hash: 'bar-hash' }).status).toBe('ready')
   })
 
-  it('真实日历循环校验拒绝 2026-02-31（as_of 与 bar_time）', () => {
+  it('as_of 仅严格 YYYY-MM-DD；真实日历循环校验拒绝 2026-02-31', () => {
     expect(isIsoDate('2026-02-31')).toBe(false)
     expect(isIsoDate('2024-02-29')).toBe(true)
+    expect(isIsoDate('2026-12-31T15:00:00+08:00')).toBe(false)
+    expect(isValidBarTime('2026-12-31T15:00:00+08:00')).toBe(true)
+    expect(isValidBarTime('2026-02-31 15:00:00')).toBe(false)
+    expectUnavailable(resolveChartNavigationTarget({ ...VALID, as_of: '2026-12-31T15:00:00+08:00' }), 'invalid_as_of')
     expectUnavailable(resolveChartNavigationTarget({ ...VALID, as_of: '2026-02-31' }), 'invalid_as_of')
     expectUnavailable(resolveChartNavigationTarget({ ...VALID, bar_time: '2026-02-31 15:00:00' }), 'invalid_bar_time')
     expectUnavailable(resolveChartNavigationTarget({ ...VALID, bar_time: '2026-12-31T25:00:00+08:00' }), 'invalid_bar_time')

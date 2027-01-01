@@ -20,56 +20,137 @@ import {
   isKlineContextVerified,
   type FetchKlineRollupParams,
 } from './kline'
+import { klineDailyQueryOptions } from '@/lib/kline'
+import { shouldPersistQuery } from '@/lib/queryPersist'
 import { QK } from '@/lib/queryKeys'
 
 const VALID: FetchKlineRollupParams = {
-  interval: 'week',
+  period: 'month',
   adjustment: 'none',
-  share_asof_mode: 'strict_pit',
   as_of: '2026-12-31',
-  source_snapshot_hash: 'snap-abc123',
-  limit: 20,
+  exclude_provisional: true,
 }
+
+const REAL_ROLLUP_PAYLOAD = {
+  symbol: '600000.SH',
+  period: 'month',
+  adjustment: 'none',
+  timezone: 'Asia/Shanghai',
+  as_of: '2026-12-31',
+  data_synced_as_of: '2026-12-31',
+  source_snapshot_hash: 'bars-sha256-999',
+  has_provisional_bar: false,
+  provisional_notice: null,
+  exclude_provisional: true,
+  excluded_provisional_bars: 0,
+  dropped_invalid_rows: 0,
+  bars: [{
+    period_start: '2026-12-01',
+    period_end: '2026-12-31',
+    first_bar_time: '2026-12-01',
+    last_bar_time: '2026-12-31',
+    bar_count: 23,
+    expected_trading_days: 23,
+    is_closed: true,
+    coverage: 'full',
+  }],
+}
+
+const persistFalse = (queryKey: readonly unknown[]) =>
+  expect(shouldPersistQuery({ queryKey, state: { status: 'success' } })).toBe(false)
 
 beforeEach(() => { requestMock.fn.mockReset() })
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('P2-1 全上下文透传与诚实缺值', () => {
+  it('真实 PR #351 /rollup 契约：period/adjustment/as_of/exclude_provisional 与 per-bar 字段完整透出，bar 哈希映射为 bar_data_hash 且 source_snapshot_hash 严格 null', async () => {
+    requestMock.fn.mockResolvedValue(REAL_ROLLUP_PAYLOAD)
+    const res = await fetchKlineRollup('600000.SH', VALID)
+    expect(res.period).toBe('month')
+    expect(res.timezone).toBe('Asia/Shanghai')
+    expect(res.as_of).toBe('2026-12-31')
+    expect(res.data_synced_as_of).toBe('2026-12-31')
+    expect(res.has_provisional_bar).toBe(false)
+    expect(res.provisional_notice).toBeNull()
+    expect(res.exclude_provisional).toBe(true)
+    expect(res.excluded_provisional_bars).toBe(0)
+    expect(res.dropped_invalid_rows).toBe(0)
+    expect(res.bar_data_hash).toBe('bars-sha256-999')
+    expect(res.source_snapshot_hash).toBeNull()
+    expect(res.context_status).toBe('unavailable')
+    expect(res.bars).toHaveLength(1)
+    expect(res.bars[0].period_start).toBe('2026-12-01')
+    expect(res.bars[0].period_end).toBe('2026-12-31')
+    expect(res.bars[0].first_bar_time).toBe('2026-12-01')
+    expect(res.bars[0].last_bar_time).toBe('2026-12-31')
+    expect(res.bars[0].bar_count).toBe(23)
+    expect(res.bars[0].expected_trading_days).toBe(23)
+    expect(res.bars[0].is_closed).toBe(true)
+    expect(res.bars[0].coverage).toBe('full')
+    const [url, init] = requestMock.fn.mock.calls[0]
+    expect(url).toContain('/api/kline/600000.SH/rollup?')
+    expect(url).toContain('period=month')
+    expect(url).not.toContain('interval=')
+    expect(url).toContain('adjustment=none')
+    expect(url).toContain('as_of=2026-12-31')
+    expect(url).toContain('exclude_provisional=true')
+    expect(url).not.toContain('limit=')
+    expect(init.signal).toBeUndefined()
+  })
+
+  it('period 非法同步拒绝；HTTP 422 原样抛出且不重发', async () => {
+    expect(() => buildKlineRollupQueryKey('600000.SH', 'day' as any)).toThrow(ApiError)
+    await expect(fetchKlineRollup('600000.SH', { ...VALID, period: 'day' as any })).rejects.toMatchObject({ status: 422 })
+    expect(requestMock.fn).toHaveBeenCalledTimes(0)
+    requestMock.fn.mockRejectedValueOnce(new ApiError('口径不支持', 422))
+    await expect(fetchKlineRollup('600000.SH', VALID)).rejects.toMatchObject({ status: 422 })
+    expect(requestMock.fn).toHaveBeenCalledTimes(1)
+  })
+
   it('完整回显上下文 → verified 且 source_snapshot_hash 原样保留', async () => {
     requestMock.fn.mockResolvedValue({
       symbol: '600000.SH',
-      interval: 'week',
-      is_closed: true,
-      data_synced_as_of: '2026-12-31',
-      period_start: '2026-12-28',
-      period_end: '2026-12-31',
-      coverage: 'full',
-      bars: [{ period_end: '2026-12-31' }],
+      rows: [{ date: '2026-12-31' }],
       adjustment: 'none',
       share_asof_mode: 'strict_pit',
       as_of: '2026-12-31',
       source_snapshot_hash: 'snap-abc123',
-      bar_data_hash: 'bar-hash-999',
     })
-    const res = await fetchKlineRollup('600000.SH', VALID)
+    const res = await fetchKlineDailyPit('600000.SH', {
+      adjustment: 'none',
+      as_of: '2026-12-31',
+      share_asof_mode: 'strict_pit',
+      source_snapshot_hash: 'snap-abc123',
+    })
     expect(res.context_status).toBe('verified')
     expect(res.source_snapshot_hash).toBe('snap-abc123')
-    expect(res.bar_data_hash).toBe('bar-hash-999')
-    expect(res.is_closed).toBe(true)
-    expect(res.data_synced_as_of).toBe('2026-12-31')
-    expect(res.period_start).toBe('2026-12-28')
-    expect(res.period_end).toBe('2026-12-31')
-    expect(res.coverage).toBe('full')
-    expect(res.bars).toHaveLength(1)
-    const [url, init] = requestMock.fn.mock.calls[0]
-    expect(url).toContain('/api/kline/600000.SH/rollup?')
-    expect(url).toContain('interval=week')
-    expect(url).toContain('adjustment=none')
-    expect(url).toContain('as_of=2026-12-31')
-    expect(url).toContain('share_asof_mode=strict_pit')
-    expect(url).toContain('source_snapshot_hash=snap-abc123')
-    expect(url).toContain('limit=20')
-    expect(init.signal).toBeUndefined()
+    expect(isKlineContextVerified(res)).toBe(true)
+  })
+
+  it('显式 PIT 上下文回显 as_of / share_asof_mode / hash / adjustment 任一不一致均 unavailable + 严格 null', async () => {
+    const base = {
+      symbol: '600000.SH', rows: [], adjustment: 'none',
+      share_asof_mode: 'strict_pit', as_of: '2026-12-31',
+      source_snapshot_hash: 'snap-A',
+    }
+    const expected = {
+      adjustment: 'none' as const,
+      as_of: '2026-12-31',
+      share_asof_mode: 'strict_pit' as const,
+      source_snapshot_hash: 'snap-A',
+    }
+    for (const mismatch of [
+      { ...base, as_of: '2026-12-30' },
+      { ...base, share_asof_mode: 'display_compat' },
+      { ...base, source_snapshot_hash: 'snap-B' },
+      { ...base, adjustment: 'forward' },
+      { ...base, source_snapshot_hash: undefined },
+    ]) {
+      requestMock.fn.mockResolvedValueOnce(mismatch)
+      const res = await fetchKlineDailyPit('600000.SH', expected)
+      expect(res.context_status).toBe('unavailable')
+      expect(res.source_snapshot_hash).toBeNull()
+    }
   })
 
   it('旧后端无哈希 / 不回显 adjustment → context_status=unavailable + 严格 null，bar_data_hash 不冒充', async () => {
@@ -89,24 +170,33 @@ describe('P2-1 全上下文透传与诚实缺值', () => {
     expect(res.source_snapshot_hash).toBeNull()
     expect(res.bar_data_hash).toBe('bar-only-hash')
     expect(isKlineContextVerified(res)).toBe(false)
-    const url = requestMock.fn.mock.calls[0][0] as string
-    expect(url).toContain('adjustment=forward')
-    expect(url).toContain('source_snapshot_hash=snap-abc123')
   })
 
-  it('非法 adjustment 同步前置抛错，HTTP 422 原样抛出且不重发', async () => {
+  it('非法 adjustment 同步前置抛错；dateRange 与 as_of 非法日历 2026-02-31 拒收', async () => {
     for (const bad of ['raw', 'qfq', 'hfq', '']) {
       expect(() => assertKlinePitAdjustment(bad)).toThrow(ApiError)
     }
-    expect(() => assertKlinePitAdjustment('none')).not.toThrow()
-    expect(() => assertKlinePitAdjustment('forward')).not.toThrow()
-    requestMock.fn.mockRejectedValueOnce(new ApiError('口径不支持', 422))
-    await expect(fetchKlineRollup('600000.SH', VALID)).rejects.toMatchObject({ status: 422 })
-    expect(requestMock.fn).toHaveBeenCalledTimes(1)
+    expect(() => buildKlinePitQueryTail({ as_of: '2026-02-31', adjustment: 'none' })).toThrow(ApiError)
+    await expect(fetchKlineDailyPit('600000.SH', {
+      adjustment: 'none', dateRange: { start: '2026-02-31', end: '2026-12-31' },
+    })).rejects.toMatchObject({ status: 422 })
+    expect(requestMock.fn).toHaveBeenCalledTimes(0)
   })
 
-  it('非法日历日期 2026-02-31 拒收', () => {
-    expect(() => buildKlinePitQueryTail({ as_of: '2026-02-31', adjustment: 'none' })).toThrow(ApiError)
+  it('klineDailyQueryOptions 显式 pitContext 时 queryFn 透传 PIT 参数与 signal；OFF 时保持原调用', async () => {
+    requestMock.fn.mockResolvedValue({ symbol: '600000.SH', rows: [] })
+    const controller = new AbortController()
+    const pitOpts = klineDailyQueryOptions(
+      '600000.SH', { start: '2026-12-01', end: '2026-12-31' }, '', null,
+      { as_of: '2026-12-31', share_asof_mode: 'strict_pit', adjustment: 'forward', source_snapshot_hash: 'snap-A' },
+    )
+    await pitOpts.queryFn({ signal: controller.signal })
+    const [url, init] = requestMock.fn.mock.calls[0]
+    expect(url).toContain('as_of=2026-12-31')
+    expect(url).toContain('share_asof_mode=strict_pit')
+    expect(url).toContain('adjustment=forward')
+    expect(url).toContain('source_snapshot_hash=snap-A')
+    expect(init.signal).toBe(controller.signal)
   })
 })
 
@@ -124,11 +214,15 @@ describe('queryKey 铁律：四维尾追加、latest_bar_time 禁入、queryPers
     expect(b.slice(base.length)).toEqual(['2026-12-31', 'strict_pit', 'none', 'snap-a'])
     expect(a).not.toEqual(b)
     expect(JSON.stringify(a)).not.toContain('latest_bar_time')
-    const rA = buildKlineRollupQueryKey('600000.SH', 'week', VALID)
-    const rB = buildKlineRollupQueryKey('600000.SH', 'week', { ...VALID, as_of: '2026-12-30' })
-    expect(rA.slice(-4)).toEqual(['2026-12-31', 'strict_pit', 'none', 'snap-abc123'])
+    persistFalse(a)
+    persistFalse(b)
+    const rA = buildKlineRollupQueryKey('600000.SH', 'week', { period: 'week', adjustment: 'none', as_of: '2026-12-31' })
+    const rB = buildKlineRollupQueryKey('600000.SH', 'week', { period: 'week', adjustment: 'none', as_of: '2026-12-30' })
+    expect(rA.slice(-4)).toEqual(['2026-12-31', null, 'none', null])
     expect(rA).not.toEqual(rB)
     expect(JSON.stringify(rA)).not.toContain('latest_bar_time')
+    persistFalse(rA)
+    persistFalse(rB)
   })
 })
 
@@ -145,9 +239,7 @@ describe('快切 10 票 + 延迟第 1 票晚返回', () => {
       pending.push({
         symbol,
         signal,
-        commit: () => {
-          if (seq.isCurrent(n)) latestApplied = symbol
-        },
+        commit: () => { if (seq.isCurrent(n)) latestApplied = symbol },
       })
     }
     expect(aborted).toHaveLength(9)
@@ -155,7 +247,7 @@ describe('快切 10 票 + 延迟第 1 票晚返回', () => {
     expect(pending[9].signal.aborted).toBe(false)
     pending[9].commit()
     expect(latestApplied).toBe('0000010.SZ')
-    pending[0].commit() // 第 1 票迟到，序号已过期
+    pending[0].commit()
     expect(latestApplied).toBe('0000010.SZ')
   })
 

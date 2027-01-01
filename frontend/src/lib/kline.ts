@@ -1,12 +1,13 @@
 /**
  * 默认 OFF 兼容层：保持 `frontend/src/lib/kline.ts` 既有全部导出签名 100% 不变，
- * 零额外请求、零读写任何功能开关、零持久化。PIT 全上下文与 rollup 能力见同目录 `kline.ts`（P2-1）。
+ * 零额外请求、零读写任何功能开关、零持久化。PIT 全上下文与 rollup 能力见 `@/api/kline`（P2-1）。
  */
 import { api, type KlineDailyLatestResponse, type KlineDailyResponse } from '@/lib/api'
 import type { ChartStateV1 } from '@/lib/chartStateV1'
 import { QK } from '@/lib/queryKeys'
 import {
   buildKlineQueryKey,
+  fetchKlineDailyPit,
   type KlinePitRequestContext,
 } from '@/api/kline'
 
@@ -21,9 +22,18 @@ export function klineDailyQueryOptions(
   pitContext?: Partial<KlinePitRequestContext> | null,
 ) {
   const queryKey = buildKlineQueryKey(symbol, dateRange.start, dateRange.end, extColumns, chartState, pitContext)
+  // 统一查询函数类型，保持既有 useQuery 对 TQueryFnData=any 的推断（StockDailyKChart/StockPanel 零改动）
+  const queryFn: (ctx: { signal?: AbortSignal }) => Promise<any> = pitContext
+    ? ({ signal }) => fetchKlineDailyPit(symbol, {
+      dateRange,
+      extColumns,
+      ...pitContext,
+      ...(signal ? { signal } : {}),
+    })
+    : () => api.klineDaily(symbol, undefined, dateRange, extColumns)
   return {
     queryKey,
-    queryFn: () => api.klineDaily(symbol, undefined, dateRange, extColumns),
+    queryFn,
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
