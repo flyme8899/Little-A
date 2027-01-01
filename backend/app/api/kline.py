@@ -1467,7 +1467,7 @@ def sync_symbol(
     return resp
 
 
-@router.post("/sync_batch")
+@router.post("/sync_batch", deprecated=True, description="已废弃：单股同步请改用 POST /api/kline/sync（逐只调用）；批量同步请走每日管线。")
 def sync_batch(
     request: Request,
     symbols: list[str],

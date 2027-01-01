@@ -1042,7 +1042,7 @@ async def build_strategy_stream(req: BuildRequest, request: Request):
 
 
 
-@router.post("/ai/generate")
+@router.post("/ai/generate", deprecated=True, description="已废弃：请改用 /api/strategies/build 配合 /api/strategies/ai/iterate。")
 async def ai_generate(req: AIGenerateRequest, request: Request):
     try:
         gen = AIStrategyGenerator()
