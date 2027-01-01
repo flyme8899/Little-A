@@ -210,8 +210,10 @@ function extractContextStatus(
   const echoedAsOf = payload.as_of
   const rawBarHash = payload.bar_data_hash
 
+  // P2(a)：请求未显式指定 adjustment 时，仍要求后端确实回显合法 adjustment，
+  // 杜绝「未回显却判 verified 且 adjustment: null」的自相矛盾。
   const checkAdjustment = expected.adjustment === undefined || expected.adjustment === null
-    ? echoedAdjustment === undefined || (typeof echoedAdjustment === 'string' && VALID_ADJUSTMENTS.has(echoedAdjustment))
+    ? typeof echoedAdjustment === 'string' && VALID_ADJUSTMENTS.has(echoedAdjustment)
     : echoedAdjustment === expected.adjustment
   const checkShare = expected.share_asof_mode === undefined || expected.share_asof_mode === null
     ? true
@@ -326,7 +328,10 @@ export async function fetchKlineRollup(
     data_synced_as_of: typeof payload.data_synced_as_of === 'string' ? payload.data_synced_as_of : null,
     has_provisional_bar: payload.has_provisional_bar === true,
     provisional_notice: typeof payload.provisional_notice === 'string' ? payload.provisional_notice : null,
-    exclude_provisional: params.exclude_provisional === true,
+    // P2(b)：exclude_provisional 优先读后端真实回显，缺省时回退请求参数
+    exclude_provisional: typeof payload.exclude_provisional === 'boolean'
+      ? payload.exclude_provisional
+      : params.exclude_provisional === true,
     excluded_provisional_bars: typeof payload.excluded_provisional_bars === 'number' ? payload.excluded_provisional_bars : 0,
     dropped_invalid_rows: typeof payload.dropped_invalid_rows === 'number' ? payload.dropped_invalid_rows : 0,
     bars: Object.freeze(bars),

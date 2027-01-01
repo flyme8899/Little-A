@@ -172,6 +172,29 @@ describe('P2-1 全上下文透传与诚实缺值', () => {
     expect(isKlineContextVerified(res)).toBe(false)
   })
 
+  it('P2(a)：未传 expected.adjustment 且后端未回显 adjustment → unavailable + null（即使回显 hash）；回显合法 adjustment 后恢复 verified', async () => {
+    requestMock.fn.mockResolvedValue({ symbol: '600000.SH', rows: [], source_snapshot_hash: 'snap-A' })
+    const res = await fetchKlineDailyPit('600000.SH', { source_snapshot_hash: 'snap-A' })
+    expect(res.context_status).toBe('unavailable')
+    expect(res.source_snapshot_hash).toBeNull()
+    expect(res.adjustment).toBeNull()
+    requestMock.fn.mockResolvedValue({ symbol: '600000.SH', rows: [], source_snapshot_hash: 'snap-A', adjustment: 'none' })
+    const res2 = await fetchKlineDailyPit('600000.SH', { source_snapshot_hash: 'snap-A' })
+    expect(res2.context_status).toBe('verified')
+    expect(res2.adjustment).toBe('none')
+    expect(res2.source_snapshot_hash).toBe('snap-A')
+  })
+
+  it('P2(b)：exclude_provisional 优先读后端真实回显，缺省回退请求参数', async () => {
+    requestMock.fn.mockResolvedValue({ ...REAL_ROLLUP_PAYLOAD, exclude_provisional: false })
+    const res = await fetchKlineRollup('600000.SH', VALID)
+    expect(res.exclude_provisional).toBe(false)
+    const { exclude_provisional: _echo, ...noEcho } = REAL_ROLLUP_PAYLOAD
+    requestMock.fn.mockResolvedValue(noEcho)
+    const res2 = await fetchKlineRollup('600000.SH', VALID)
+    expect(res2.exclude_provisional).toBe(true)
+  })
+
   it('非法 adjustment 同步前置抛错；dateRange 与 as_of 非法日历 2026-02-31 拒收', async () => {
     for (const bad of ['raw', 'qfq', 'hfq', '']) {
       expect(() => assertKlinePitAdjustment(bad)).toThrow(ApiError)

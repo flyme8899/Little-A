@@ -81,21 +81,23 @@ async function tick(ts: number) {
 async function resolveLatest(close: number, extra: Record<string, unknown> = {}, date = '2026-12-30') {
   const call = latestState.calls.splice(0, 1)[0]
   expect(call).toBeTruthy()
+  const payload = {
+    symbol: call.symbol,
+    source: 'live',
+    context_status: 'verified',
+    source_snapshot_hash: 'snap-real-001',
+    share_asof_mode: 'display_compat',
+    adjustment: 'none',
+    as_of: null,
+    stale: false,
+    row: { date, open: close, high: close, low: close, close, volume: 1000 },
+    ...extra,
+  }
   await act(async () => {
-    call.resolve({
-      symbol: call.symbol,
-      source: 'live',
-      context_status: 'verified',
-      source_snapshot_hash: 'snap-real-001',
-      share_asof_mode: 'display_compat',
-      adjustment: 'none',
-      as_of: null,
-      stale: false,
-      row: { date, open: close, high: close, low: close, close, volume: 1000 },
-      ...extra,
-    })
+    call.resolve(payload)
   })
   await settle()
+  return payload
 }
 
 function chartStateDimension(overrides: Record<number, unknown> = {}) {
@@ -156,19 +158,24 @@ describe('P2-2 白名单条件判定', () => {
     expect(isSseMergeAllowedForKey(['kline', SYMBOL_A, '2026-12-01', '2026-12-31', '', chartStateDimension({ 4: '2026-12-29' }), null, null, null, null], 'none', today, SYMBOL_A)).toBe(false)
     expect(isSseMergeAllowedForKey(['kline', SYMBOL_A, '2026-12-01', '2026-12-31', '', chartStateDimension({ 6: 'forward' }), 'none', null, null, null], 'none', today, SYMBOL_A)).toBe(false)
   })
+  it('P1-B：cs 与 PIT 尾部并存冲突（历史 as_of / strict_pit 尾）→ false', () => {
+    const csHead = ['kline', SYMBOL_A, '2026-12-01', '2026-12-31', '', chartStateDimension()]
+    expect(isSseMergeAllowedForKey([...csHead, '2026-12-29', 'display_compat', 'none', 'snap-1'], 'none', today, SYMBOL_A)).toBe(false)
+    expect(isSseMergeAllowedForKey([...csHead, null, 'strict_pit', 'none', 'snap-1'], 'none', today, SYMBOL_A)).toBe(false)
+    expect(isSseMergeAllowedForKey([...csHead, null, 'display_compat', 'none', 'snap-1'], 'none', today, SYMBOL_A)).toBe(true)
+  })
 })
 
 describe('P2-2 深冻结缓存 0 字节污染实证', () => {
   const cases: { name: string; extra: Record<string, unknown>; tail?: readonly unknown[] }[] = [
     { name: 'strict_pit 缓存', extra: { share_asof_mode: 'strict_pit', adjustment: 'none', as_of: null, context_status: 'verified', stale: false } },
     { name: '历史 as_of 缓存', extra: { share_asof_mode: 'display_compat', adjustment: 'none', as_of: '2026-12-29', context_status: 'verified', stale: false } },
-    { name: '异 adjustment(forward) 缓存', extra: { share_asof_mode: 'display_compat', adjustment: 'forward', as_of: null, context_status: 'verified', stale: false } },
     { name: 'stale 缓存', extra: { share_asof_mode: 'display_compat', adjustment: 'none', as_of: null, context_status: 'verified', stale: true } },
     { name: 'context_status=unavailable 缓存', extra: { share_asof_mode: 'display_compat', adjustment: 'none', as_of: null, context_status: 'unavailable', stale: false } },
   ]
 
   for (const c of cases) {
-    it(`${c.name} 收到 SSE tick 后零抛错、零引用变更`, async () => {
+    it(`${c.name}（6 维 legacy 键带显式 PIT data）收到 SSE tick 后零请求、零引用变更`, async () => {
       const key = QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null)
       const frozen = makeDaily(SYMBOL_A, 20, c.extra)
       client.setQueryData(key, frozen)
@@ -193,24 +200,52 @@ describe('P2-2 深冻结缓存 0 字节污染实证', () => {
     })
   }
 
-  it('6 维 chartState strict_pit / 历史 as_of / forward 缓存 deepFreeze 0 字节污染', async () => {
+  it('P1-A：仅 6 维 legacy 键 data 异 adjustment(forward) → latest 照常发起，回包 none 时全缓存 0 字节污染', async () => {
+    const key = QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null)
+    const frozen = makeDaily(SYMBOL_A, 20, {
+      share_asof_mode: 'display_compat', adjustment: 'forward', as_of: null,
+      context_status: 'verified', stale: false,
+    })
+    client.setQueryData(key, frozen)
+    const latestFrozen = deepFreeze({
+      symbol: SYMBOL_A, row: { date: '2026-12-30', close: 20 },
+      share_asof_mode: 'display_compat', adjustment: 'forward', as_of: null,
+      context_status: 'verified', stale: false,
+    })
+    client.setQueryData(QK.klineLatest(SYMBOL_A), latestFrozen)
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(HookRunner)))
+    })
+    act(() => currentEs().emitOpen())
+    await tick(1_792_000_100_000)
+    expect(latestState.calls).toHaveLength(1)
+    await resolveLatest(21.11)
+    // latestAdjustment=none 与 forward 缓存异口径 → latestKey 不写回、K 线缓存 0 字节改动
+    expect(client.getQueryData(key)).toBe(frozen)
+    expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBe(latestFrozen)
+    expect(client.getQueryData<any>(key)?.rows.at(-1)?.close).toBe(20)
+  })
+
+  it('6 维 chartState strict_pit / 历史 as_of / forward 缓存：forward 为潜在候选照常发起 latest，回包 none 时三缓存 0 字节污染', async () => {
     const csStrict = chartStateDimension({ 5: 'strict_pit' })
     const csHistory = chartStateDimension({ 4: '2026-12-29' })
     const csForward = chartStateDimension({ 6: 'forward' })
     const keys = [csStrict, csHistory, csForward].map(cs =>
-      QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', JSON.parse(cs)),
+      ['kline', SYMBOL_A, '2026-12-01', '2026-12-31', '', cs] as const,
     )
     const frozen = makeDaily(SYMBOL_A, 20)
     keys.forEach(k => client.setQueryData(k, frozen))
-    const latestFrozen = deepFreeze({ symbol: SYMBOL_A, row: { date: '2026-12-30', close: 20 } })
-    client.setQueryData(QK.klineLatest(SYMBOL_A), latestFrozen)
     setFocusSymbol(SYMBOL_A)
     await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
     act(() => currentEs().emitOpen())
     await tick(1_792_000_150_000)
-    expect(latestState.calls).toHaveLength(0)
+    // P1-C(a)：cs-forward 键是 forward 口径潜在候选 → latest 照常发起
+    expect(latestState.calls).toHaveLength(1)
+    await resolveLatest(21.11)
+    // 回包 adjustment=none 与 cs-forward 异口径 → 三缓存 0 字节改动
     keys.forEach(k => expect(client.getQueryData(k)).toBe(frozen))
-    expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBe(latestFrozen)
+    expect(client.getQueryData<any>(QK.klineLatest(SYMBOL_A))?.row?.close).toBe(21.11)
   })
 
   it('同股多缓存共存：仅更新合法 display_compat/none，strict_pit/forward 冻结 0 字节', async () => {
@@ -263,6 +298,44 @@ describe('P2-2 深冻结缓存 0 字节污染实证', () => {
     await resolveLatest(41.11, { adjustment: 'forward' })
     expect(client.getQueryData<any>(forwardKey)?.rows.at(-1)?.close).toBe(41.11)
     expect(client.getQueryData(noneKey)).toBe(none)
+  })
+
+  it('P1-C：仅 forward 缓存（无 none）→ SSE 正常发起 latest，forward 回包合并且 latestKey 原样写回零注入', async () => {
+    const forwardKey = [...QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null), null, 'display_compat', 'forward', 'snap-1']
+    const forward = makeDaily(SYMBOL_A, 40, {
+      share_asof_mode: 'display_compat', adjustment: 'forward', as_of: null,
+      context_status: 'verified', stale: false,
+    })
+    client.setQueryData(forwardKey, forward)
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
+    act(() => currentEs().emitOpen())
+    await tick(1_792_000_220_000)
+    expect(latestState.calls).toHaveLength(1)
+    const payload = await resolveLatest(41.11, { adjustment: 'forward' })
+    expect(client.getQueryData<any>(forwardKey)?.rows.at(-1)?.close).toBe(41.11)
+    // latestKey 原样写回响应对象：同引用 + 零注入字段
+    expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBe(payload)
+    expect(Object.keys(client.getQueryData<object>(QK.klineLatest(SYMBOL_A)) ?? {})).toEqual(Object.keys(payload))
+  })
+
+  it('P1-C：仅 forward 缓存 → none 回包时 forward 缓存 0 字节污染且 latestKey 原样写回', async () => {
+    const forwardKey = [...QK.kline(SYMBOL_A, '2026-12-01', '2026-12-31', '', null), null, 'display_compat', 'forward', 'snap-1']
+    const forward = makeDaily(SYMBOL_A, 40, {
+      share_asof_mode: 'display_compat', adjustment: 'forward', as_of: null,
+      context_status: 'verified', stale: false,
+    })
+    client.setQueryData(forwardKey, forward)
+    setFocusSymbol(SYMBOL_A)
+    await act(async () => { root.render(h(QueryClientProvider, { client }, h(HookRunner))) })
+    act(() => currentEs().emitOpen())
+    await tick(1_792_000_230_000)
+    expect(latestState.calls).toHaveLength(1)
+    const payload = await resolveLatest(21.11)
+    expect(client.getQueryData(forwardKey)).toBe(forward)
+    expect(client.getQueryData<any>(forwardKey)?.rows.at(-1)?.close).toBe(40)
+    // currentLatest 无显式 adjustment → latestKey 原样写回响应对象（零注入）
+    expect(client.getQueryData(QK.klineLatest(SYMBOL_A))).toBe(payload)
   })
 
   it('display_compat 当日同口径正对照：正常合并新价', async () => {

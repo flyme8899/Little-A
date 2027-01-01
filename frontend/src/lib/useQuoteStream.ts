@@ -166,9 +166,10 @@ export function isSseMergeAllowedForKey(
   }
 
   const hasPitTail = queryKey.length >= 10
-    && (queryKey[6] !== undefined || queryKey[7] !== undefined || queryKey[8] !== undefined || queryKey[9] !== undefined)
-  if (hasPitTail && !cs) {
-    // 仅 10 维 PIT 尾（queryKey[5] 为空）：严格按尾部四维判定
+    && [6, 7, 8, 9].some(i => queryKey[i] !== undefined && queryKey[i] !== null)
+  if (hasPitTail) {
+    // 10 维 PIT 尾部携带真实 PIT 维度（非全 null 占位）时严格按尾部四维判定；
+    // cs 与尾部并存时两者均须满足白名单，任一侧不满足即拒写（P1-B）
     if (queryKey[7] !== 'display_compat') return false
     if (queryKey[8] !== adjustment) return false
     const asOf = queryKey[6]
@@ -214,11 +215,8 @@ function _isQueryEligible(
   symbol: string,
 ): boolean {
   if (!isSseMergeAllowedForKey(queryKey, adjustment, today, symbol)) return false
-  // 6 维 chartState 键的 data 若带显式 PIT 字段，必须单独通过白名单；否则按 key 白名单判定即可
-  const cs = _parseChartStateDimension(queryKey[5])
-  if (cs && hasExplicitPitContext(data) && !_isSseMergeAllowedForCachedData(symbol, data, today)) return false
-  // 10 维 PIT 尾键额外校验 data 显式字段
-  if (queryKey.length >= 10 && hasExplicitPitContext(data) && !_isSseMergeAllowedForCachedData(symbol, data, today)) return false
+  // P1-A：无论 6 维 legacy / chartState / 10 维 PIT 尾键，data 自带显式 PIT 字段一律单独过白名单
+  if (hasExplicitPitContext(data) && !_isSseMergeAllowedForCachedData(symbol, data, today)) return false
   const cachedAdjustment = resolveCachedAdjustment(data, queryKey)
   return cachedAdjustment === adjustment
 }
@@ -382,10 +380,12 @@ export function useQuoteStream(
             || _isSseMergeAllowedForCachedData(symbol, cachedLatest, todayCn)
           if (!latestCacheAllowed) return
           const hasLiveCandidate = allKlineQueries.some(q =>
-            !isSseMergeAllowedForKey(q.queryKey, 'none', todayCn, symbol)
-              ? false
-              : !hasExplicitPitContext(q.state.data)
-                || _isQueryEligible(q.queryKey, q.state.data, 'none', todayCn, symbol),
+            // P1-C(a)：none 与 forward 两种实时口径均视为潜在候选，避免仅 forward 缓存时误判全拦截
+            (['none', 'forward'] as const).some(adj =>
+              isSseMergeAllowedForKey(q.queryKey, adj, todayCn, symbol)
+              && (!hasExplicitPitContext(q.state.data)
+                || _isQueryEligible(q.queryKey, q.state.data, adj, todayCn, symbol)),
+            ),
           )
           if (allKlineQueries.length > 0 && !hasLiveCandidate) return
           // 直接发起独立请求（绕开 fetchQuery 同 key 在途去重），用单调 gen + eventTs 拒绝迟到旧响应
@@ -411,13 +411,8 @@ export function useQuoteStream(
               if (currentLatest && !_isSseMergeAllowedForCachedData(symbol, currentLatest, todayCn)) return
               const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
               const eligibleQueries = queries.filter(q =>
-                _isQueryEligible(q.queryKey, undefined, latestAdjustment, todayCn, symbol),
+                _isQueryEligible(q.queryKey, q.state.data, latestAdjustment, todayCn, symbol),
               )
-              const payloadForMerge = {
-                ...latest,
-                share_asof_mode: 'display_compat',
-                adjustment: latestAdjustment,
-              } as KlineDailyLatestResponse
               const candidateDates = [
                 currentLatest?.row?.date,
                 ...eligibleQueries.map(q => (q.state.data as KlineDailyResponse | undefined)?.rows.at(-1)?.date),
@@ -428,9 +423,19 @@ export function useQuoteStream(
                 ? candidateDates.reduce((a, b) => (b > a ? b : a))
                 : null
               if (maxCachedDate !== null && latestDate < maxCachedDate) return
+              // P1-C(b)：latestKey 仅在 currentLatest 无显式异口径冲突时原样写回 latest（0 注入 0 污染）；
+              // 异口径冲突时跳过 latestKey 写入，仅按响应口径合并 eligibleQueries。
+              const currentLatestRecord = currentLatest as unknown as Record<string, unknown> | undefined
+              const currentLatestAdjustment = currentLatestRecord && _hasOwn(currentLatestRecord, 'adjustment')
+                ? currentLatestRecord.adjustment
+                : undefined
+              const latestKeyWritable = !currentLatestRecord
+                || currentLatestAdjustment === undefined
+                || currentLatestAdjustment === null
+                || currentLatestAdjustment === latestAdjustment
               const acceptedVersion = committed?.eventTs
               _focusCommitted.set(symbol, { gen, eventTs })
-              qc.setQueryData(latestKey, payloadForMerge)
+              if (latestKeyWritable) qc.setQueryData(latestKey, latest)
               for (const query of eligibleQueries) {
                 const start = String(query.queryKey[2] ?? '')
                 const end = String(query.queryKey[3] ?? '')
@@ -439,7 +444,7 @@ export function useQuoteStream(
                 if (currentData && !_isQueryEligible(query.queryKey, currentData, latestAdjustment, todayCn, symbol)) continue
                 qc.setQueryData<KlineDailyResponse>(
                   query.queryKey,
-                  current => mergeLatestKlineRow(current, payloadForMerge, { version: eventTs, acceptedVersion }),
+                  current => mergeLatestKlineRow(current, latest, { version: eventTs, acceptedVersion }),
                 )
               }
             })
