@@ -280,6 +280,26 @@ describe('B-06 今日交易驾驶舱面板', () => {
     expect(docById('ux3-cockpit-degraded')!.textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
   })
 
+  it('P2-1 不可用态排雷层计数禁补零显（暂无）；真实空数组仍显（0）', async () => {
+    for (const d of [new ApiError('Not Found', 404) as Error, makeDaily({ status: 'unavailable', reason_code: 'file_missing' })]) {
+      resetRoot()
+      mockRoutes({ daily: d })
+      renderCockpit()
+      await flush()
+      expect(docById('ux3-cockpit-degraded')).not.toBeNull()
+      expect(docById('cockpit-risk-ann-count')!.textContent).toBe('公告监管层（暂无）')
+      expect(docById('cockpit-risk-ano-count')!.textContent).toBe('盘面异动层（暂无）')
+      expect(docById('cockpit-risk-ann-count')!.textContent).not.toContain('（0）')
+      expect(docById('cockpit-risk-ano-count')!.textContent).not.toContain('（0）')
+    }
+    resetRoot()
+    mockRoutes({ daily: makeDaily({ risk_announcement_regulatory: [], risk_market_anomaly: [] }) })
+    renderCockpit()
+    await flush()
+    expect(docById('cockpit-risk-ann-count')!.textContent).toBe('公告监管层（0）')
+    expect(docById('cockpit-risk-ano-count')!.textContent).toBe('盘面异动层（0）')
+  })
+
   it('观察计划 OFF 优雅降级、ON 显示 draft 且全程 0 POST 写请求', async () => {
     mockRoutes()
     renderCockpit()

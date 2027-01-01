@@ -211,6 +211,21 @@
   overflow-wrap: anywhere;
 }
 
+.ux3-summary-row > :first-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ux3-summary-row > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ux3-summary-row > :only-child {
+  flex-shrink: 1;
+}
+
 .ux3-num {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;

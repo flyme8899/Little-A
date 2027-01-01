@@ -16,6 +16,7 @@ import { formatPoolLabel, textOrNone, UnexpiredSlots } from './BriefingSharedBlo
 import { useLocalBriefingDaily } from './useLocalBriefingDaily'
 
 export type RiskFilterKey = 'all' | 'announcement_high' | 'regulatory' | 'market_anomaly'
+export type BriefingRiskLayerTag = '监管' | '高危公告' | '公告' | '盘面异动'
 
 export const RISK_FILTER_LABELS: Readonly<Record<RiskFilterKey, string>> = Object.freeze({
   all: '全部',
@@ -28,21 +29,28 @@ function isRegulatoryItem(item: LocalBriefingRiskItem): boolean {
   return /监管|regulat/i.test(`${item.status ?? ''} ${item.trigger} ${item.evidence_ref ?? ''}`)
 }
 
-/** 风险集中索引纯筛选：返回项附层标签，trigger 原文绝不改动。 */
+/** 公告监管层条目的唯一口径标签（与筛选视图无关，跨「全部/高危公告/监管」完全一致）。 */
+export function announcementLayerTag(item: LocalBriefingRiskItem): BriefingRiskLayerTag {
+  if (isRegulatoryItem(item)) return '监管'
+  const sev = typeof item.severity === 'string' ? item.severity.trim().toLowerCase() : ''
+  if (sev === 'high' || sev === 'critical' || item.severity?.trim() === '高危') return '高危公告'
+  return '公告'
+}
+
+/** 风险集中索引纯筛选：先按统一唯一标签归类再筛选，trigger 原文绝不改动。 */
 export function filterBriefingRisks(
   daily: Pick<LocalBriefingDailyResponse, 'risk_announcement_regulatory' | 'risk_market_anomaly'> | null,
   filter: RiskFilterKey,
-): Array<{ item: LocalBriefingRiskItem; layerTag: string }> {
+): Array<{ item: LocalBriefingRiskItem; layerTag: BriefingRiskLayerTag }> {
   if (!daily) return []
-  const ann = daily.risk_announcement_regulatory ?? []
-  const ano = daily.risk_market_anomaly ?? []
-  if (filter === 'announcement_high') return ann.map(item => ({ item, layerTag: '高危公告' }))
-  if (filter === 'regulatory') return ann.filter(isRegulatoryItem).map(item => ({ item, layerTag: '监管' }))
-  if (filter === 'market_anomaly') return ano.map(item => ({ item, layerTag: '盘面异动' }))
-  return [
-    ...ann.map(item => ({ item, layerTag: isRegulatoryItem(item) ? '监管' : '高危公告' })),
-    ...ano.map(item => ({ item, layerTag: '盘面异动' })),
+  const tagged: Array<{ item: LocalBriefingRiskItem; layerTag: BriefingRiskLayerTag }> = [
+    ...(daily.risk_announcement_regulatory ?? []).map(item => ({ item, layerTag: announcementLayerTag(item) })),
+    ...(daily.risk_market_anomaly ?? []).map(item => ({ item, layerTag: '盘面异动' as const })),
   ]
+  if (filter === 'announcement_high') return tagged.filter(t => t.layerTag === '高危公告')
+  if (filter === 'regulatory') return tagged.filter(t => t.layerTag === '监管')
+  if (filter === 'market_anomaly') return tagged.filter(t => t.layerTag === '盘面异动')
+  return tagged
 }
 
 export interface ReviewBriefingPanelProps {

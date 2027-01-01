@@ -261,13 +261,31 @@ describe('B-07 交互式盘后复盘卡片页', () => {
     expect(byId('briefing-prev-val-2').textContent).toBe('暂无')
     expect(byId('briefing-prev-val-2').textContent).not.toBe('0')
 
-    // 全部 = 4 条；高危公告 = 3 条；监管 = 1 条；盘面异动 = 1 条
+    // 全部 = 4 条（1 高危公告 + 1 监管 + 1 普通 medium 公告 + 1 盘面异动）；标签与筛选口径完全统一
     expect(byId('briefing-risk-list').children).toHaveLength(4)
+    const badgeTextOf = (itemIdx: number) => byId(`briefing-risk-item-${itemIdx}`).querySelector('.ux3-badge')!.textContent
+    expect(badgeTextOf(0)).toBe('高危公告')
+    expect(badgeTextOf(1)).toBe('监管')
+    expect(badgeTextOf(2)).toBe('公告') // medium 减持公告不是高危公告
+    expect(badgeTextOf(3)).toBe('盘面异动')
+    const triggerLabelPairs = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-testid^="briefing-risk-item-"]')).map(li => {
+      const trg = li.querySelector('[data-testid="briefing-risk-trigger"]')!.textContent
+      const lbl = li.querySelector('.ux3-badge')!.textContent
+      return `${lbl}::${trg}`
+    })
+    const pairsAll = triggerLabelPairs(byId('briefing-risk-list'))
+
     click(byId('risk-filter-announcement_high'))
-    expect(byId('briefing-risk-list').children).toHaveLength(3)
+    expect(byId('briefing-risk-list').children).toHaveLength(1)
+    expect(byId('briefing-risk-list').textContent).not.toContain('股东减持公告')
+    expect(byId('briefing-risk-list').textContent).not.toContain('交易所监管函')
+    expect(badgeTextOf(0)).toBe('高危公告')
+
     click(byId('risk-filter-regulatory'))
     expect(byId('briefing-risk-list').children).toHaveLength(1)
     expect(byId('briefing-risk-list').textContent).toContain('交易所监管函')
+    expect(badgeTextOf(0)).toBe('监管')
+    expect(triggerLabelPairs(byId('briefing-risk-list'))[0]).toBe(pairsAll[1]) // 同一监管条目在「全部」与「监管」标签一致
     click(byId('risk-filter-market_anomaly'))
     expect(byId('briefing-risk-list').children).toHaveLength(1)
     expect(byId('briefing-risk-trigger').textContent).toBe('盘中异动：“龙虎榜官方术语·振幅达15%的前五只证券”')
@@ -586,6 +604,9 @@ describe('B-04 决策抽屉单向红榜源接线与防切票串红榜', () => {
     expect(requestMock.mock.calls.filter(c => String(c[0]).includes('/api/local-briefing')).length).toBe(0)
     expect(byId('step3-section').getAttribute('data-redlist-status')).toBe('redlist_unavailable')
     expect((byId('step3-paper-check-btn') as HTMLButtonElement).disabled).toBe(true)
+    // 击杀 M24：ux3Enabled=false 走 UX-2 原生默认 unavailable，绝不出现 UX-3 强同源提示文案
+    expect(byId('ux2-decision-drawer').textContent).not.toContain('无法完成同源核验')
+    expect(document.body.textContent).not.toContain('无法完成同源核验')
   })
 
   it('同票重开第 2 次在请求未返回前首帧必须 redlist_unavailable，绝不复用第 1 次快照', async () => {

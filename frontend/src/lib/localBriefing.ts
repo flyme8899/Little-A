@@ -274,8 +274,9 @@ export interface Ux3RedlistGateResult {
   readonly message: string | null
 }
 
-function nonEmptyText(v: unknown): string | null {
-  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
+/** 严格非空且无首尾空白：含前导/尾随空白一律判非法（原样返回不篡改）。 */
+function strictToken(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 && v === v.trim() ? v : null
 }
 
 /** 合法同源哈希：原始串严格 64 位十六进制 SHA-256（含首尾空白一律判格式非法拒收，逐字节 ===）。 */
@@ -318,13 +319,13 @@ export function evaluateUx3RedlistSameSourceGate(
   }
 
   // 2. 标的、as_of、decision_cutoff 与数据状态：非空 + 完全一致
-  const dSymbol = nonEmptyText(d.symbol)
-  const rSymbol = raw ? nonEmptyText(raw.symbol) : null
+  const dSymbol = strictToken(d.symbol)
+  const rSymbol = raw ? strictToken(raw.symbol) : null
   if (!dSymbol || !rSymbol || dSymbol !== rSymbol) {
     reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 symbol 非空一致性不满足`)
   }
-  const dAsOf = nonEmptyText(d.as_of)
-  const rAsOf = raw ? nonEmptyText(raw.as_of) : null
+  const dAsOf = strictToken(d.as_of)
+  const rAsOf = raw ? strictToken(raw.as_of) : null
   if (!dAsOf || !rAsOf || dAsOf !== rAsOf) {
     reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 as_of 非空一致性不满足`)
   }
@@ -333,8 +334,8 @@ export function evaluateUx3RedlistSameSourceGate(
   if (!dCutoff || !rCutoff || dCutoff !== rCutoff) {
     reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 decision_cutoff 缺失、非严格 +08:00 ISO8601 或不一致`)
   }
-  const dStatus = nonEmptyText(d.data_status)
-  const rStatus = raw ? nonEmptyText(raw.data_status) : null
+  const dStatus = strictToken(d.data_status)
+  const rStatus = raw ? strictToken(raw.data_status) : null
   if (
     !dStatus || !rStatus || dStatus !== rStatus
     || !VALID_DATA_STATUSES.has(dStatus) || !VALID_DATA_STATUSES.has(rStatus)
@@ -359,12 +360,12 @@ export function evaluateUx3RedlistSameSourceGate(
   }
 
   if (raw && rRedlistStatus === 'not_on_redlist') {
-    if (nonEmptyText(raw.query_snapshot_id) === null || !isValidCheckedAt(raw.checked_at)) {
+    if (strictToken(raw.query_snapshot_id) === null || !isValidCheckedAt(raw.checked_at)) {
       reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：not_on_redlist 缺少有效 query_snapshot_id 或 checked_at`)
     }
   }
   if (raw && rRedlistStatus === 'on_redlist') {
-    if (nonEmptyText(raw.redlist_version) === null) {
+    if (strictToken(raw.redlist_version) === null) {
       reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：on_redlist 缺少 redlist_version`)
     }
   }
@@ -402,13 +403,13 @@ export function adaptUx3RedlistForDrawer(
   return {
     state: Object.freeze({
       redlist_status: r.redlist_status as RedlistStatus,
-      redlist_version: nonEmptyText(r.redlist_version),
+      redlist_version: strictToken(r.redlist_version),
       redlist_stale: false,
       redlist_stale_reason: null,
-      query_snapshot_id: nonEmptyText(r.query_snapshot_id),
+      query_snapshot_id: strictToken(r.query_snapshot_id),
       checked_at: typeof r.checked_at === 'string' ? r.checked_at : null,
-      symbol: nonEmptyText(r.symbol),
-      as_of: nonEmptyText(r.as_of),
+      symbol: strictToken(r.symbol),
+      as_of: strictToken(r.as_of),
       source_snapshot_hash: validSourceSnapshotHash(r.source_snapshot_hash),
       // 红榜源真实 bar_data_hash 固定 null（后端 PR-UX3A 契约），绝不从 drawer 抄写 K 线哈希。
       bar_data_hash: null,

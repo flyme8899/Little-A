@@ -210,6 +210,36 @@ describe('§3.2 强同源红榜闸门全矩阵（0 例外）', () => {
     expect(gate.code).toBe('redlist_unavailable')
   })
 
+  it('P3-1 同源字段严格拒首尾空白且通过时原样输出，M05 非法 redlist_status 枚举必阻断', () => {
+    // 含首尾空白的 symbol / as_of / data_status / query_snapshot_id / redlist_version 一律拒
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ symbol: ' 600519.SH' })).allowed).toBe(false)
+    const spSym = evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ symbol: '600519.SH ' }))
+    expect(spSym.allowed).toBe(false)
+    expect(spSym.code).toBe('source_mismatch_or_missing')
+    const spAsOf = evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ as_of: ' 2027-01-04 ' }))
+    expect(spAsOf.allowed).toBe(false)
+    expect(spAsOf.code).toBe('source_mismatch_or_missing')
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ as_of: '2027-01-04 ' })).code).toBe('source_mismatch_or_missing')
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ data_status: ' ok' })).allowed).toBe(false)
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ redlist_version: 'rl_1 ' })).allowed).toBe(false)
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist({ redlist_status: 'not_on_redlist', redlist_version: null, query_snapshot_id: ' qs1' })).allowed).toBe(false)
+
+    // 通过后 state 原样输出未篡改字符串
+    const okAdapted = adaptUx3RedlistForDrawer(goodDrawer(), goodRedlist())
+    expect(okAdapted.gate.allowed).toBe(true)
+    expect(okAdapted.state.symbol).toBe('600519.SH')
+    expect(okAdapted.state.as_of).toBe('2027-01-04')
+    expect(okAdapted.state.redlist_version).toBe('rl_20270104_v1')
+
+    // 击杀 M05：其余字段全合法但 redlist_status 非法枚举
+    for (const bad of ['bogus_status', '', null]) {
+      const r = goodRedlist({ redlist_status: bad })
+      const gate = evaluateUx3RedlistSameSourceGate(goodDrawer(), r)
+      expect(gate.allowed, String(bad)).toBe(false)
+      expect(gate.code, String(bad)).toBe('source_mismatch_or_missing')
+    }
+  })
+
   it('validSourceSnapshotHash 严格原始 64-hex 拒首尾空白', () => {
     expect(validSourceSnapshotHash(` ${HASH_A}`)).toBeNull()
     expect(validSourceSnapshotHash(`${HASH_A}\n`)).toBeNull()

@@ -218,7 +218,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
 
         <div className="ux3-card" data-testid="ux3-card-risk">
           <h3 className="ux3-card-title">观察池排雷红绿灯（双层独立）</h3>
-          <div className="ux3-subtle" style={{ marginBottom: 4 }}>公告监管层（{daily?.risk_announcement_regulatory.length ?? 0}）</div>
+          <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ann-count">公告监管层（{daily ? String(daily.risk_announcement_regulatory.length) : '暂无'}）</div>
           {daily && daily.risk_announcement_regulatory.length > 0 ? (
             <ul className="ux3-list" style={{ marginBottom: 8 }}>
               {daily.risk_announcement_regulatory.map((item, idx) => (
@@ -235,7 +235,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
           ) : (
             <div className="ux3-muted" style={{ marginBottom: 8 }}>公告监管层暂无记录</div>
           )}
-          <div className="ux3-subtle" style={{ marginBottom: 4 }}>盘面异动层（{daily?.risk_market_anomaly.length ?? 0}）</div>
+          <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ano-count">盘面异动层（{daily ? String(daily.risk_market_anomaly.length) : '暂无'}）</div>
           {daily && daily.risk_market_anomaly.length > 0 ? (
             <ul className="ux3-list">
               {daily.risk_market_anomaly.map((item, idx) => (
