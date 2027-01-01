@@ -1,15 +1,14 @@
 /**
- * 日K查询配置 — klineDaily 的唯一权威 options。
- *
- * StockDailyKChart(图表) 与 StockPanel(信息条) 各自 useQuery 共享同一 cache key,
- * React Query 按 key 去重只发一次请求; 邻近预取 prefetchQuery 也复用本配置, 三处不会漂移。
- *
- * placeholderData 内置"仅同 symbol 占位"守卫: 改日期范围/扩展字段时旧数据可暂显(不闪),
- * 切股时不透传上一只股票的数据(不误显示)。
+ * 默认 OFF 兼容层：保持 `frontend/src/lib/kline.ts` 既有全部导出签名 100% 不变，
+ * 零额外请求、零读写任何功能开关、零持久化。PIT 全上下文与 rollup 能力见同目录 `kline.ts`（P2-1）。
  */
 import { api, type KlineDailyLatestResponse, type KlineDailyResponse } from '@/lib/api'
 import type { ChartStateV1 } from '@/lib/chartStateV1'
 import { QK } from '@/lib/queryKeys'
+import {
+  buildKlineQueryKey,
+  type KlinePitRequestContext,
+} from '@/api/kline'
 
 /** 分时 tab 多日分时默认周期 (StockPanel 预取与弹窗存储回退共用, 避免魔数两处漂移) */
 export const DEFAULT_INTRADAY_DAYS = 10
@@ -19,16 +18,24 @@ export function klineDailyQueryOptions(
   dateRange: { start: string; end: string },
   extColumns?: string,
   chartState?: ChartStateV1 | null,
+  pitContext?: Partial<KlinePitRequestContext> | null,
 ) {
-  const queryKey = QK.kline(symbol, dateRange.start, dateRange.end, extColumns, chartState)
+  const queryKey = buildKlineQueryKey(symbol, dateRange.start, dateRange.end, extColumns, chartState, pitContext)
   return {
     queryKey,
     queryFn: () => api.klineDaily(symbol, undefined, dateRange, extColumns),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      // 同 symbol 且同 chart_state 维度才允许占位，避免 none/forward 等状态间串显
-      return prevKey?.[1] === symbol && prevKey?.[5] === queryKey[5] ? prev : undefined
+      // 同 symbol、同 chart_state 维度且同 PIT 尾部维度才允许占位，避免 none/forward/历史 as_of 间串显
+      return prevKey?.[1] === symbol
+        && prevKey?.[5] === queryKey[5]
+        && prevKey?.[6] === queryKey[6]
+        && prevKey?.[7] === queryKey[7]
+        && prevKey?.[8] === queryKey[8]
+        && prevKey?.[9] === queryKey[9]
+        ? prev
+        : undefined
     },
   }
 }

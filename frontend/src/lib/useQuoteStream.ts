@@ -106,6 +106,69 @@ function _parseQuotesUpdatedTs(e: Event): number | null {
   return ts
 }
 
+/** 北京时间今日 YYYY-MM-DD（与 K 线 cnToday 同口径）。 */
+function _cnToday(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+}
+
+function _hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+/**
+ * P2-2 严格白名单合并条件（33 条款 4）：仅当全部 5 条同时满足才允许 SSE tick 写入 K 线缓存。
+ * 任一条件不满足 → 返回 false，调用方物理跳过写入（0 字节改动）。
+ */
+export function isSseMergeAllowedForKey(
+  queryKey: readonly unknown[],
+  adjustment: unknown,
+  today: string = _cnToday(),
+): boolean {
+  // 1) share_asof_mode 必须显式为 display_compat（绝不写 strict_pit）
+  const shareMode = queryKey[7]
+  if (shareMode !== 'display_compat') return false
+  // 3) adjustment 精确一致（none 与 forward 严格隔离，未明示或非法值跳过）
+  if (adjustment !== 'none' && adjustment !== 'forward') return false
+  if (queryKey[8] !== adjustment) return false
+  // 4) 非历史视图（as_of 为 null/undefined 或等于当日北京时间交易日）
+  const asOf = queryKey[6]
+  if (asOf !== null && asOf !== undefined && asOf !== '' && asOf !== today) return false
+  // 5) 缓存未标记 stale 且上下文未失配（context_status !== 'unavailable'）
+  for (let i = 10; i < queryKey.length; i += 1) {
+    if (queryKey[i] === 'unavailable' || queryKey[i] === 'stale') return false
+  }
+  return true
+}
+
+/** 对单份 K 线缓存数据执行 P2-2 五条件白名单判定。 */
+function _isSseMergeAllowedForCachedData(
+  symbol: string,
+  data: unknown,
+  today: string,
+): boolean {
+  if (!data || typeof data !== 'object') return false
+  const d = data as Record<string, unknown>
+  // 2) symbol 精确一致
+  if (d.symbol !== symbol) return false
+  // 1) 绝不写 strict_pit
+  if (d.share_asof_mode !== 'display_compat') return false
+  // 3) adjustment 精确一致，未明示或非法一律跳过；默认 legacy 缓存视作 'none'
+  const adjustment = _hasOwn(d, 'adjustment') ? d.adjustment : 'none'
+  if (adjustment !== 'none' && adjustment !== 'forward') return false
+  // 4) 非历史视图（as_of 为 null/undefined 或等于当日北京时间交易日）
+  const asOf = d.as_of
+  if (asOf !== null && asOf !== undefined && asOf !== '' && asOf !== today) return false
+  // 5) 缓存未标记 stale 且上下文未失配
+  if (d.stale === true || d.context_status === 'unavailable') return false
+  return true
+}
+
+/** 判断指定 queryKey 是否属于带 PIT 尾部维度的新式 K 线缓存。 */
+function _hasPitTail(queryKey: readonly unknown[]): boolean {
+  return queryKey.length >= 10
+    && (queryKey[6] !== undefined || queryKey[7] !== undefined || queryKey[8] !== undefined || queryKey[9] !== undefined)
+}
+
 // ===== 焦点股票注册表 (个股对话框用) =====
 // 个股对话框打开时注册当前 symbol, SSE quotes_updated 推送时只取当日最新行，
 // 再原位更新该 symbol 的日K查询缓存，避免重复下载整段历史。
@@ -236,6 +299,30 @@ export function useQuoteStream(
         // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部。
         if (_focusSymbol) {
           const symbol = _focusSymbol
+          // P2-2 白名单门控：在发出独立 latest 请求前即校验所有现存 K 线缓存与最新行缓存，
+          // 只要存在任一 strict_pit / 历史 as_of / 异 adjustment / stale / context_status=unavailable 缓存，
+          // 即物理跳过请求与写入（0 字节污染）。
+          const todayCn = _cnToday()
+          const hasExplicitPitContext = (d: unknown): boolean =>
+            !!d && typeof d === 'object' && (
+              _hasOwn(d as object, 'share_asof_mode')
+              || _hasOwn(d as object, 'adjustment')
+              || _hasOwn(d as object, 'as_of')
+              || _hasOwn(d as object, 'context_status')
+              || _hasOwn(d as object, 'stale')
+            )
+          const cachedLatest = qc.getQueryData<KlineDailyLatestResponse>(klineDailyLatestQueryOptions(symbol).queryKey)
+          const allKlineQueries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+          const isBlocked = (d: unknown) => hasExplicitPitContext(d)
+            && !_isSseMergeAllowedForCachedData(symbol, d, todayCn)
+          if (isBlocked(cachedLatest)) return
+          if (allKlineQueries.some(q =>
+            (_hasPitTail(q.queryKey)
+              ? (!isSseMergeAllowedForKey(q.queryKey, 'none', todayCn)
+                || (q.queryKey[8] !== undefined && q.queryKey[8] !== null && q.queryKey[8] !== 'none'))
+              : false)
+            || isBlocked(q.state.data),
+          )) return
           // 直接发起独立请求（绕开 fetchQuery 同 key 在途去重），用单调 gen + eventTs 拒绝迟到旧响应
           const gen = ++_focusReqGenSeq
           void api.klineDailyLatest(symbol)
@@ -248,10 +335,36 @@ export function useQuoteStream(
               const latestDate = String(latest.row.date).slice(0, 10)
               const latestKey = klineDailyLatestQueryOptions(symbol).queryKey
               const cachedLatest = qc.getQueryData<KlineDailyLatestResponse>(latestKey)
+              // 白名单 1/2/5 前置判定：strict_pit / 异 symbol / stale / context_status=unavailable 一律物理跳过
+              const cachedLatestRecord = cachedLatest as unknown as Record<string, unknown> | undefined
+              if (cachedLatestRecord) {
+                if (cachedLatestRecord.symbol !== symbol) return
+                if (cachedLatestRecord.share_asof_mode === 'strict_pit'
+                  || cachedLatestRecord.stale === true
+                  || cachedLatestRecord.context_status === 'unavailable') return
+              }
+              const todayCn = _cnToday()
               const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+              const pitAllowedQueries = queries.filter(q =>
+                _hasPitTail(q.queryKey)
+                  ? isSseMergeAllowedForKey(q.queryKey, 'none', todayCn)
+                  : true,
+              )
+              const hasExplicitPitContext = (d: unknown): boolean =>
+                !!d && typeof d === 'object' && (
+                  _hasOwn(d as object, 'share_asof_mode')
+                  || _hasOwn(d as object, 'adjustment')
+                  || _hasOwn(d as object, 'as_of')
+                  || _hasOwn(d as object, 'context_status')
+                  || _hasOwn(d as object, 'stale')
+                )
+              // 5) 最新行缓存亦须满足同一严格白名单；默认 legacy 无 PIT 字段视为 display_compat/none 当日
+              const latestAllowed = !hasExplicitPitContext(cachedLatest)
+                || _isSseMergeAllowedForCachedData(symbol, cachedLatest, todayCn)
+              if (!latestAllowed) return
               const candidateDates = [
                 cachedLatest?.row?.date,
-                ...queries.map(q => (q.state.data as KlineDailyResponse | undefined)?.rows.at(-1)?.date),
+                ...pitAllowedQueries.map(q => (q.state.data as KlineDailyResponse | undefined)?.rows.at(-1)?.date),
               ]
                 .map(d => (d == null ? '' : String(d).slice(0, 10)))
                 .filter(Boolean)
@@ -262,10 +375,18 @@ export function useQuoteStream(
               const acceptedVersion = committed?.eventTs
               _focusCommitted.set(symbol, { gen, eventTs })
               qc.setQueryData(latestKey, latest)
-              for (const query of queries) {
+              for (const query of pitAllowedQueries) {
                 const start = String(query.queryKey[2] ?? '')
                 const end = String(query.queryKey[3] ?? '')
                 if (latestDate < start || latestDate > end) continue
+                const currentData = qc.getQueryData<KlineDailyResponse>(query.queryKey)
+                if (currentData && hasExplicitPitContext(currentData) && !_isSseMergeAllowedForCachedData(symbol, currentData, todayCn)) continue
+                const cachedAdjustment = currentData
+                  ? (_hasOwn(currentData as object, 'adjustment')
+                      ? (currentData as unknown as Record<string, unknown>).adjustment
+                      : 'none')
+                  : query.queryKey[8]
+                if (cachedAdjustment !== 'none') continue
                 qc.setQueryData<KlineDailyResponse>(
                   query.queryKey,
                   current => mergeLatestKlineRow(current, latest, { version: eventTs, acceptedVersion }),
