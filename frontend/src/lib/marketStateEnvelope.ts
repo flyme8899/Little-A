@@ -10,7 +10,10 @@ export interface MarketStateEnvelope {
   readonly decision_cutoff: string | null
   readonly adjustment: 'none' | 'forward'
   readonly share_asof_mode: 'display_compat' | 'strict_pit'
+  /** 来源：`v9-flow` / 选股签名原串；真实缺失严格为 null，严禁空串或与 bar_data_hash 互填。 */
   readonly source_snapshot_hash: string | null
+  /** 来源：`kline_rollup` 现算 sha256；真实缺失严格为 null，严禁空串或与 source_snapshot_hash 互填。 */
+  readonly bar_data_hash: string | null
   readonly input_snapshot_hash: string | null
   readonly rule_version: string | null
   readonly stale: boolean
@@ -29,6 +32,7 @@ export const MARKET_STATE_ENVELOPE_FIELDS: readonly (keyof MarketStateEnvelope)[
   'adjustment',
   'share_asof_mode',
   'source_snapshot_hash',
+  'bar_data_hash',
   'input_snapshot_hash',
   'rule_version',
   'stale',
@@ -88,14 +92,19 @@ export interface EnvelopeValidationResult {
  * - 全字段递归 Object.freeze。
  */
 export function createMarketStateEnvelope(
-  input: Omit<MarketStateEnvelope, 'contract_version'> & { contract_version?: 'market_state_envelope_v1' },
+  input: Omit<MarketStateEnvelope, 'contract_version' | 'bar_data_hash'> & {
+    contract_version?: 'market_state_envelope_v1'
+    bar_data_hash?: string | null
+  },
 ): MarketStateEnvelope {
   if (input.contract_version !== undefined && input.contract_version !== MARKET_STATE_ENVELOPE_CONTRACT_VERSION) {
     throw new Error('contract_version 必须为 market_state_envelope_v1')
   }
+  const barDataHash = input.bar_data_hash === undefined ? null : input.bar_data_hash
   const errors = validateMarketStateEnvelopeInput({
     ...input,
     contract_version: MARKET_STATE_ENVELOPE_CONTRACT_VERSION,
+    bar_data_hash: barDataHash,
   }).errors
   if (errors.length > 0) throw new Error(`MarketStateEnvelope 校验失败: ${errors.join('; ')}`)
   const envelope: MarketStateEnvelope = {
@@ -107,6 +116,7 @@ export function createMarketStateEnvelope(
     adjustment: input.adjustment,
     share_asof_mode: input.share_asof_mode,
     source_snapshot_hash: input.source_snapshot_hash,
+    bar_data_hash: barDataHash,
     input_snapshot_hash: input.input_snapshot_hash,
     rule_version: input.rule_version,
     stale: input.stale,
@@ -125,6 +135,8 @@ export function validateMarketStateEnvelopeInput(input: unknown): EnvelopeValida
   }
   const obj = input as Record<string, unknown>
   for (const field of MARKET_STATE_ENVELOPE_FIELDS) {
+    // bar_data_hash 为 UX-2 原地扩展字段：旧对象未携带时按严格 null 处理，但仍拒绝空串。
+    if (field === 'bar_data_hash' && !(field in obj)) continue
     if (!(field in obj)) errors.push(`缺失字段 ${field}`)
   }
   if (obj.contract_version !== undefined && obj.contract_version !== MARKET_STATE_ENVELOPE_CONTRACT_VERSION) {
@@ -144,6 +156,10 @@ export function validateMarketStateEnvelopeInput(input: unknown): EnvelopeValida
   }
   if (obj.source_snapshot_hash !== null && !isNonEmptyString(obj.source_snapshot_hash)) {
     errors.push('source_snapshot_hash 缺失时必须为 null，禁止伪造或占位')
+  }
+  const barHash = obj.bar_data_hash === undefined ? null : obj.bar_data_hash
+  if (barHash !== null && !isNonEmptyString(barHash)) {
+    errors.push('bar_data_hash 缺失时必须为 null，禁止空串或占位')
   }
   if (obj.input_snapshot_hash !== null && !isNonEmptyString(obj.input_snapshot_hash)) {
     errors.push('input_snapshot_hash 缺失时必须为 null，禁止伪造或占位')
@@ -204,4 +220,103 @@ export function deriveFreshnessStatus(input: DeriveFreshnessInput): FreshnessSta
   // 无 source_snapshot_hash 时绝不乐观宣称 fresh，保守降级为 stale（历史快照可核但不可证新鲜）
   if (input.source_snapshot_hash === null || input.source_snapshot_hash === undefined) return 'stale'
   return 'fresh'
+}
+
+export interface NewsHubFreshnessMapped {
+  readonly freshness_status: FreshnessStatus
+  readonly freshness_status_raw: string | null
+  readonly stale_reason: 'delayed' | 'stale_cache' | null
+}
+
+/**
+ * `news_hub_v2` `freshness_status` 前端纯适配映射（不改后端枚举）：
+ * - live → fresh（stale_reason: null）
+ * - delayed → stale（stale_reason: 'delayed'）
+ * - stale_cache → stale（stale_reason: 'stale_cache'）
+ * - circuit_open / error / reconnecting / backfill / 任意未枚举值 → unavailable
+ * 原样保留 `freshness_status_raw`；任何未枚举值绝不进入 fresh / stale。
+ */
+export function mapNewsHubFreshnessStatus(raw: unknown): NewsHubFreshnessMapped {
+  const rawStr = typeof raw === 'string' ? raw : null
+  if (raw === 'live') return { freshness_status: 'fresh', freshness_status_raw: rawStr, stale_reason: null }
+  if (raw === 'delayed') return { freshness_status: 'stale', freshness_status_raw: rawStr, stale_reason: 'delayed' }
+  if (raw === 'stale_cache') return { freshness_status: 'stale', freshness_status_raw: rawStr, stale_reason: 'stale_cache' }
+  return { freshness_status: 'unavailable', freshness_status_raw: rawStr, stale_reason: null }
+}
+
+export interface EvidenceFactContext {
+  readonly symbol: string
+  readonly as_of?: string | null
+  readonly source_snapshot_hash?: string | null
+}
+
+export interface DerivedFactIds {
+  readonly fact_ids: readonly string[]
+  readonly evidence_status: 'available' | 'unavailable'
+}
+
+function stableRefId(ref: Record<string, unknown>): string | null {
+  if (isNonEmptyString(ref.uid)) return ref.uid
+  if (isNonEmptyString(ref.id)) return ref.id
+  return null
+}
+
+/**
+ * 严格只读派生 `fact_ids[]`：仅从属于当前 symbol 与当前上下文（as_of / source_snapshot_hash 匹配）的
+ * `evidence_refs[]` 元素的稳定 `uid`/`id` 去重并保序派生。
+ * 任一纳入候选的元素缺少稳定标识、或过滤后为空、或入参非法，均固定返回 `[]` + `unavailable`；
+ * 绝不生成哈希、绝不自造序号。
+ */
+export function deriveFactIdsFromEvidenceRefs(
+  refs: readonly unknown[] | null | undefined,
+  ctx: EvidenceFactContext,
+): DerivedFactIds {
+  const empty = deepFreeze({ fact_ids: [] as string[], evidence_status: 'unavailable' as const })
+  if (!Array.isArray(refs) || refs.length === 0) return empty
+  if (!ctx || !isNonEmptyString(ctx.symbol)) return empty
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const item of refs) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return empty
+    const ref = item as Record<string, unknown>
+    // 显式声明了其它标的 / 其它日期 / 其它快照的引用不属于当前上下文，跳过。
+    if (isNonEmptyString(ref.symbol) && ref.symbol !== ctx.symbol) continue
+    if (isNonEmptyString(ctx.as_of) && isNonEmptyString(ref.as_of) && ref.as_of !== ctx.as_of) continue
+    if (
+      isNonEmptyString(ctx.source_snapshot_hash)
+      && isNonEmptyString(ref.source_snapshot_hash)
+      && ref.source_snapshot_hash !== ctx.source_snapshot_hash
+    ) {
+      continue
+    }
+    const id = stableRefId(ref)
+    if (id === null) return empty
+    if (!seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  if (ids.length === 0) return empty
+  return deepFreeze({ fact_ids: ids, evidence_status: 'available' as const })
+}
+
+/**
+ * 抽屉上下文一致性探针：`as_of` / `decision_cutoff` / `source_snapshot_hash` / `bar_data_hash` 独立逐项比对。
+ * 仅返回不一致字段名列表；不修改任何字段、绝不互相回填。
+ */
+export function diffEnvelopeContextFields(
+  envelope: MarketStateEnvelope,
+  expected: {
+    readonly as_of: string | null
+    readonly decision_cutoff: string | null
+    readonly source_snapshot_hash: string | null
+    readonly bar_data_hash: string | null
+  },
+): readonly string[] {
+  const diffs: string[] = []
+  if (envelope.as_of !== expected.as_of) diffs.push('as_of')
+  if (envelope.decision_cutoff !== expected.decision_cutoff) diffs.push('decision_cutoff')
+  if (envelope.source_snapshot_hash !== expected.source_snapshot_hash) diffs.push('source_snapshot_hash')
+  if (envelope.bar_data_hash !== expected.bar_data_hash) diffs.push('bar_data_hash')
+  return Object.freeze(diffs)
 }

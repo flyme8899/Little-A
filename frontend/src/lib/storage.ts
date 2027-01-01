@@ -233,4 +233,6 @@ export const storage = {
   ux1bTheme: kv<boolean>('tf-ux-1b-theme'),
   /** Wave UX-1B 深浅主题偏好（仅 ux1bTheme 激活后写入，默认 dark） */
   ux1bThemeMode: kv<'dark' | 'light'>('tf-ux-1b-theme-mode'),
+  /** Wave UX-2 个股决策抽屉独立开关（默认严格 false；仅注册键，由 uxDecisionDrawerFlag 按原始 '1'/'0' 读写） */
+  uxDecisionDrawer: kv<boolean>('tf-ux-2-decision-drawer'),
 } as const
