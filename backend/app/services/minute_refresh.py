@@ -81,8 +81,9 @@ _INCREMENT_MIN_COVERAGE = 0.9
 _GAP_TOLERANCE_BARS = 3
 # 同一标的两次定向补拉的最小间隔 (秒): 防停牌/源头限流时每 6s 重复打批量接口。
 _CATCHUP_RETRY_INTERVAL_S = 60.0
-# 零行缺失股连续 2 次确认未返回后的有限 TTL (秒): TTL 到期自动复查, 源恢复后不会永久漏补。
-_MISSING_RECHECK_TTL_S = 180.0
+# 零行缺失股阶梯复查 TTL (秒): 第 2/3/4+ 次连续空确认分别为 180s / 600s / 1800s, 有限退避绝不永久拉黑。
+_MISSING_RECHECK_BACKOFF_S: tuple[float, ...] = (180.0, 600.0, 1800.0)
+_MISSING_RECHECK_TTL_S = _MISSING_RECHECK_BACKOFF_S[0]
 # 开盘首根容忍最晚时间 (09:30 后 4 分钟, 兼容 bar_start=09:30 与 bar_end=09:31 口径):
 # 首根晚于该时刻且未经全日定向核实 → 可能存在开盘以来前段缺口。
 _LEADING_FIRST_BAR_LATEST_HM = (9, 34)
@@ -156,17 +157,10 @@ class MinuteRefreshService:
     # ------------------------------------------------------------------
 
     def set_repo(self, repo) -> None:
-        self._repo = repo
-        self._active_symbols = {}
-        self._active_day = None
-        self._confirmed_symbols = None
-        self._coverage_gaps = set()
-        self._verified_leading = {}
-        self._verified_missing = {}
-        self._missing_empty_strikes = {}
-        self._catchup_throttle = {}
-        self._disk_pairs = None
-        self._disk_stats_cache = None
+        with self._round_lock:
+            self._repo = repo
+            self._active_day = None
+            self._reset_day_tracking_state()
 
     def set_app_state(self, app_state: Any) -> None:
         self._app_state = app_state
@@ -631,17 +625,16 @@ class MinuteRefreshService:
         for s in extra_stats:
             self._verified_missing.pop(s, None)
             self._missing_empty_strikes.pop(s, None)
-        # 整批空返回 (extra_req==0 或当日数据为空, 含 TickFlow burst 失败仍报非零请求数) 不计 strike 不标零行;
-        # 仅部分返回中零行未回的标的走两段确认: 首次只记 strike 保留缺口, 连续 ≥2 次才给 180s 有限 TTL
-        if extra_req > 0 and not extra_today.is_empty():
+        # 统一零行两段确认与阶梯退避: extra_req==0 不计; extra_req>0 时第 1 次空返仅 strike=1 保留缺口,
+        # 第 2/3/4+ 次连续零行确认依次给 180s/600s/1800s 有限 TTL (保留 strikes 计数供阶梯升级, 绝不永久拉黑)。
+        if extra_req > 0:
             now_ts = cn_now().timestamp()
             for s in attempted - set(stats) - set(extra_stats):
                 strikes = self._missing_empty_strikes.get(s, 0) + 1
+                self._missing_empty_strikes[s] = strikes
                 if strikes >= 2:
-                    self._verified_missing[s] = now_ts + _MISSING_RECHECK_TTL_S
-                    self._missing_empty_strikes.pop(s, None)
-                else:
-                    self._missing_empty_strikes[s] = strikes
+                    step_idx = min(strikes - 2, len(_MISSING_RECHECK_BACKOFF_S) - 1)
+                    self._verified_missing[s] = now_ts + _MISSING_RECHECK_BACKOFF_S[step_idx]
         if extra_today.is_empty():
             return df, extra_req, attempted
         # 已做全日补拉核实: 仅对补拉实际返回了当日数据的股票以合并后首根时间登记

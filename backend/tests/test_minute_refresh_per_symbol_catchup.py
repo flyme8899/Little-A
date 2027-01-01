@@ -1119,6 +1119,7 @@ def test_precheck_3d_missing_zero_row_symbol_extra_req_zero_not_added_verified_m
     env.run_at(10, 6)
     assert attempts == [[C]]  # 只对缺失股定向请求
     assert C not in env.svc._verified_missing
+    assert C not in env.svc._missing_empty_strikes  # extra_req==0 (请求未成功) 不累计 strike
     assert env.times_of(C) == []  # 本轮失败未落盘任何行
 
     fail_switch["v"] = False
@@ -1277,8 +1278,8 @@ def test_r2_p1_2a_tickflow_whole_batch_failure_extra_req_gt0_no_permanent_blackl
 
     # 首轮 10:03:00: C 唯一零行缺失股被定向补拉, 真实 burst 首拉+重试均抛错, 返回空 df 但 requests=2 (>0)
     env.run_at(10, 3)
-    assert C not in env.svc._verified_missing, "burst 整批空返回仍把 C 写进了 _verified_missing"
-    assert C not in env.svc._missing_empty_strikes
+    assert C not in env.svc._verified_missing, "首轮 burst 失败不应直接写入 _verified_missing"
+    assert env.svc._missing_empty_strikes.get(C) == 1  # extra_req>0 首轮仅记 strike=1
     assert env.svc.status()["coverage_gaps"] >= 1
     assert len([a for a in fs["attempts"] if a == [C]]) == 2  # 真实 burst 单次重试发生 (2 次尝试)
 
@@ -1434,3 +1435,229 @@ def test_r2_p3_2_after_close_still_catches_real_1430_lagging_stock(make_env, bar
     assert [x for x in full_grid if x not in got] == []
     assert max(env.times_of(B)) == datetime(2026, 12, 4, end_h, end_m)
     assert env.svc.status()["coverage_gaps"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Grok R2 最后 2 项 P3 清零回归测试 (PR #356 R3) 与新增 `_state`/`_record_active` 覆盖
+# ---------------------------------------------------------------------------
+
+
+def _suspended_env(monkeysession_env, monkeypatch, sus: list[str], with_companion: bool = False):
+    """构造健康 20 只增量股 + 本地 0 行停牌股 (可被增量漏报) 的离线环境, 返回 batch 记录器列表。"""
+    env = monkeysession_env("custom", start_h=10, start_m=0)
+    healthy = [s for s in POOL20 if s not in sus]
+    env.seed(env.server.full_df(healthy, up_to=datetime(2026, 12, 4, 10, 0)), convention="bar_end")
+    # 额外加一只持续尾根滞后的伴随股 (用于对照验证额外非空返回时缺口口径一致)
+    comp = "300752.SZ"
+    extra_syms = list(sus) + ([comp] if with_companion else [])
+    env.repo._symbols = healthy + extra_syms
+    env.server.symbols = healthy  # 健康股增量正常返回, 停牌股与伴随股增量均漏报
+
+    calls: list[tuple[float, list[str]]] = []
+    t0 = env.clock.now
+    def fake_batch(symbols):
+        syms = list(symbols)
+        calls.append(((env.clock.now - t0).total_seconds(), syms))
+        if with_companion and comp in syms:
+            # 伴随股所在批量返回它 09:31..09:40 的非空数据, 其余停牌股仍未返回
+            return _bars([comp], _hm_minutes((9, 31), (9, 40)))
+        return pl.DataFrame()
+
+    env.custom.get_intraday_batch = fake_batch
+    return env, calls
+
+
+@pytest.mark.parametrize("n_sus", [1, 2], ids=["1_suspended", "2_suspended"])
+def test_r3_p3_1_one_hour_pure_empty_suspended_backoff_schedule(make_env, monkeypatch, n_sus):
+    """纯整批空返停牌股 1 小时 600 轮: 仅 5 次定向请求 (0/60/240/840/2640s), 首轮有缺口, 退避期口径一致。"""
+    sus = [C, "300751.SZ"][:n_sus]
+    env, calls = _suspended_env(make_env, monkeypatch, sus, with_companion=False)
+    t0 = env.clock.now
+
+    first_round_gaps = None
+    first_round_unverified = None
+    after_second_gaps = []
+
+    for step in range(600):
+        env.clock.now = t0 + timedelta(seconds=6 * step)
+        env.svc._run_round()
+        if step == 0:
+            first_round_gaps = env.svc.status()["coverage_gaps"]
+            first_round_unverified = [s not in env.svc._verified_missing for s in sus]
+        elif step >= 10:  # 从 t=60s 第 2 次空返后全部处于阶梯 TTL 退避期
+            after_second_gaps.append(env.svc.status()["coverage_gaps"])
+
+    assert first_round_unverified == [True] * n_sus  # 首轮零拉黑
+    assert first_round_gaps == n_sus  # 首轮如实报告缺口
+    assert len(calls) == 5, f"1 小时请求次数非 5: {calls}"
+    assert [int(t) for t, _ in calls] == [0, 60, 240, 840, 2640]
+    assert all(sorted(syms) == sorted(sus) for _, syms in calls)
+    assert all(g == 0 for g in after_second_gaps), "第 2 次空返后退避期未统一清零 coverage_gaps"
+    # 600 轮后停牌股仍在有限 TTL 与计数跟踪中 (绝不永久拉黑)
+    for s in sus:
+        assert env.svc._verified_missing.get(s, 0.0) > env.clock.now.timestamp()
+        assert env.svc._missing_empty_strikes.get(s, 0) == 5
+
+    # 停牌股在退避期内通过增量复牌/恢复返回 → 立即双清 TTL 与 strikes
+    env.server.symbols = [s for s in POOL20 if s not in sus] + list(sus)
+    env.clock.now = t0 + timedelta(seconds=3600)
+    env.svc._run_round()
+    for s in sus:
+        assert s not in env.svc._verified_missing and s not in env.svc._missing_empty_strikes
+
+
+def test_r3_p3_1_suspended_gap_and_schedule_unified_with_companion(make_env, monkeypatch):
+    """同一停牌股在无伴随纯空返 vs 有返回数据的伴随股两种场景下, 停牌股请求时点与缺口口径完全一致。"""
+    sus = [C]
+    # 顺序跑两组 (不交错跑两实例, 避免模块级 monkeypatch 单槽指针互相覆盖)
+    env_a, calls_a = _suspended_env(make_env, monkeypatch, sus, with_companion=False)
+    t0_a = env_a.clock.now
+    c_gap_seq_a: list[bool] = []
+    for step in range(600):
+        env_a.clock.now = t0_a + timedelta(seconds=6 * step)
+        env_a.svc._run_round()
+        c_gap_seq_a.append(C in env_a.svc._coverage_gaps)
+
+    env_b, calls_b = _suspended_env(make_env, monkeypatch, sus, with_companion=True)
+    t0_b = env_b.clock.now
+    c_gap_seq_b: list[bool] = []
+    for step in range(600):
+        env_b.clock.now = t0_b + timedelta(seconds=6 * step)
+        env_b.svc._run_round()
+        c_gap_seq_b.append(C in env_b.svc._coverage_gaps)
+
+    times_c_a = [int(t) for t, syms in calls_a if C in syms]
+    times_c_b = [int(t) for t, syms in calls_b if C in syms]
+    assert len(times_c_a) == len(times_c_b) == 5
+    assert times_c_a == [0, 60, 240, 840, 2640]
+    assert times_c_b == times_c_a  # 有无返回数据的伴随股, C 的拉取时点完全一致
+    assert c_gap_seq_a == c_gap_seq_b  # 600 轮停牌股 C 的缺口布尔序列逐轮完全一致
+
+
+def test_r3_p3_1_recovery_at_recheck_resumes_trading_clears_backoff(make_env, monkeypatch):
+    """停牌股进入退避后, 若复查轮复牌返回数据, 立即清 strikes/TTL 并补齐落盘。"""
+    sus = [C]
+    env, _calls = _suspended_env(make_env, monkeypatch, sus, with_companion=False)
+    # 改用可切换恢复的 batch
+    state = {"resumed": False}
+
+    def switchable_batch(symbols):
+        if state["resumed"]:
+            return env.server.full_df(list(symbols))
+        return pl.DataFrame()
+
+    env.custom.get_intraday_batch = switchable_batch
+    t0 = env.clock.now
+    for sec in (0, 60, 120):  # 0s 与 60s 两次空返进入 180s TTL (至 240s)
+        env.clock.now = t0 + timedelta(seconds=sec)
+        env.svc._run_round()
+    assert C in env.svc._verified_missing and env.svc._missing_empty_strikes.get(C) == 2
+
+    state["resumed"] = True
+    env.server.symbols = [*POOL20, C]
+    env.clock.now = t0 + timedelta(seconds=240)  # 恰好 TTL 到期复查时点, C 复牌且 batch 恢复
+    env.svc._run_round()
+    assert C not in env.svc._verified_missing and C not in env.svc._missing_empty_strikes
+    assert min(env.times_of(C)) == datetime(2026, 12, 4, 9, 31)
+    assert max(env.times_of(C)) == datetime(2026, 12, 4, 10, 4)
+
+
+def _fill_all_nine_states(svc) -> None:
+    now = svc._active_day
+    day = now if isinstance(now, date) else DAY
+    t = datetime(2026, 12, 4, 9, 35)
+    svc._active_symbols = {A: t}
+    svc._confirmed_symbols = [A]
+    svc._coverage_gaps = {A}
+    svc._verified_leading = {A: t}
+    svc._verified_missing = {A: 9999.0}
+    svc._missing_empty_strikes = {A: 3}
+    svc._catchup_throttle = {A: 888.0}
+    svc._disk_pairs = (day, (1, 2, 3, 4, 5), pl.DataFrame())
+    svc._disk_stats_cache = (day, (1, 2, 3, 4, 5), {A: (t, t, 1)})
+
+
+def _assert_all_nine_cleared(svc) -> None:
+    assert svc._active_symbols == {}
+    assert svc._confirmed_symbols is None
+    assert svc._coverage_gaps == set()
+    assert svc._verified_leading == {}
+    assert svc._verified_missing == {}
+    assert svc._missing_empty_strikes == {}
+    assert svc._catchup_throttle == {}
+    assert svc._disk_pairs is None
+    assert svc._disk_stats_cache is None
+
+
+def test_r3_p3_2_set_repo_uses_reset_inside_round_lock(make_env, monkeypatch):
+    """set_repo 调用 _reset_day_tracking_state、调用瞬间持有 _round_lock、结束后释放锁且 9 项清零。"""
+    env = make_env("custom")
+    svc = env.svc
+    svc._active_day = DAY
+    _fill_all_nine_states(svc)
+
+    orig_reset = svc._reset_day_tracking_state
+    seen_lock_states: list[bool] = []
+
+    def spy_reset():
+        seen_lock_states.append(svc._round_lock.locked())
+        orig_reset()
+
+    monkeypatch.setattr(svc, "_reset_day_tracking_state", spy_reset)
+    new_repo = _Repo(env.data_dir, [A])
+    svc.set_repo(new_repo)
+
+    assert seen_lock_states == [True]
+    assert svc._round_lock.locked() is False
+    assert svc._repo is new_repo
+    assert svc._active_day is None
+    _assert_all_nine_cleared(svc)
+
+
+def test_r3_state_writes_and_info_log_are_inside_round_lock(make_env, monkeypatch):
+    """_run_round 成功结束写 _state 与 logger.info 时持有 _round_lock, 返回后释放锁。"""
+    env = make_env("tickflow", start_h=10, start_m=5)
+    env.seed(env.server.full_df(POOL20, up_to=datetime(2026, 12, 4, 10, 5)), convention="bar_end")
+
+    orig_info = minute_refresh.logger.info
+    lock_during_info: list[bool] = []
+
+    def spy_info(*args, **kwargs):
+        lock_during_info.append(env.svc._round_lock.locked())
+        return orig_info(*args, **kwargs)
+
+    monkeypatch.setattr(minute_refresh.logger, "info", spy_info)
+    env.run_at(10, 6)
+    assert lock_during_info and all(lock_during_info)
+    assert env.svc._round_lock.locked() is False
+    assert env.svc.status()["last_mode"] == "increment"
+
+
+def test_r3_record_active_independent_cross_day_resets_all_nine(make_env, monkeypatch):
+    """不经 _restore_active_from_today, 直接 _record_active 跨日也清全部 9 项前一日状态并更新活跃股。"""
+    env = make_env("custom")
+    svc = env.svc
+    prev_day = DAY
+    day2 = date(2026, 12, 7)  # 下周一
+    svc._active_day = prev_day
+    _fill_all_nine_states(svc)
+
+    df_day2 = pl.DataFrame({
+        "symbol": [C],
+        "datetime": [datetime(2026, 12, 7, 9, 31)],
+        "open": [10.0], "high": [10.1], "low": [9.9], "close": [10.05],
+        "volume": [100.0], "amount": [1005.0],
+    })
+    svc._record_active(df_day2, day2)
+
+    assert svc._active_day == day2
+    assert set(svc._active_symbols) == {C}
+    assert svc._active_symbols[C] == datetime(2026, 12, 7, 9, 31)
+    assert svc._confirmed_symbols is None
+    assert svc._coverage_gaps == set()
+    assert svc._verified_leading == {}
+    assert svc._verified_missing == {}
+    assert svc._missing_empty_strikes == {}
+    assert svc._catchup_throttle == {}
+    assert svc._disk_pairs is None
+    assert svc._disk_stats_cache is None
