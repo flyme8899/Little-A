@@ -60,8 +60,8 @@ export function resolveUx1bExplicitSetting(
 }
 
 /**
- * 有效开关纯函数：显式关闭永久优先于 master 预览资格。
- * master OFF 且从未显式开启时返回 false。
+ * 有效开关纯函数：显式关闭永久优先；`?ux_preview=1` 仅提供预览资格，
+ * 未显式开启 `tf-ux-1b-theme`（`?ux_theme=1` / `?tf-ux-1b-theme=1` / 存储 '1'）时默认严格 false。
  */
 export function resolveUx1bThemeEnabled(
   masterEnabled: boolean,
@@ -69,10 +69,11 @@ export function resolveUx1bThemeEnabled(
   localPref: string | null,
   sessionPref: string | null,
 ): boolean {
+  void masterEnabled
   const explicit = resolveUx1bExplicitSetting(search, localPref, sessionPref)
   if (explicit === false) return false
   if (explicit === true) return true
-  return masterEnabled
+  return false
 }
 
 export function resolveUx1bThemeMode(raw: string | null): LaThemeMode {

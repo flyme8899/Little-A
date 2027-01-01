@@ -258,12 +258,30 @@ describe('PR-UX1B-visual 原语与不可变 MarketStateEnvelope', () => {
 })
 
 describe('PR-UX1B-visual 送审前加固反例', () => {
-  it('UX-0 ON + UX-1B OFF 时仅 1 份命令面板、1 套 Cmd+K 监听，切换 ON↔OFF 不重挂 Outlet', () => {
+  it('真 Portal：UX-1B ON 时命令面板挂载进 #la-overlay-root 且主题随深浅切换实时同步', () => {
+    renderLayout('/?ux_preview=1&ux_theme=1')
+    const overlay = document.getElementById('la-overlay-root')
+    expect(overlay?.getAttribute('data-la-theme')).toBe('dark')
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
+    expect(overlay?.querySelector('[data-testid="ux-command-backdrop"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(0)
+    expect(document.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)
+    const toggle = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '切换到浅色主题')
+    expect(toggle).toBeTruthy()
+    act(() => toggle!.click())
+    expect(overlay?.getAttribute('data-la-theme')).toBe('light')
+    expect(host.querySelector('[data-la-shell="true"]')?.getAttribute('data-la-theme')).toBe('light')
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(overlay?.querySelector('[data-testid="ux-command-backdrop"]')).toBeNull()
+  })
+
+  it('UX-0 ON + UX-1B OFF 时仅 1 份命令面板、1 套 Cmd+K 监听且内联渲染，切换 ON↔OFF 不重挂 Outlet', () => {
     renderLayout('/?ux_preview=1')
     expect(host.querySelectorAll('[data-testid="ux-command-backdrop"]').length).toBe(0)
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
     expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)
     expect(document.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)
+    expect(document.getElementById('la-overlay-root')).toBeNull()
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
     expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(0)
     expect(outletLifecycle.mounts).toBe(1)

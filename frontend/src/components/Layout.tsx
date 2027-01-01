@@ -729,6 +729,7 @@ export function Layout() {
   return (
     <UiV9LocalStoreContext.Provider value={uiV9LocalStore}>
     <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
+    <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive}>
     <div
       className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope')}
       data-la-theme={ux1bActive ? ux1bMode : undefined}
@@ -1290,16 +1291,7 @@ export function Layout() {
         : uiV9Enabled
           ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
           : null}
-      <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive} />
-      {masterUxEnabled && !ux1bActive && (
-        <UxCommandPaletteHost
-          open={commandOpen}
-          onOpenChange={setCommandOpen}
-          localStore={uiV9LocalStore}
-          onBeforeOpen={() => setDrawerOpen(false)}
-        />
-      )}
-      {masterUxEnabled && ux1bActive && (
+      {masterUxEnabled && (
         <CommandPaletteOverlayBridge
           open={commandOpen}
           onOpenChange={setCommandOpen}
@@ -1332,6 +1324,7 @@ export function Layout() {
         </div>
       )}
     </div>
+    </OverlayRootProvider>
     </EvidenceFlagStoreContext.Provider>
     </UiV9LocalStoreContext.Provider>
   )
