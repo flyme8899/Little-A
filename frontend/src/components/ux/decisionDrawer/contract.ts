@@ -32,7 +32,7 @@ export const REDLIST_STATUS_LABELS: Readonly<Record<RedlistStatus, string>> = {
 }
 
 function nonEmptyOrNull(v: unknown): string | null {
-  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
+  return typeof v === 'string' && v.trim().length > 0 ? v : null
 }
 
 function hasOwn(obj: object, key: string): boolean {
@@ -44,7 +44,7 @@ const CHECKED_AT_RE = /^(\d{4}-\d{2}-\d{2})(?:T|\s)(\d{2}):(\d{2})(?::(\d{2}))?(
 /** 核对时间严格校验：ISO8601 带时区或 YYYY-MM-DD HH:MM(:SS)?，日期须通过真实日历回环且时分秒不越界。 */
 export function isValidCheckedAt(value: unknown): value is string {
   if (typeof value !== 'string') return false
-  const m = CHECKED_AT_RE.exec(value.trim())
+  const m = CHECKED_AT_RE.exec(value)
   if (!m) return false
   const day = m[1]
   const hh = Number(m[2])

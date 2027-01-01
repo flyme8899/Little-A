@@ -319,3 +319,43 @@ describe('R2 预检反例纯函数回归（P2-1 匹配 / P3-5 fail-closed 三类
     expect(isValidCheckedAt('2028-02-29T23:59:59+08:00')).toBe(true)
   })
 })
+
+
+describe('R3 P3-N1 首尾空白逐字严格相等阻断（禁 trim 放宽）', () => {
+  it('symbol / as_of / source_snapshot_hash / bar_data_hash 任一项首尾空格及 checked_at 首尾空格均阻断步 3', () => {
+    const ctx = { symbol: '600000.SH', as_of: '2027-01-01', source_snapshot_hash: 'sig', bar_data_hash: 'b1' }
+    const good = {
+      redlist_status: 'not_on_redlist' as const,
+      redlist_version: null,
+      redlist_stale: false,
+      redlist_stale_reason: null,
+      query_snapshot_id: 'qs-r3',
+      checked_at: '2027-01-01 10:05:30',
+      symbol: '600000.SH',
+      as_of: '2027-01-01',
+      source_snapshot_hash: 'sig',
+      bar_data_hash: 'b1',
+    }
+    expect(evaluateRedlistGate(good, ctx).executable).toBe(true)
+
+    const paddedCases: Array<Record<string, unknown>> = [
+      { ...good, symbol: ' 600000.SH ' },
+      { ...good, symbol: '600000.SH ' },
+      { ...good, as_of: ' 2027-01-01 ' },
+      { ...good, as_of: ' 2027-01-01' },
+      { ...good, source_snapshot_hash: ' sig ' },
+      { ...good, source_snapshot_hash: 'sig ' },
+      { ...good, bar_data_hash: ' b1 ' },
+      { ...good, bar_data_hash: ' b1' },
+      { ...good, checked_at: ' 2027-01-01 10:05:30 ' },
+      { ...good, checked_at: ' 2027-01-01 10:05:30' },
+      { ...good, checked_at: '2027-01-01T10:05:30+08:00 ' },
+    ]
+    for (const input of paddedCases) {
+      const gate = evaluateRedlistGate(input, ctx)
+      expect(gate.executable, JSON.stringify(input)).toBe(false)
+    }
+    expect(isValidCheckedAt(' 2027-01-01 10:05:30 ')).toBe(false)
+    expect(isValidCheckedAt('2027-01-01T10:05:30+08:00 ')).toBe(false)
+  })
+})
