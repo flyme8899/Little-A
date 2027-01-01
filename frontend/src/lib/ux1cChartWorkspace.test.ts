@@ -14,11 +14,13 @@ import {
   filterUx1cWatchPlans,
   isolateUx1cDualHash,
   isUx1cMinuteRequestPermitted,
+  parseUx1cFiniteNumber,
   readUx1cWorkspaceUrlParam,
   resolveUx1cChartWorkspaceEnabled,
   shouldHandleUx1cShortcut,
   stripUx1cWorkspaceParams,
   ux1cIntervalCapability,
+  ux1cMarkerBarIndex,
   ux1cSupportedEndpoint,
 } from './ux1cChartWorkspace'
 import { UX1C_UNAVAILABLE_REASON_MESSAGES_ZH } from './ux1cChartWorkspace'
@@ -76,6 +78,13 @@ describe('UX-1C 显式 URL 参数（显式 0 永久优先）', () => {
     expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1&chart_ws=0', null, '1')).toBe(false)
     expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1&chart_ws=1', null, '0')).toBe(true)
     expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=bad', '0', '1')).toBe(true)
+  })
+
+  it('P2-6 三参数任一显式 0 永久优先：压过其他参数的 1 与一切存储偏好', () => {
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_workspace=1&chart_ws=0', '1', '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?tf-ui-v9-chart-workspace=1&chart_ws=0', '1', '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_workspace=0&tf-ui-v9-chart-workspace=1&chart_ws=1', '1', '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_ws=1&chart_workspace=1&tf-ui-v9-chart-workspace=1', null, null)).toBe(true)
   })
 
   it('stripUx1cWorkspaceParams 只剥离两个显式参数与 chart_ws，保留其余 query 与 hash', () => {
@@ -206,7 +215,8 @@ describe('观察计划位资格过滤（排除 archived/superseded/strict_pit/�
       basePlan,
       { ...basePlan, plan_id: 'p2', as_of: '2026-12-31' },
     ], { symbol: '600000.SH', viewAsOf: '2026-12-31' })
-    expect(result.eligible.map(p => p.plan_id)).toEqual(['p1', 'p2'])
+    // P3-5：历史视图下 as_of=null 的当前计划被排除（as_of_mismatch），仅绑定该历史日的计划合格
+    expect(result.eligible.map(p => p.plan_id)).toEqual(['p2'])
     expect(result.staleInHistoryView).toEqual([])
     const crossDay = filterUx1cWatchPlans([{ ...basePlan, plan_id: 'p3', as_of: '2026-12-30' }], { symbol: '600000.SH', viewAsOf: '2026-12-31' })
     expect(crossDay.eligible).toEqual([])
@@ -304,5 +314,74 @@ describe('叠加层响应提交守卫（三重门，变异自证锁定）', () =
   })
   it('行上下文不匹配（重复 symbol 串票）物理丢弃', () => {
     expect(canCommitUx1cOverlayResponse({ ...base, rowMatches: false })).toBe(false)
+  })
+})
+
+describe('R2（Grok R1 15 项）追加防线', () => {
+  const dayBars = [
+    { time: '2026-12-24', open: 10, high: 11, low: 9, close: 10.5, volume: 1 },
+    { time: '2026-12-25', open: 10.5, high: 11.5, low: 9.5, close: 11, volume: 1 },
+  ]
+  const minuteBars = [
+    { time: '2026-12-31 09:30:00', open: 10, high: 10.1, low: 9.9, close: 10, volume: 1 },
+    { time: '2026-12-31 09:31:00', open: 10, high: 10.1, low: 9.9, close: 10, volume: 1 },
+  ]
+  const rangeBars = [
+    { time: '2026-12-01 09:30:00', startTime: '2026-12-01 09:30:00', endTime: '2026-12-05 15:00:00', open: 9, high: 11, low: 8.5, close: 10, volume: 1 },
+    { time: '2026-12-08 09:30:00', startTime: '2026-12-08 09:30:00', endTime: '2026-12-12 15:00:00', open: 10, high: 12, low: 9.5, close: 11, volume: 1 },
+  ]
+
+  it('P3-5 历史视图排除 as_of=null 的当前观察计划', () => {
+    const result = filterUx1cWatchPlans([
+      { plan_id: 'p-hist', symbol: '600000.SH', price: 10, as_of: '2026-12-31', share_asof_mode: null, status: 'active' },
+      { plan_id: 'p-live', symbol: '600000.SH', price: 11, as_of: null, share_asof_mode: null, status: 'active' },
+    ], { symbol: '600000.SH', viewAsOf: '2026-12-31' })
+    expect(result.eligible.map(p => p.plan_id)).toEqual(['p-hist'])
+    expect(result.excluded).toContainEqual({ plan_id: 'p-live', reason: 'as_of_mismatch' })
+    // 当日视图仍排除绑定历史日期的计划
+    const today = filterUx1cWatchPlans([{ plan_id: 'p-hist', symbol: '600000.SH', price: 10, as_of: '2026-12-31', share_asof_mode: null, status: 'active' }], { symbol: '600000.SH', viewAsOf: null })
+    expect(today.eligible).toEqual([])
+  })
+
+  it('P3-9 当日视图（viewAsOf=null）同样校验锚点内部 as_of 与 bar_time 日期一致', () => {
+    const validAnchor = {
+      symbol: '600000.SH',
+      bar_time: '2026-12-31 14:55:00',
+      adjustment: 'none',
+      as_of: '2026-12-31',
+      source_snapshot_hash: 'a'.repeat(64),
+      rule_version: 'rule_v1',
+    }
+    expect(classifyUx1cEventAnchor(validAnchor, { symbol: '600000.SH', viewAsOf: null })).toMatchObject({ status: 'ready' })
+    // as_of ≠ bar_time 日期段：当日视图同样 stale，target null 不绘制
+    const inconsistent = classifyUx1cEventAnchor({ ...validAnchor, bar_time: '2026-12-30 14:55:00' }, { symbol: '600000.SH', viewAsOf: null })
+    expect(inconsistent.status).toBe('stale')
+    expect(inconsistent.target).toBeNull()
+  })
+
+  it('P2-4 parseUx1cFiniteNumber：仅有限 number/非空数字字符串通过，其余拒收', () => {
+    expect(parseUx1cFiniteNumber(10.5)).toBe(10.5)
+    expect(parseUx1cFiniteNumber('10.5')).toBe(10.5)
+    expect(parseUx1cFiniteNumber(' 12 ')).toBe(12)
+    expect(parseUx1cFiniteNumber(null)).toBeNull()
+    expect(parseUx1cFiniteNumber(undefined)).toBeNull()
+    expect(parseUx1cFiniteNumber('')).toBeNull()
+    expect(parseUx1cFiniteNumber('  ')).toBeNull()
+    expect(parseUx1cFiniteNumber(true)).toBeNull()
+    expect(parseUx1cFiniteNumber(false)).toBeNull()
+    expect(parseUx1cFiniteNumber(Number.NaN)).toBeNull()
+    expect(parseUx1cFiniteNumber(Number.POSITIVE_INFINITY)).toBeNull()
+    expect(parseUx1cFiniteNumber('abc')).toBeNull()
+  })
+
+  it('P3-6 ux1cMarkerBarIndex：1m 精确分钟 / day 精确日期 / week-month 周期区间，未匹配 -1', () => {
+    expect(ux1cMarkerBarIndex(minuteBars, '2026-12-31 09:31:00', '1m')).toBe(1)
+    // 绝不把 14:59 画到 09:30（不同分钟一律 -1）
+    expect(ux1cMarkerBarIndex(minuteBars, '2026-12-31 14:59:00', '1m')).toBe(-1)
+    expect(ux1cMarkerBarIndex(dayBars, '2026-12-25 15:00:00', 'day')).toBe(1)
+    expect(ux1cMarkerBarIndex(dayBars, '2026-12-26', 'day')).toBe(-1)
+    expect(ux1cMarkerBarIndex(rangeBars, '2026-12-03 10:00:00', 'week')).toBe(0)
+    expect(ux1cMarkerBarIndex(rangeBars, '2026-12-12 15:00:00', 'month')).toBe(1)
+    expect(ux1cMarkerBarIndex(rangeBars, '2026-12-06', 'week')).toBe(-1)
   })
 })

@@ -8,9 +8,13 @@
  *   保证容器自身 scrollWidth <= clientWidth（0px 横向溢出）。
  */
 import { useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
+import { ux1cMarkerBarIndex, type Ux1cWorkspaceInterval } from '@/lib/ux1cChartWorkspace'
 
 export interface Ux1cCandleDatum {
   readonly time: string
+  /** 周/月真实桶区间（P2-2 对齐后端 first_bar_time/last_bar_time）；日K/分钟为 null */
+  readonly startTime?: string | null
+  readonly endTime?: string | null
   readonly open: number
   readonly high: number
   readonly low: number
@@ -72,6 +76,8 @@ function computeScale(bars: readonly Ux1cCandleDatum[], lines: readonly Ux1cOver
 
 export interface Ux1cCandleChartProps {
   readonly bars: readonly Ux1cCandleDatum[]
+  /** 当前周期（P3-6 锚点按周期精确匹配：1m 精确分钟、day 精确日期、week/month 区间） */
+  readonly interval: Ux1cWorkspaceInterval
   readonly overlayLines: readonly Ux1cOverlayLineDatum[]
   readonly eventMarkers: readonly Ux1cEventMarkerDatum[]
   readonly crosshairIndex: number | null
@@ -82,6 +88,7 @@ export interface Ux1cCandleChartProps {
 
 export function Ux1cCandleChart({
   bars,
+  interval,
   overlayLines,
   eventMarkers,
   crosshairIndex,
@@ -196,7 +203,7 @@ export function Ux1cCandleChart({
         />
       ))}
       {eventMarkers.map((marker, i) => {
-        const barIndex = bars.findIndex(bar => bar.time.slice(0, 10) === marker.time.slice(0, 10))
+        const barIndex = ux1cMarkerBarIndex(bars, marker.time, interval)
         if (barIndex < 0) return null
         const leftPct = Math.max(0, Math.min(98, barIndex * widthPct + widthPct / 2 - 2))
         return (

@@ -67,8 +67,8 @@ function makeMinuteRows() {
 
 function makeRollupBars() {
   return [
-    { period_start: '2026-11-30', period_end: '2026-12-06', open: 9, high: 11, low: 8.5, close: 10, is_closed: true, bar_count: 5 },
-    { period_start: '2026-12-07', period_end: '2026-12-13', open: 10, high: 12, low: 9.5, close: 11, is_closed: true, bar_count: 5 },
+    { first_bar_time: '2026-12-01 09:30:00', last_bar_time: '2026-12-05 15:00:00', open: 9, high: 11, low: 8.5, close: 10, is_closed: true, bar_count: 5 },
+    { first_bar_time: '2026-12-08 09:30:00', last_bar_time: '2026-12-12 15:00:00', open: 10, high: 12, low: 9.5, close: 11, is_closed: true, bar_count: 5 },
   ]
 }
 
@@ -197,16 +197,17 @@ describe('模块 A：快切 10 票 + 重复 symbol 串票反例', () => {
     for (let i = 0; i < 9; i += 1) expect(signals[i]!.aborted).toBe(true)
     expect(signals[9]!.aborted).toBe(false)
 
-    // 第 1 票（600000.SH）响应迟到：物理丢弃，0 改写可见状态
+    // 第 1 票（600000.SH）响应迟到：物理丢弃，0 改写可见状态（空标签展示，非迟到数据）
     deferreds[0]!.resolve({ lines: [{ price: 999, direction: 'up', label: '预警线 上穿 999' }] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     const alerts = q('ux1c-layer-alerts').textContent ?? ''
-    expect(alerts).toContain('正常')
+    expect(alerts).toContain('暂无预警')
     expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
 
     // 当前行（第 10 票）响应正常生效
     deferreds[9]!.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-layer-alerts').textContent).toContain('正常')
     expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
     // 重复 symbol：列表内 600000.SH 出现 3 次但唯一行上下文定位（row-index 键）
     expect(rows.filter(r => r.textContent === '600000.SH').length).toBe(3)
@@ -323,7 +324,7 @@ describe('模块 B：周/月临时桶与双哈希隔离', () => {
   it('周K 未收盘临时桶：is_closed=false 角标 + provisional_notice + exclude_provisional 真实透传', async () => {
     rollupHandler = () => Promise.resolve({
       symbol: '600000.SH',
-      bars: [...makeRollupBars(), { period_start: '2026-12-28', period_end: '2027-01-03', open: 11, high: 12, low: 10, close: 11.5, is_closed: false, bar_count: 2 }],
+      bars: [...makeRollupBars(), { first_bar_time: '2026-12-28 09:30:00', last_bar_time: '2026-12-31 15:00:00', open: 11, high: 12, low: 10, close: 11.5, is_closed: false, bar_count: 2 }],
       has_provisional_bar: true,
       provisional_notice: '周K最后一根未收盘，数据可能变化',
       exclude_provisional: false,
@@ -566,7 +567,12 @@ describe('R1 追加防线', () => {
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     const klineCalls = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/'))
     expect(klineCalls.length).toBe(0)
-    expect(q('ux1c-unavailable-note').textContent!.length).toBeGreaterThan(0)
+    // P3-8：叠加层请求同步阻断（0 发 /api/monitor-rules）+ 本地参数非法中文提示（不谎称接口 422）
+    const monitorCalls = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/monitor-rules'))
+    expect(monitorCalls.length).toBe(0)
+    expect(q('ux1c-unavailable-note').textContent).toContain('本地拦截')
+    expect(q('ux1c-unavailable-note').textContent).not.toContain('422')
+    expect(q('ux1c-overlay-invalid-note')).not.toBeNull()
   })
 
   it('异标事件锚点拒画：000001.SZ 锚点不得画在 600000.SH 主图', async () => {
@@ -576,7 +582,7 @@ describe('R1 追加防线', () => {
         alertLines: () => Promise.resolve({ lines: [] }),
         eventAnchors: () => Promise.resolve({
           anchors: [
-            { symbol: '000001.SZ', bar_time: '2026-12-25 10:00:00', adjustment: 'none', as_of: null, source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+            { symbol: '000001.SZ', bar_time: '2026-12-25 10:00:00', adjustment: 'none', as_of: '2026-12-25', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
           ],
         }),
       },
@@ -584,5 +590,191 @@ describe('R1 追加防线', () => {
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(0)
     expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
+  })
+})
+
+describe('R2（Grok R1 15 项）追加防线', () => {
+  it('P2-1 display_compat 历史日K：end_date=asOf、未来行客户端截断 0 渲染 + 中文提示', async () => {
+    dailyHandler = () => Promise.resolve({
+      symbol: '600000.SH',
+      rows: [...makeDailyRows(), { date: '2026-12-30', open: 99, high: 100, low: 98, close: 99.5, volume: 1 }],
+      source_snapshot_hash: null,
+      bar_data_hash: BAR_HASH_64,
+    })
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2026-12-25' })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    const lastDaily = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily?')).at(-1)![0] as string
+    expect(lastDaily).toContain('end_date=2026-12-25')
+    // 绝不渲染 date > asOf 的未来蜡烛：仅 2026-12-25 一根
+    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(q('ux1c-future-rows-note').textContent).toContain('未来K线行')
+  })
+
+  it('P2-1 strict_pit 历史日K：本地拦截 0 发 HTTP 且显示不可用', async () => {
+    await renderWorkspace({ symbols: ['600000.SH'], initialAsOf: '2026-12-25', initialShareAsofMode: 'strict_pit' })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily')).length).toBe(0)
+    expect(q('ux1c-unavailable-note').textContent).toContain('本地拦截')
+    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(0)
+  })
+
+  it('P2-2 周/月真实 first_bar_time/last_bar_time：信息条展示真实区间非「—」，区间内锚点画出', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        eventAnchors: () => Promise.resolve({
+          anchors: [
+            { symbol: '600000.SH', bar_time: '2026-12-03 10:00:00', adjustment: 'none', as_of: '2026-12-03', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+            { symbol: '600000.SH', bar_time: '2027-06-01 10:00:00', adjustment: 'none', as_of: '2027-06-01', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+          ],
+        }),
+      },
+    })
+    pressKey('6')
+    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 2)
+    const barText = q('ux1c-crosshair-bar').textContent ?? ''
+    expect(barText).toContain('~')
+    expect(barText).not.toContain('时间 —')
+    // 区间内锚点画出 1 个；区间外锚点拒绝绘制并提示
+    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    expect(q('ux1c-event-unmatched-note').textContent).toContain('未落在当前视图周期内')
+  })
+
+  it('P2-3 外部替换 symbols：旧预警线立即消失 0 残留（新请求未返回即清空）', async () => {
+    const deferred = makeDeferred<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }>()
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => deferred.promise,
+      },
+    })
+    deferred.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    // 外部替换 symbols：同一 act 内立即断言旧线 0 残留（新请求尚未返回）
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ['/chart'] },
+            createElement(Ux1cChartWorkspace, {
+              enabled: true,
+              symbols: ['000001.SZ'],
+              overlaySources: { alertLines: (): Promise<{ lines: { price: number; direction: 'up' | 'down'; label: string }[] }> => new Promise(() => {}) },
+            }),
+          ),
+        ),
+      )
+    })
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('正常')
+  })
+
+  it('P2-4 null/非法 OHLC 严格拒收：绝不画 0 价蜡烛并中文提示跳过条数', async () => {
+    dailyHandler = () => Promise.resolve({
+      symbol: '600000.SH',
+      rows: [
+        { date: '2026-12-25', open: null, high: 11, low: 9, close: 10.5, volume: 100 },
+        { date: '2026-12-26', open: '10.5', high: '11', low: '9', close: '10.8', volume: 120 },
+        { date: '2026-12-27', open: Number.NaN, high: 11, low: 9, close: 10.5, volume: 100 },
+      ],
+      source_snapshot_hash: null,
+      bar_data_hash: BAR_HASH_64,
+    })
+    await renderWorkspace({ symbols: ['600000.SH'] })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    // 仅 12-26（合法数字字符串）画出；null/NaN 两行被跳过，绝不画 0 价蜡烛
+    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(q('ux1c-skipped-rows-note').textContent).toContain('已跳过 2 条')
+    expect(q('ux1c-skipped-rows-note').textContent).toContain('缺失价格数据')
+  })
+
+  it('P3-1 再点已选行：恢复焦点即返回，叠加层不清空不重发', async () => {
+    let alertCalls = 0
+    await renderWorkspace({
+      symbols: ['600000.SH', '000001.SZ'],
+      overlaySources: {
+        alertLines: () => {
+          alertCalls += 1
+          return Promise.resolve({ lines: [{ price: 10.5, direction: 'up', label: '预警线 上穿 10.5' }] })
+        },
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(alertCalls).toBe(1)
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    const row0 = host.querySelector('[data-testid="ux1c-symbol-row"][data-row-index="0"]') as HTMLButtonElement
+    await act(async () => { row0.click() })
+    expect(document.activeElement).toBe(row0)
+    expect(alertCalls).toBe(1)
+    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+  })
+
+  it('P3-2 日K空数组：显示空数据集中文提示', async () => {
+    dailyHandler = () => Promise.resolve({ symbol: '600000.SH', rows: [], source_snapshot_hash: null, bar_data_hash: BAR_HASH_64 })
+    await renderWorkspace({ symbols: ['600000.SH'] })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-empty-note').textContent).toContain('空数据集')
+  })
+
+  it('P3-3 三类叠加层空数组：各自显示独立中文空标签而非「正常」', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        watchPlans: () => Promise.resolve({ plans: [] }),
+        eventAnchors: () => Promise.resolve({ anchors: [] }),
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-layer-alerts').textContent).toContain('暂无预警')
+    expect(q('ux1c-layer-plans').textContent).toContain('暂无观察计划')
+    expect(q('ux1c-layer-events').textContent).toContain('暂无事件锚点')
+    expect(q('ux1c-layer-alerts').textContent).not.toContain('正常')
+  })
+
+  it('P3-4 切票同步清空 eventAnchorNotice', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH', '000001.SZ'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        eventAnchors: (symbol: string) => Promise.resolve({
+          anchors: symbol === '600000.SH'
+            ? [
+                { symbol: '600000.SH', bar_time: '2026-12-26 10:00:00', adjustment: 'none', as_of: '2026-12-26', source_snapshot_hash: null, rule_version: 'v1' },
+              ]
+            : [],
+        }),
+      },
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
+    pressKey('ArrowDown')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    expect(host.querySelector('[data-testid="ux1c-event-anchor-notice"]')).toBeNull()
+  })
+
+  it('P3-6 分钟周期锚点精确匹配：非当前分钟锚点不绘制并提示', async () => {
+    await renderWorkspace({
+      symbols: ['600000.SH'],
+      overlaySources: {
+        alertLines: () => Promise.resolve({ lines: [] }),
+        eventAnchors: () => Promise.resolve({
+          anchors: [
+            { symbol: '600000.SH', bar_time: '2026-12-31 09:31:00', adjustment: 'none', as_of: '2026-12-31', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+            { symbol: '600000.SH', bar_time: '2026-12-31 09:35:00', adjustment: 'none', as_of: '2026-12-31', source_snapshot_hash: 'a'.repeat(64), rule_version: 'v1' },
+          ],
+        }),
+      },
+    })
+    pressKey('1')
+    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 4)
+    // 仅 09:31 精确匹配绘制；09:35 不存在对应分钟 → 拒绝绘制（绝不把 09:35 画到 09:30）
+    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    expect(q('ux1c-event-unmatched-note').textContent).toContain('未落在当前视图周期内')
   })
 })

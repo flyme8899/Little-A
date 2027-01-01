@@ -116,6 +116,51 @@ describe('UX-1C 开关：显式 0 永久优先与跨标签同步', () => {
     await second.unmount()
   })
 
+  it('P3-7 session removeItem 抛错后 disableWorkspace 仍 enabled===false（memoryFallback 语义复用）', async () => {
+    const store = makeMemStore({ [CHART_V9_LOCAL_STORAGE_KEY]: '1' })
+    await renderAt('', store.api)
+    expect(host.querySelector('#flag-state')!.textContent).toBe('true')
+    const originalRemove = window.sessionStorage.removeItem.bind(window.sessionStorage)
+    window.sessionStorage.removeItem = () => { throw new Error('SecurityError') }
+    try {
+      const btn = host.querySelector('#btn-disable') as HTMLButtonElement
+      await act(async () => { btn.click() })
+      expect(store.data[CHART_V9_LOCAL_STORAGE_KEY]).toBe('0')
+      expect(host.querySelector('#flag-state')!.textContent).toBe('false')
+    } finally {
+      window.sessionStorage.removeItem = originalRemove
+    }
+  })
+
+  it('P3-7 全部存储写入抛错后 enableWorkspace 仍 enabled===true（内存兜底复用）', async () => {
+    const badStore: KVStoreLike = {
+      getItem: () => null,
+      setItem: () => { throw new Error('SecurityError') },
+    }
+    const originalSet = window.sessionStorage.setItem.bind(window.sessionStorage)
+    window.sessionStorage.setItem = () => { throw new Error('QuotaExceededError') }
+    try {
+      const fresh = await renderFresh('', badStore)
+      const enable = fresh.host.querySelector('#btn-enable') as HTMLButtonElement
+      await act(async () => { enable.click() })
+      expect(fresh.host.querySelector('#flag-state')!.textContent).toBe('true')
+      await fresh.unmount()
+    } finally {
+      window.sessionStorage.setItem = originalSet
+    }
+  })
+
+  it('P2-6 三参数任一显式 0 永久优先：chart_ws=0 压过 chart_workspace=1', async () => {
+    const store = makeMemStore({ [CHART_V9_LOCAL_STORAGE_KEY]: '1' })
+    window.sessionStorage.setItem('tf-ui-v9-chart-workspace-tab-preview', '1')
+    const first = await renderFresh('?chart_workspace=1&chart_ws=0', store.api)
+    expect(first.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await first.unmount()
+    const second = await renderFresh('?tf-ui-v9-chart-workspace=1&chart_ws=0', store.api)
+    expect(second.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await second.unmount()
+  })
+
   it('?ux_preview=1 与 tf-ux-1b-theme 不得隐式打开图表工作区', async () => {
     const store = makeMemStore()
     const first = await renderFresh('?ux_preview=1', store.api)

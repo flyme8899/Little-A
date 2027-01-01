@@ -30,8 +30,10 @@ import {
   filterUx1cWatchPlans,
   isUx1cMinuteRequestPermitted,
   isolateUx1cDualHash,
+  parseUx1cFiniteNumber,
   shouldHandleUx1cShortcut,
   ux1cIntervalCapability,
+  ux1cMarkerBarIndex,
   ux1cSupportedEndpoint,
   UX1C_STALE_REASON_MESSAGES_ZH,
   type Ux1cChartLoadState,
@@ -88,22 +90,62 @@ function layerFromLoadState(state: Ux1cChartLoadState): Ux1cLayerState {
   return { status: state.kind === 'stale' ? 'stale' : 'unavailable', message_zh: state.message_zh }
 }
 
-/** 主图 bars 归一化（日K行 / 分钟行 / rollup 桶通用；字段缺失诚实跳过该行）。 */
-function toCandleBars(rows: readonly Record<string, unknown>[], timeKey: 'date' | 'datetime' | 'period_start'): Ux1cCandleDatum[] {
+/**
+ * 主图 bars 归一化（P2-4 严格有限数字解析）：
+ * OHLC 仅接受有限 number 或非空数字字符串；null/undefined/空串/布尔/NaN/Infinity 一律
+ * 拒收并跳过该行（绝不 Number(null) 伪造成 0 价蜡烛），返回跳过条数供界面中文提示。
+ * time 字段缺失同样跳过（无坐标不画）。
+ */
+function toCandleBars(
+  rows: readonly Record<string, unknown>[],
+  timeKey: 'date' | 'datetime' | 'period_start',
+): { bars: Ux1cCandleDatum[]; skippedInvalid: number } {
   const bars: Ux1cCandleDatum[] = []
+  let skippedInvalid = 0
   for (const row of rows) {
-    const open = typeof row.open === 'number' ? row.open : Number(row.open)
-    const high = typeof row.high === 'number' ? row.high : Number(row.high)
-    const low = typeof row.low === 'number' ? row.low : Number(row.low)
-    const close = typeof row.close === 'number' ? row.close : Number(row.close)
-    if (![open, high, low, close].every(Number.isFinite)) continue
+    const open = parseUx1cFiniteNumber(row.open)
+    const high = parseUx1cFiniteNumber(row.high)
+    const low = parseUx1cFiniteNumber(row.low)
+    const close = parseUx1cFiniteNumber(row.close)
     const rawTime = row[timeKey]
-    const time = typeof rawTime === 'string' ? rawTime : ''
-    const volumeRaw = row.volume
-    const volume = typeof volumeRaw === 'number' && Number.isFinite(volumeRaw) ? volumeRaw : null
+    const time = typeof rawTime === 'string' && rawTime.trim() !== '' ? rawTime : null
+    if (open === null || high === null || low === null || close === null || time === null) {
+      skippedInvalid += 1
+      continue
+    }
+    const volume = parseUx1cFiniteNumber(row.volume)
     bars.push(Object.freeze({ time, open, high, low, close, volume }))
   }
-  return bars
+  return { bars, skippedInvalid }
+}
+
+/**
+ * 周/月 rollup 桶映射（P2-2 对齐真实后端字段 first_bar_time / last_bar_time）：
+ * 展示 time 取 first_bar_time（兼容 period_start），并保留 startTime/endTime 区间供
+ * 十字星信息条与事件锚点按周期区间匹配。
+ */
+function toRollupBars(rows: readonly Record<string, unknown>[]): { bars: Ux1cCandleDatum[]; skippedInvalid: number } {
+  const bars: Ux1cCandleDatum[] = []
+  let skippedInvalid = 0
+  for (const row of rows) {
+    const open = parseUx1cFiniteNumber(row.open)
+    const high = parseUx1cFiniteNumber(row.high)
+    const low = parseUx1cFiniteNumber(row.low)
+    const close = parseUx1cFiniteNumber(row.close)
+    const startTime = typeof row.first_bar_time === 'string' && row.first_bar_time.trim() !== ''
+      ? row.first_bar_time
+      : (typeof row.period_start === 'string' ? row.period_start : null)
+    const endTime = typeof row.last_bar_time === 'string' && row.last_bar_time.trim() !== ''
+      ? row.last_bar_time
+      : (typeof row.period_end === 'string' ? row.period_end : null)
+    if (open === null || high === null || low === null || close === null || startTime === null || endTime === null) {
+      skippedInvalid += 1
+      continue
+    }
+    const volume = parseUx1cFiniteNumber(row.volume)
+    bars.push(Object.freeze({ time: startTime, startTime, endTime, open, high, low, close, volume }))
+  }
+  return { bars, skippedInvalid }
 }
 
 function defaultAlertLinesSource(symbol: string, signal: AbortSignal): Promise<Ux1cAlertLinesSourceResult> {
@@ -195,10 +237,19 @@ export function Ux1cChartWorkspace({
 
   const dateRange = useMemo(() => getDefaultRange(), [])
 
+  // ===== P2-1 历史日 K 防未来数据泄露 =====
+  // strict_pit 下历史日K本地拦截 0 发 HTTP；display_compat 下 end_date 严格设为 asOf。
+  const dailyHistoryStrictPitBlocked = endpoint === 'daily' && asOf !== null && shareAsofMode === 'strict_pit'
+  const dailyRange = useMemo(() => (
+    endpoint === 'daily' && asOf !== null && shareAsofMode !== 'strict_pit' && chartStateResult.ok
+      ? { start: dateRange.start, end: asOf }
+      : dateRange
+  ), [endpoint, asOf, shareAsofMode, chartStateResult.ok, dateRange])
+
   // ===== 主图查询（kline 族不在持久化白名单 → shouldPersistQuery 恒 false） =====
   const dailyQuery = useQuery({
-    ...ux1cDailyQueryOptions(symbol, dateRange, chartStateResult.ok ? chartStateResult.value : null, effectivePitContext),
-    enabled: enabled && capability.supported && endpoint === 'daily' && chartStateResult.ok && !!symbol,
+    ...ux1cDailyQueryOptions(symbol, dailyRange, chartStateResult.ok ? chartStateResult.value : null, effectivePitContext),
+    enabled: enabled && capability.supported && endpoint === 'daily' && chartStateResult.ok && !dailyHistoryStrictPitBlocked && !!symbol,
   })
   const minuteQuery = useQuery({
     ...ux1cMinuteQueryOptions(symbol, asOf, chartStateResult.ok ? chartStateResult.value : null, effectivePitContext),
@@ -214,19 +265,63 @@ export function Ux1cChartWorkspace({
     enabled: enabled && capability.supported && endpoint === 'rollup' && chartStateResult.ok && !!symbol,
   })
 
+  // ===== 主图 bars 归一化（严格数字解析 + 历史视图未来行客户端截断） =====
+  const mappedBars = useMemo((): { bars: Ux1cCandleDatum[]; skippedInvalid: number; skippedFuture: number } => {
+    if (endpoint === 'daily') {
+      const rows = (dailyQuery.data as { rows?: Record<string, unknown>[] } | undefined)?.rows ?? []
+      if (asOf !== null && shareAsofMode !== 'strict_pit') {
+        // P2-1：客户端严格截断/核验，绝不渲染 date > asOf 的未来蜡烛（含后端注入实时蜡烛）
+        const past = rows.filter(row => {
+          const date = typeof row.date === 'string' ? row.date.slice(0, 10) : null
+          return date !== null && date <= asOf
+        })
+        const { bars, skippedInvalid } = toCandleBars(past, 'date')
+        return { bars, skippedInvalid, skippedFuture: rows.length - past.length }
+      }
+      const { bars, skippedInvalid } = toCandleBars(rows, 'date')
+      return { bars, skippedInvalid, skippedFuture: 0 }
+    }
+    if (endpoint === 'minute') {
+      const rows = (minuteQuery.data as { rows?: Record<string, unknown>[] } | undefined)?.rows ?? []
+      const { bars, skippedInvalid } = toCandleBars(rows, 'datetime')
+      return { bars, skippedInvalid, skippedFuture: 0 }
+    }
+    if (endpoint === 'rollup') {
+      const rows = (rollupQuery.data as { bars?: Record<string, unknown>[] } | undefined)?.bars ?? []
+      const { bars, skippedInvalid } = toRollupBars(rows)
+      return { bars, skippedInvalid, skippedFuture: 0 }
+    }
+    return { bars: [], skippedInvalid: 0, skippedFuture: 0 }
+  }, [endpoint, dailyQuery.data, minuteQuery.data, rollupQuery.data, asOf, shareAsofMode])
+
   // ===== 模块 B：三态归类（unavailable / stale / 空数据 严格互斥） =====
   const chartLoadState: Ux1cChartLoadState = useMemo(() => {
     if (!capability.supported) {
       return Object.freeze({ kind: 'unavailable', reason: capability.reason, message_zh: '' }) as Ux1cChartLoadState
     }
     if (!chartStateResult.ok) {
-      return Object.freeze({ kind: 'unavailable', reason: 'invalid_params', message_zh: '' }) as Ux1cChartLoadState
+      return Object.freeze({
+        kind: 'unavailable',
+        reason: 'invalid_as_of_local',
+        message_zh: UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.invalid_as_of_local,
+      }) as Ux1cChartLoadState
     }
     if (endpoint === 'daily') {
-      const rows = (dailyQuery.data as { rows?: unknown[] } | undefined)?.rows ?? []
+      if (dailyHistoryStrictPitBlocked) {
+        return Object.freeze({
+          kind: 'unavailable',
+          reason: 'strict_pit_daily_unsupported',
+          message_zh: UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.strict_pit_daily_unsupported,
+        }) as Ux1cChartLoadState
+      }
       if (dailyQuery.isError) return classifyUx1cFetchError(dailyQuery.error)
-      if (Array.isArray(rows) && rows.length === 0 && dailyQuery.isSuccess) {
-        return Object.freeze({ kind: 'empty', reason: 'empty_bars', message_zh: '' })
+      // 过滤未来行后无行 → 空/不可用态（绝不渲染未来蜡烛冒充）
+      if (dailyQuery.isSuccess && mappedBars.bars.length === 0) {
+        return Object.freeze({
+          kind: 'empty',
+          reason: 'empty_bars',
+          message_zh: UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.empty_bars,
+        })
       }
       return Object.freeze({ kind: 'ready' })
     }
@@ -241,15 +336,22 @@ export function Ux1cChartWorkspace({
     if (rollupQuery.isError) return classifyUx1cFetchError(rollupQuery.error)
     if (rollupQuery.isSuccess) return classifyUx1cRollupResponse(rollupQuery.data as { bars?: unknown })
     return Object.freeze({ kind: 'ready' })
-  }, [capability, endpoint, chartStateResult.ok, dailyQuery.isSuccess, dailyQuery.isError, dailyQuery.error, dailyQuery.data, minuteQuery.isSuccess, minuteQuery.isError, minuteQuery.error, minuteQuery.data, rollupQuery.isSuccess, rollupQuery.isError, rollupQuery.error, rollupQuery.data, minutePermitted, asOf])
+  }, [capability, endpoint, chartStateResult.ok, dailyHistoryStrictPitBlocked, mappedBars.bars.length, dailyQuery.isSuccess, dailyQuery.isError, dailyQuery.error, minuteQuery.isSuccess, minuteQuery.isError, minuteQuery.error, minuteQuery.data, rollupQuery.isSuccess, rollupQuery.isError, rollupQuery.error, rollupQuery.data, minutePermitted, asOf])
 
   // ===== 模块 A：切票竞态防线（abort + 单调 seq + 唯一行上下文） =====
   const seqRef = useRef(0)
   const overlayAbortRef = useRef<AbortController | null>(null)
   const committedRowRef = useRef<{ rowIndex: number; symbol: string }>({ rowIndex: symbolIndex, symbol })
+  /** P2-3：叠加层可见数据所属唯一行上下文 owner（渲染前校验，杜绝外部替换 symbols 残留）。 */
+  const overlayOwnerRef = useRef<{ rowIndex: number; symbol: string } | null>({ rowIndex: symbolIndex, symbol })
 
   const selectSymbolRow = useCallback((nextIndex: number) => {
     if (nextIndex < 0 || nextIndex >= symbols.length) return
+    // P3-1：再点已选行仅恢复焦点即返回，不清空叠加层、不重发请求
+    if (nextIndex === symbolIndex) {
+      document.querySelector<HTMLElement>(`[data-testid="ux1c-symbol-row"][data-row-index="${nextIndex}"]`)?.focus()
+      return
+    }
     // 每次切票：先 abort 全部在途叠加层请求（主图请求由 react-query key 切换隔离并携带 abort signal）
     overlayAbortRef.current?.abort()
     overlayAbortRef.current = null
@@ -263,8 +365,9 @@ export function Ux1cChartWorkspace({
     setAlertLines([])
     setPlanLines([])
     setEventMarkers([])
+    setEventAnchorNotice('')
     pendingFocusRowRef.current = nextIndex
-  }, [symbols])
+  }, [symbols, symbolIndex])
 
   // 切票后同步归还焦点到新选中行按钮（仅切票触发；初始挂载不抢焦点）
   useEffect(() => {
@@ -275,14 +378,34 @@ export function Ux1cChartWorkspace({
     rowButton?.focus()
   }, [symbolIndex])
 
+  // P2-3/P3-4：上下文变化（symbols/symbolIndex/asOf）立即同步清空叠加层可见状态
+  //（覆盖叠加层 effect 被短路的情况，如 overlaysVisible=false 或非法 as_of），0 残留
+  useEffect(() => {
+    overlayOwnerRef.current = { rowIndex: symbolIndex, symbol }
+    setAlertLayer(READY_LAYER)
+    setPlansLayer(READY_LAYER)
+    setEventsLayer(READY_LAYER)
+    setAlertLines([])
+    setPlanLines([])
+    setEventMarkers([])
+    setEventAnchorNotice('')
+  }, [symbol, symbolIndex, asOf])
+
   // ===== 模块 C：三类叠加层独立 fail-closed 拉取（overlaysVisible=false 零请求） =====
   useEffect(() => {
-    if (!enabled || !overlaysVisible || !symbol) return
+    // P3-8：非法 as_of 同步阻断叠加层请求（0 发 /api/monitor-rules 等）
+    if (!enabled || !overlaysVisible || !symbol || !chartStateResult.ok) return
     overlayAbortRef.current?.abort()
     // 每次叠加层 effect 重跑（切票 / asOf 切变 / overlaysVisible 切变 / 外部 symbols 变化）
-    // 都递增 seq 并同步唯一行上下文，保证全部旧在途响应物理丢弃
+    // 都递增 seq 并同步唯一行上下文，保证全部旧在途响应物理丢弃；
+    // 同时 P2-3/P3-4 立即同步清空全部叠加层可见状态（0 残留）
     seqRef.current += 1
     committedRowRef.current = { rowIndex: symbolIndex, symbol }
+    overlayOwnerRef.current = { rowIndex: symbolIndex, symbol }
+    setAlertLines([])
+    setPlanLines([])
+    setEventMarkers([])
+    setEventAnchorNotice('')
     const controller = new AbortController()
     overlayAbortRef.current = controller
     const seq = seqRef.current
@@ -359,7 +482,7 @@ export function Ux1cChartWorkspace({
     return () => {
       controller.abort()
     }
-  }, [enabled, overlaysVisible, symbol, symbolIndex, asOf, overlaySources])
+  }, [enabled, overlaysVisible, symbol, symbolIndex, asOf, overlaySources, chartStateResult.ok])
 
   // ===== 模块 A：受控快捷键（防抢焦点红线；OFF 态零监听） =====
   useEffect(() => {
@@ -407,21 +530,26 @@ export function Ux1cChartWorkspace({
   }, [endpoint, rollupQuery.isSuccess, rollupQuery.data, dailyQuery.isSuccess, dailyQuery.data])
 
   // ===== 渲染数据 =====
-  const bars: Ux1cCandleDatum[] = useMemo(() => {
-    if (endpoint === 'daily') {
-      const rows = (dailyQuery.data as { rows?: Record<string, unknown>[] } | undefined)?.rows ?? []
-      return toCandleBars(rows, 'date')
-    }
-    if (endpoint === 'minute') {
-      const rows = (minuteQuery.data as { rows?: Record<string, unknown>[] } | undefined)?.rows ?? []
-      return toCandleBars(rows, 'datetime')
-    }
-    if (endpoint === 'rollup') {
-      const data = rollupQuery.data as { bars?: Record<string, unknown>[] } | undefined
-      return toCandleBars(data?.bars ?? [], 'period_start')
-    }
-    return []
-  }, [endpoint, dailyQuery.data, minuteQuery.data, rollupQuery.data])
+  const bars: Ux1cCandleDatum[] = mappedBars.bars
+
+  // P2-3：渲染前校验叠加层可见数据 owner（外部替换 symbols / asOf 变化时 0 残留）
+  const overlayOwner = overlayOwnerRef.current
+  const overlayOwnerMatches = overlayOwner !== null
+    && overlayOwner.rowIndex === symbolIndex
+    && overlayOwner.symbol === symbol
+  // useMemo 包裹（lint：避免条件数组每渲染新引用导致下游 useMemo 依赖抖动）
+  const shownAlertLines = useMemo(
+    () => (overlayOwnerMatches ? alertLines : []),
+    [overlayOwnerMatches, alertLines],
+  )
+  const shownPlanLines = useMemo(
+    () => (overlayOwnerMatches ? planLines : []),
+    [overlayOwnerMatches, planLines],
+  )
+  const shownEventMarkers = useMemo(
+    () => (overlayOwnerMatches ? eventMarkers : []),
+    [overlayOwnerMatches, eventMarkers],
+  )
 
   const rollupData = rollupQuery.data as { has_provisional_bar?: boolean; provisional_notice?: string | null } | undefined
   const showProvisionalBadge = endpoint === 'rollup'
@@ -431,27 +559,32 @@ export function Ux1cChartWorkspace({
   const crosshairDatum: Ux1cCrosshairBarDatum = useMemo(() => {
     const index = crosshairIndex !== null && crosshairIndex < bars.length ? crosshairIndex : bars.length - 1
     const bar = index >= 0 ? bars[index] : undefined
-    if (!bar) return { time: '', open: null, high: null, low: null, close: null, volume: null }
+    if (!bar) return { time: '', startTime: null, endTime: null, open: null, high: null, low: null, close: null, volume: null }
     return bar
   }, [bars, crosshairIndex])
 
   const overlayLineData: Ux1cOverlayLineDatum[] = useMemo(() => {
     if (!overlaysVisible) return []
     return [
-      ...alertLines.map(line => ({
+      ...shownAlertLines.map(line => ({
         price: line.price,
         label: line.label,
         color: line.direction === 'up' ? ('up' as const) : ('down' as const),
       })),
-      ...planLines.map(plan => ({
+      ...shownPlanLines.map(plan => ({
         price: plan.price,
         label: `观察计划位 ${plan.plan_id}${plan.stale ? '（跨日过期）' : ''}`,
         color: 'alert' as const,
       })),
     ]
-  }, [overlaysVisible, alertLines, planLines])
+  }, [overlaysVisible, shownAlertLines, shownPlanLines])
 
-  const visibleEventMarkers: readonly Ux1cEventMarkerDatum[] = overlaysVisible ? eventMarkers : []
+  const visibleEventMarkers: readonly Ux1cEventMarkerDatum[] = overlaysVisible ? shownEventMarkers : []
+
+  // P3-6：锚点未落在当前视图周期内（匹配不到 bar）不绘制并中文提示
+  const unmatchedAnchorCount = overlaysVisible
+    ? shownEventMarkers.filter(marker => ux1cMarkerBarIndex(bars, marker.time, interval) < 0).length
+    : 0
 
   if (!enabled) return null
 
@@ -461,8 +594,9 @@ export function Ux1cChartWorkspace({
   const staleZh = chartLoadState.kind === 'stale' ? chartLoadState.message_zh : ''
   const emptyZh = chartLoadState.kind === 'empty' ? chartLoadState.message_zh : ''
 
-  const layerBadge = (layer: Ux1cLayerState, name: string): string => {
-    if (layer.status === 'ready') return `${name}：正常`
+  // P3-3：叠加层空数组显示独立中文空标签，不显示「正常」
+  const layerBadge = (layer: Ux1cLayerState, name: string, emptyLabel: string, hasData: boolean): string => {
+    if (layer.status === 'ready') return hasData ? `${name}：正常` : `${name}：${emptyLabel}`
     if (layer.status === 'stale') return `${name}：过期 — ${layer.message_zh}`
     return `${name}：不可用 — ${layer.message_zh}`
   }
@@ -544,6 +678,7 @@ export function Ux1cChartWorkspace({
         <div style={{ minWidth: 0, maxWidth: '100%' }}>
           <Ux1cCandleChart
             bars={bars}
+            interval={interval}
             overlayLines={overlayLineData}
             eventMarkers={visibleEventMarkers}
             crosshairIndex={crosshairIndex}
@@ -557,6 +692,16 @@ export function Ux1cChartWorkspace({
           {showProvisionalBadge ? (
             <div data-testid="ux1c-provisional-badge" role="status" style={{ fontSize: 12 }}>
               ⚠ 未收盘临时桶{rollupData?.provisional_notice ? `：${rollupData.provisional_notice}` : ''}
+            </div>
+          ) : null}
+          {mappedBars.skippedFuture > 0 ? (
+            <div data-testid="ux1c-future-rows-note" role="alert" style={{ fontSize: 12 }}>
+              {`已丢弃 ${mappedBars.skippedFuture} 条晚于历史时点 as_of 的未来K线行，绝不渲染未来蜡烛。`}
+            </div>
+          ) : null}
+          {mappedBars.skippedInvalid > 0 ? (
+            <div data-testid="ux1c-skipped-rows-note" role="status" style={{ fontSize: 12 }}>
+              {`已跳过 ${mappedBars.skippedInvalid} 条缺失价格数据的K线行，未伪造 0 价蜡烛。`}
             </div>
           ) : null}
           <div className="flex items-center gap-2" style={{ fontSize: 12 }}>
@@ -580,12 +725,22 @@ export function Ux1cChartWorkspace({
           {emptyZh ? <div data-testid="ux1c-empty-note" role="status" style={{ fontSize: 12 }}>{emptyZh}</div> : null}
         </div>
 
-        {/* 三类叠加层状态（独立 fail-closed 中文降级标签） */}
+        {/* 三类叠加层状态（独立 fail-closed 中文降级标签；P3-3 空数组显示独立中文空标签） */}
         <div data-testid="ux1c-overlay-legend" style={{ fontSize: 12, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' }}>
-          <div data-testid="ux1c-layer-alerts">{layerBadge(alertLayer, '预警线')}</div>
-          <div data-testid="ux1c-layer-plans">{layerBadge(plansLayer, '观察计划位')}</div>
-          <div data-testid="ux1c-layer-events">{layerBadge(eventsLayer, '事件证据锚点')}</div>
+          {!chartStateResult.ok ? (
+            <div data-testid="ux1c-overlay-invalid-note" role="alert">
+              {UX1C_UNAVAILABLE_REASON_MESSAGES_ZH.invalid_as_of_local}叠加层请求已同步阻断。
+            </div>
+          ) : null}
+          <div data-testid="ux1c-layer-alerts">{layerBadge(alertLayer, '预警线', '暂无预警', shownAlertLines.length > 0)}</div>
+          <div data-testid="ux1c-layer-plans">{layerBadge(plansLayer, '观察计划位', '暂无观察计划', shownPlanLines.length > 0)}</div>
+          <div data-testid="ux1c-layer-events">{layerBadge(eventsLayer, '事件证据锚点', '暂无事件锚点', shownEventMarkers.length > 0)}</div>
           {eventAnchorNotice ? <div data-testid="ux1c-event-anchor-notice">{eventAnchorNotice}</div> : null}
+          {unmatchedAnchorCount > 0 ? (
+            <div data-testid="ux1c-event-unmatched-note" role="status">
+              {`${unmatchedAnchorCount} 条事件锚点未落在当前视图周期内，已拒绝绘制，未猜坐标。`}
+            </div>
+          ) : null}
         </div>
 
         {/* 下置折叠折页（aria-expanded + 44px 热区） */}

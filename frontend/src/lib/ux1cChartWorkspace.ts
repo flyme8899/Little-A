@@ -27,26 +27,22 @@ export const UX1C_CHART_WORKSPACE_URL_PARAMS = [
 ] as const
 
 /**
- * 读取 UX-1C 图表工作区显式 URL 参数。
- * - 任意参数显式 `0`（精确字面量）→ `false`（显式关闭永久优先，压过一切 `1` 与存储偏好）；
- * - 否则任一参数显式 `1` → `true`；
- * - 非法值（true / yes / 2 / 空串 / 乱码等）一律忽略；全部非法或未出现 → `null`（回落下一优先级）。
+ * 读取 UX-1C 图表工作区 URL 显式覆盖（三个参数任一参与）。
+ * - 任一参数任一值显式 `0`（精确字面量）→ `false`（显式关闭永久优先，压过一切 `1` 与存储偏好）；
+ * - 全部无 `0` 且至少一参数显式 `1` → `true`；
+ * - 非法值（true / yes / 2 / 空串 / 乱码等）一律忽略；全部非法或未出现 → `null`（回落存储偏好）。
  */
 export function readUx1cWorkspaceUrlParam(search: string): boolean | null {
   const params = new URLSearchParams(search)
-  let sawInvalid = false
   let sawOn = false
-  for (const name of UX1C_CHART_WORKSPACE_URL_PARAMS) {
+  for (const name of [...UX1C_CHART_WORKSPACE_URL_PARAMS, 'chart_ws']) {
     const values = params.getAll(name)
     for (const value of values) {
       if (value === '0') return false
       if (value === '1') sawOn = true
-      else sawInvalid = true
     }
   }
-  if (sawOn) return true
-  void sawInvalid
-  return null
+  return sawOn ? true : null
 }
 
 /** 仅剥离 UX-1C 两个显式 URL 参数与既有 chart_ws，保留 pathname 之外其它 query 与 hash。 */
@@ -60,10 +56,9 @@ export function stripUx1cWorkspaceParams(search: string): string {
 
 /**
  * UX-1C 图表工作区最终生效值（纯函数）：
- * 显式 `chart_workspace=0` / `tf-ui-v9-chart-workspace=0` 永久优先（false）；
- * 其次显式 `1`；再次既有 `chart_ws`（与 chartV9 同严格字面量语义，URL 显式值压过
- * session 预览与本地偏好，多值时任一 '0' 即 false）；否则回落
- * session 预览 > localStorage 偏好 > 默认 false。
+ * 三个 URL 参数（chart_workspace / tf-ui-v9-chart-workspace / chart_ws）任一显式 `0` → false（永久优先）；
+ * 全部无 `0` 且任一合法 `1` → true；否则回落既有 resolveChartV9Enabled 语义：
+ * 合法 `chart_ws` > session 预览 > localStorage 偏好 > 默认 false（本函数内联该回落链）。
  * `localPref` / `sessionPreview` 由调用方注入（遵守 localStorage 集中存储 lint 规则）。
  */
 export function resolveUx1cChartWorkspaceEnabled(
@@ -73,12 +68,6 @@ export function resolveUx1cChartWorkspaceEnabled(
 ): boolean {
   const explicit = readUx1cWorkspaceUrlParam(search)
   if (explicit !== null) return explicit
-  // 既有开关 URL 参数 chart_ws（URL 显式值压过 session 预览；多值时任一 '0' 即 false）
-  const chartWsValues = new URLSearchParams(search).getAll('chart_ws')
-  if (chartWsValues.length > 0) {
-    if (chartWsValues.some(v => v === '0')) return false
-    if (chartWsValues.every(v => v === '1')) return true
-  }
   if (sessionPreview === '1') return true
   if (sessionPreview === '0') return false
   return localPref === '1'
@@ -151,6 +140,8 @@ export type Ux1cChartUnavailableReason =
   | 'unsupported_interval'
   | 'minute_adjustment_unsupported'
   | 'history_minute_unavailable'
+  | 'strict_pit_daily_unsupported'
+  | 'invalid_as_of_local'
   | 'empty_bars'
   | 'forbidden'
   | 'invalid_params'
@@ -163,6 +154,8 @@ export const UX1C_UNAVAILABLE_REASON_MESSAGES_ZH: Readonly<Record<Ux1cChartUnava
   unsupported_interval: '该周期后端未提供接口契约，已本地标记不可用，未发任何请求，也未做前端聚合。',
   minute_adjustment_unsupported: '分钟线接口不支持该复权口径，已按不可用诚实展示，未静默降级到其他周期。',
   history_minute_unavailable: '该历史时点的分钟数据不可用，已按不可用诚实展示，未回退日K或伪造补齐。',
+  strict_pit_daily_unsupported: 'strict_pit 模式下历史日K接口契约不可用，已本地拦截，未发任何请求，也未回退其他口径。',
+  invalid_as_of_local: '历史时点参数非法（非真实公历日期），已本地拦截，未发任何请求。',
   empty_bars: '接口返回为空数据集，已按空数据诚实展示，未回退其他周期。',
   forbidden: '接口返回 403 无权限，已按不可用诚实展示，未回退其他数据源。',
   invalid_params: '接口返回 422 参数非法，已按原样错误展示，未静默降级或重发。',
@@ -352,6 +345,11 @@ export function filterUx1cWatchPlans(
       continue
     }
     const planAsOf = typeof plan.as_of === 'string' && plan.as_of.trim().length > 0 ? plan.as_of : null
+    // 历史视图下 as_of=null 的「当前」观察计划不属于该历史时点，显式排除（不冒充历史计划）
+    if (view.viewAsOf !== null && planAsOf === null) {
+      excluded.push({ plan_id: planId, reason: 'as_of_mismatch' })
+      continue
+    }
     if (view.viewAsOf === null && planAsOf !== null) {
       excluded.push({ plan_id: planId, reason: 'as_of_mismatch' })
       continue
@@ -411,7 +409,15 @@ export function classifyUx1cEventAnchor(
   }
   const anchorAsOf = target.as_of
   const anchorDate = target.bar_time.slice(0, 10)
-  if (view.viewAsOf !== null && (anchorAsOf !== view.viewAsOf || anchorDate !== view.viewAsOf)) {
+  // 所有视图（含当日 viewAsOf=null）先校验锚点内部一致性：as_of 必须等于 bar_time 日期段
+  if (anchorAsOf !== anchorDate) {
+    return Object.freeze({
+      status: 'stale',
+      message_zh: `${UX1C_STALE_REASON_MESSAGES_ZH.cross_day_stale}`,
+      target: null,
+    })
+  }
+  if (view.viewAsOf !== null && anchorAsOf !== view.viewAsOf) {
     return Object.freeze({
       status: 'stale',
       message_zh: `${UX1C_STALE_REASON_MESSAGES_ZH.cross_day_stale}`,
@@ -473,4 +479,50 @@ export function canCommitUx1cOverlayResponse(input: {
   readonly rowMatches: boolean
 }): boolean {
   return input.aborted === false && input.isCurrentSeq === true && input.rowMatches === true
+}
+
+// ===== 严格有限数字解析（P2-4：null/undefined/''/boolean/NaN/Infinity 一律拒收） =====
+
+/**
+ * 仅接受有限 number 或非空数字字符串；其余（含 null/undefined/空串/布尔/NaN/Infinity）
+ * 一律返回 null，调用方据此跳过该行，绝不 Number(null) 伪造成 0 价蜡烛。
+ */
+export function parseUx1cFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
+// ===== 事件锚点按周期精确匹配（P3-6） =====
+
+/**
+ * 事件锚点在主图 bars 中的精确落点：
+ * - 1m：精确匹配 YYYY-MM-DD HH:MM（绝不把 14:59 画到 09:30）；
+ * - day：匹配日历日期；
+ * - week/month：匹配 [startTime, endTime] 周期区间（真实 first_bar_time/last_bar_time）。
+ * 匹配不到返回 -1（调用方不绘制并提示）。
+ */
+export function ux1cMarkerBarIndex(
+  bars: ReadonlyArray<{ readonly time: string; readonly startTime?: string | null; readonly endTime?: string | null }>,
+  markerTime: string,
+  interval: '1m' | '5m' | '15m' | '60m' | 'day' | 'week' | 'month',
+): number {
+  if (bars.length === 0) return -1
+  if (interval === '1m') {
+    const key = markerTime.slice(0, 16)
+    return bars.findIndex(bar => bar.time.slice(0, 16) === key)
+  }
+  if (interval === 'day') {
+    const key = markerTime.slice(0, 10)
+    return bars.findIndex(bar => bar.time.slice(0, 10) === key)
+  }
+  const day = markerTime.slice(0, 10)
+  return bars.findIndex((bar) => {
+    const start = (bar.startTime ?? bar.time).slice(0, 10)
+    const end = (bar.endTime ?? bar.time).slice(0, 10)
+    return start.length === 10 && end.length === 10 && start <= day && day <= end
+  })
 }
