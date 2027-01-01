@@ -4,11 +4,15 @@
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import logging
 import math
 import traceback
+import zlib
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from email.utils import format_datetime
 from urllib.parse import parse_qs, quote, quote_plus, urlsplit
 
@@ -21,8 +25,8 @@ from app.data_providers.custom.provider import (
     _RATE_LIMIT_MAX_RETRIES,
     GenericHTTPProvider,
     _rate_limit_wait,
-    redact_text,
-    redact_url,
+    mask_sensitive_text,
+    mask_url_credentials,
 )
 
 SECRET = "s3cr3t-query-token-value"
@@ -106,7 +110,7 @@ def test_redact_url_masks_userinfo_default_keys_and_preserves_non_sensitive():
         "&SECRET=mno&access_token=pqr&auth=stu&password=vwx&passwd=yz1"
         "&signature=sig1&sig=sig2&symbols=000001.SZ,600000.SH&start=2026-01-01&period=1d"
     )
-    out = redact_url(url)
+    out = mask_url_credentials(url)
     for value in secrets:
         assert value not in out
     assert "user:pw" not in out
@@ -119,9 +123,9 @@ def test_redact_url_masks_userinfo_default_keys_and_preserves_non_sensitive():
 
 def test_redact_url_custom_param_multi_value_encoded_and_no_query():
     # 自定义参数名大小写不敏感 + 多值重复参数全部遮蔽
-    out = redact_url(
+    out = mask_url_credentials(
         f"{SOURCE_URL}?{CUSTOM_PARAM}=v1&{CUSTOM_PARAM.upper()}=v2&symbols=000001.SZ",
-        extra_keys=(CUSTOM_PARAM.upper(),),
+        extra_param_names=(CUSTOM_PARAM.upper(),),
     )
     assert "v1" not in out and "v2" not in out
     assert "symbols=000001.SZ" in out
@@ -130,15 +134,15 @@ def test_redact_url_custom_param_multi_value_encoded_and_no_query():
     assert len(matched) == 2 and all(vals == ["***"] for vals in matched)
 
     # 编码后的参数名与编码后的参数值
-    out_enc = redact_url(f"{SOURCE_URL}?t%6Fken=a%26b%3Dc&symbols=000001.SZ")
+    out_enc = mask_url_credentials(f"{SOURCE_URL}?t%6Fken=a%26b%3Dc&symbols=000001.SZ")
     assert "a%26b" not in out_enc and "a&b" not in out_enc
     assert parse_qs(urlsplit(out_enc).query)["token"] == ["***"]
 
     # 无查询串 URL 保留 host/路径、遮蔽 userinfo; 普通 URL 原样
-    assert redact_url("https://u:p@host:8080/api") == "https://***@host:8080/api"
-    assert redact_url("http://host/api") == "http://host/api"
+    assert mask_url_credentials("https://u:p@host:8080/api") == "https://***@host:8080/api"
+    assert mask_url_credentials("http://host/api") == "http://host/api"
     # 非法 IPv6 括号 URL 不抛异常且不返回原文
-    bad = redact_url("http://[::1?token=supersecret")
+    bad = mask_url_credentials("http://[::1?token=supersecret")
     assert "supersecret" not in bad
 
 
@@ -149,7 +153,7 @@ def test_redact_text_mixed_urls_and_secret_variants_and_empty_secret():
         f"https://b.example/q?k={SECRET} and Authorization: Bearer {special} "
         f"enc1={quote(special, safe='')} enc2={quote_plus(special, safe='')}"
     )
-    out = redact_text(text, extra_keys=("k",), secrets=(special, ""))
+    out = mask_sensitive_text(text, extra_param_names=("k",), secret_values=(special, ""))
     assert SECRET not in out
     assert special not in out
     assert quote(special, safe="") not in out
@@ -158,7 +162,7 @@ def test_redact_text_mixed_urls_and_secret_variants_and_empty_secret():
 
     # 空字符串密钥绝不能触发全文替换
     plain = "keep every character of this text unchanged"
-    assert redact_text(plain, extra_keys=(), secrets=("",)) == plain
+    assert mask_sensitive_text(plain, extra_param_names=(), secret_values=("",)) == plain
 
 
 # ── P1-1: 端到端请求失败异常文本 / traceback / caplog ─────────────
@@ -190,7 +194,7 @@ def test_403_http_status_error_and_batch_logs_fully_redacted(monkeypatch, caplog
             provider.test_dataset("daily")
         err = excinfo.value
         assert err.response.status_code == 403
-        assert err.__cause__ is None and err.__suppress_context__ is True
+        assert err.__cause__ is None and err.__context__ is None and err.__suppress_context__ is True
         assert SECRET not in str(err)
         assert err.request is not None and err.response.request is not None
         assert "quote.example" in str(err.request.url) and "token" not in urlsplit(str(err.request.url)).query
@@ -429,3 +433,302 @@ def test_non_429_and_429_quotas_isolated(monkeypatch, seq, expected_calls, expec
         assert sleeps == expected_sleeps
     finally:
         provider.close()
+
+
+# ── R2: Grok R1 7 项问题根治专项回归 ──────────────────────────────
+
+
+def _compressed_provider(monkeypatch, handler) -> GenericHTTPProvider:
+    provider = _make_provider(monkeypatch, handler, auth_type="query")
+    # 让 auth.param 直接用标准 token 名，同时自定义键也覆盖
+    provider.config = CustomSourceConfig(
+        name=provider.config.name,
+        display_name=provider.config.display_name,
+        auth=AuthConfig(type="query", token_env="CUSTOM_TEST_TOKEN", param="token"),
+        datasets=provider.config.datasets,
+    )
+    return provider
+
+
+def test_r2_cleanroom_old_symbols_removed():
+    for old_name in ("SENSITIVE_QUERY_KEYS", "_URL_PATTERN", "redact_url", "redact_text"):
+        assert not hasattr(provider_mod, old_name)
+    assert callable(mask_url_credentials) and callable(mask_sensitive_text)
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+@pytest.mark.parametrize("status_code", [403, 429])
+def test_r2_real_compressed_error_redaction_and_429_quota(monkeypatch, caplog, encoding, status_code):
+    echo_url = f"https://u_name:pa(ss)word@quote.example/err?token={SECRET}&symbols=600519"
+    raw_json = json.dumps({"detail": echo_url, "retry_after": 2, "echo": echo_url}).encode("utf-8")
+    compressed = gzip.compress(raw_json) if encoding == "gzip" else zlib.compress(raw_json)
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            status_code,
+            headers={
+                "Content-Encoding": encoding,
+                "Content-Length": str(len(compressed)),
+                "Location": echo_url,
+            },
+            content=compressed,
+        )
+
+    provider = _compressed_provider(monkeypatch, handler)
+    sleeps: list[float] = []
+    monkeypatch.setattr(provider_mod.time, "sleep", sleeps.append)
+    err: httpx.HTTPError | None = None
+    tb_text = ""
+    try:
+        with caplog.at_level(logging.DEBUG):
+            try:
+                if status_code == 403:
+                    provider.test_dataset("daily")
+                else:
+                    provider._request_rows_retry(provider._dataset("daily"), ["600519.SH"])
+            except httpx.HTTPError as caught:
+                err = caught
+                tb_text = traceback.format_exc()
+        assert err is not None, f"{status_code} must raise HTTPError"
+        assert isinstance(err, httpx.HTTPStatusError)
+        assert err.response.status_code == status_code
+        assert err.__cause__ is None and err.__context__ is None
+        assert SECRET not in tb_text and "pa(ss)word" not in tb_text and "u_name" not in tb_text
+        assert SECRET not in caplog.text and "pa(ss)word" not in caplog.text
+        assert SECRET not in str(err) and SECRET not in err.response.text
+        assert SECRET not in err.response.headers["location"]
+        assert "content-encoding" not in err.response.headers
+        if status_code == 403:
+            assert calls == 1
+            assert "retry-after" not in err.response.headers
+            assert SECRET not in str(err.request.url)
+            body_obj = err.response.json()
+            assert body_obj["retry_after"] == 2
+            assert SECRET not in body_obj["detail"]
+        else:
+            # 真实压缩 body 重建成功 → 429 走完整 4 次限流配额（每次 2s），未退化为 1s 普通重试
+            assert calls == 5
+            assert sleeps == [2.0] * 4
+    finally:
+        provider.close()
+
+
+def test_r2_url_with_parens_and_single_quotes_no_truncation(caplog, monkeypatch):
+    u1 = "https://user:pa(ss)word@host/api"
+    u2 = "https://user:pa'ss'word@host/api"
+    out1 = mask_url_credentials(u1)
+    out2 = mask_url_credentials(u2)
+    assert "pa(ss)word" not in out1 and "user:" not in out1 and out1 == "https://***@host/api"
+    assert "pa'ss'word" not in out2 and "user:" not in out2 and out2 == "https://***@host/api"
+    assert mask_url_credentials("https://a:b@host/x?token=1") == "https://***@host/x?token=***"
+
+    embedded = mask_sensitive_text(f"failed at {u1} then ({u2}) and u={u1}")
+    assert "pa(ss)word" not in embedded and "pa'ss'word" not in embedded
+    assert "host/api" in embedded
+
+    u3 = "https://api.example.com/v1/data(raw)?token=TOPSECRET&symbols=600519"
+    out3 = mask_url_credentials(u3)
+    assert "TOPSECRET" not in out3
+    assert "token=***" in out3
+    assert "symbols=600519" in out3
+    assert "api.example.com/v1/data(raw)" in out3
+
+    # 异常与 caplog 全链路也无泄露
+    def raise_with_url(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"connect failed: {u3} userinfo={u1} q={u2}", request=request)
+
+    provider = _make_provider(monkeypatch, raise_with_url)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            df = provider.get_daily(["600519.SH"], None, None)
+        assert df.is_empty()
+        assert "TOPSECRET" not in caplog.text and "pa(ss)word" not in caplog.text
+        assert "pa'ss'word" not in caplog.text
+        assert "symbols=600519" in caplog.text and "api.example.com" in caplog.text
+    finally:
+        provider.close()
+
+
+def test_r2_location_header_and_json_body_redacted_retry_after_preserved(monkeypatch, caplog):
+    secret_url = f"https://user:pw123@quote.example/redirect?token={SECRET}&next=ok"
+    payload = {"error": "overloaded", "login_url": secret_url, "retry_after": 1}
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429,
+                headers={"Location": secret_url, "X-Echo-Url": secret_url},
+                json=payload,
+            )
+        return httpx.Response(200, json={"data": [{"symbol": "000001.SZ"}]})
+
+    provider = _make_provider(monkeypatch, handler)
+    sleeps: list[float] = []
+    monkeypatch.setattr(provider_mod.time, "sleep", sleeps.append)
+    try:
+        err: httpx.HTTPStatusError | None = None
+        try:
+            provider._request_rows(provider._dataset("daily"), symbols=["000001.SZ"])
+        except httpx.HTTPStatusError as e:
+            err = e
+        assert err is not None
+        assert SECRET not in err.response.headers["location"] and "pw123" not in err.response.headers["location"]
+        assert SECRET not in err.response.headers["x-echo-url"]
+        assert "quote.example" in err.response.headers["location"]
+        assert SECRET not in err.response.text and "pw123" not in err.response.text
+        assert err.response.json()["retry_after"] == 1
+        assert _rate_limit_wait(err) == 1.0
+
+        calls = 0
+        with caplog.at_level(logging.DEBUG):
+            rows = provider._request_rows_retry(provider._dataset("daily"), ["000001.SZ"])
+        assert rows == [{"symbol": "000001.SZ"}]
+        assert sleeps == [1.0]  # body retry_after=1 生效，未被 Location/JSON 脱敏破坏
+        assert SECRET not in caplog.text and "pw123" not in caplog.text
+    finally:
+        provider.close()
+
+
+def test_r2_full_secret_collection_bare_values_no_leak(monkeypatch, caplog):
+    cfg = CustomSourceConfig(
+        name="bare_secret_test",
+        display_name="Bare Secret",
+        auth=AuthConfig(type="query", token_env="CUSTOM_TEST_TOKEN", param=CUSTOM_PARAM),
+        datasets={
+            "daily": DatasetConfig(
+                url="https://url_user:urlpw_secret_777@quote.example/api/daily?api_key=urlquery_key_888",
+                method="POST",
+                params={"token": "hardcoded-param-token-999", "page": 1},
+                body={"filters": [{"api_key": "nested-body-key-555"}, {"auth": {"password": "nested-body-pw-666"}}]},
+            ),
+        },
+    )
+    basic_b64 = base64.b64encode(b"url_user:urlpw_secret_777").decode("ascii")
+    secrets_to_check = (
+        SECRET,
+        "urlpw_secret_777",
+        "url_user",
+        "urlquery_key_888",
+        "hardcoded-param-token-999",
+        "nested-body-key-555",
+        "nested-body-pw-666",
+        basic_b64,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # 非 URL 裸文本回显所有密钥（含无 scheme 的 Basic token），无 query 键名可匹配
+        msg = (
+            f"raw failure tok={secrets_to_check[4]} | {secrets_to_check[1]} {secrets_to_check[2]} "
+            f"{secrets_to_check[3]} {secrets_to_check[4]} {secrets_to_check[5]} "
+            f"{secrets_to_check[6]} Basic {basic_b64} {secrets_to_check[0]}"
+        )
+        raise httpx.ConnectError(msg, request=request)
+
+    monkeypatch.setenv("CUSTOM_TEST_TOKEN", SECRET)
+    monkeypatch.setattr(provider_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(provider_mod, "sleep_between_batches", lambda *a, **k: None)
+    provider = GenericHTTPProvider(cfg)
+    provider._client.close()
+    provider._client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        with caplog.at_level(logging.DEBUG):
+            df = provider.get_daily(["000001.SZ"], None, None)
+            assert df.is_empty()
+            try:
+                provider.test_dataset("daily")
+            except httpx.ConnectError as err:
+                assert err.__context__ is None
+                text_all = str(err) + caplog.text + traceback.format_exc()
+            else:
+                raise AssertionError("expected ConnectError")
+        for s in secrets_to_check:
+            assert s not in text_all, f"secret leaked: {s!r}"
+        assert "custom daily" in caplog.text and "000001.SZ" in text_all
+    finally:
+        provider.close()
+
+
+def test_r2_big_int_retry_after_10_pow_400_no_overflow(monkeypatch):
+    # 纯函数级：超大正/负整数与 1e400 科学计数
+    assert _rate_limit_wait(_status_error(429, body={"retry_after": 10**400})) == 30.0
+    assert _rate_limit_wait(_status_error(429, body={"retry_after": -(10**400)})) == 0.2
+    assert _rate_limit_wait(_status_error(429, retry_after_header="1e400")) == 30.0
+
+@pytest.mark.parametrize("val,expected_sleep", [(10**400, 30.0), (-(10**400), 0.2)])
+def test_r2_big_int_retry_after_end_to_end(monkeypatch, val, expected_sleep):
+    sleeps: list[float] = []
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, content=json.dumps({"retry_after": val}).encode())
+        return httpx.Response(200, json={"data": [{"symbol": "ok"}]})
+
+    provider = _make_provider(monkeypatch, handler, sleep_recorder=sleeps)
+    try:
+        rows = provider._request_rows_retry(provider._dataset("adj_factor"), ["600000.SH"])
+        assert rows == [{"symbol": "ok"}]
+        assert calls == 2
+        assert sleeps == [expected_sleep]
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("tail_ok", [False, True])
+def test_r2_decimal_budget_8_3_24_1_27_6_exact(monkeypatch, tail_ok):
+    waits = [8.3, 24.1, 27.6] if tail_ok else [8.3, 24.1, 27.6, 0.2]
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if tail_ok and calls == 4:
+            return httpx.Response(200, json={"data": [{"symbol": "done"}]})
+        val = waits[calls - 1]
+        return httpx.Response(429, json={"retry_after": val})
+
+    provider = _make_provider(monkeypatch, handler, sleep_recorder=sleeps)
+    try:
+        if tail_ok:
+            # 8.3 + 24.1 + 27.6 浮点累加为 60.00000000000001，Decimal 必须允许第 3 次等待并成功返回
+            rows = provider._request_rows_retry(provider._dataset("adj_factor"), ["600000.SH"])
+            assert rows == [{"symbol": "done"}]
+            assert calls == 4
+        else:
+            # 已累计恰好 60.0s，第 4 次再需等待即使 0.2s 也立即停止抛出
+            with pytest.raises(httpx.HTTPStatusError):
+                provider._request_rows_retry(provider._dataset("adj_factor"), ["600000.SH"])
+            assert calls == 4
+        assert sleeps == [8.3, 24.1, 27.6]
+        assert sum(Decimal(str(x)) for x in sleeps) == Decimal("60.0")
+    finally:
+        provider.close()
+
+
+def test_r2_thread_local_log_filter_restored_after_error(monkeypatch, caplog):
+    import logging as std_logging
+
+    from app.data_providers.custom import provider as pm
+
+    provider = _make_provider(monkeypatch, lambda r: httpx.Response(403, json={}))
+    try:
+        provider.test_dataset("daily")
+    except httpx.HTTPStatusError:
+        pass
+    finally:
+        provider.close()
+    # 请求结束后本线程过滤标记复位，普通日志（其它线程与后续本线程非请求日志）不被吞
+    assert getattr(pm._LOG_LOCAL, "quiet_request", False) is False
+    with caplog.at_level(std_logging.INFO, logger="httpx"):
+        std_logging.getLogger("httpx").info("plain http log after request")
+    assert "plain http log after request" in caplog.text
