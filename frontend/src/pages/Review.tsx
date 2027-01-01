@@ -29,6 +29,8 @@ import { usePreferences } from '@/lib/useSharedQueries'
 import { useReviewState } from '@/lib/useReviewStore'
 import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
+import { useUx3CockpitFlag } from '@/lib/ux3CockpitFlag'
+import { ReviewBriefingPanel } from '@/components/ux/ux3/ReviewBriefingPanel'
 import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { ReviewV9FlowPanel } from '@/components/v9flow/ReviewV9FlowPanel'
 import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
@@ -83,6 +85,7 @@ export function Review() {
   const reportEndRef = useRef<HTMLDivElement>(null)
   const uiV9LocalStore = useContext(UiV9LocalStoreContext)
   const { enabled: v9FlowOwnEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const ux3Cockpit = useUx3CockpitFlag(uiV9LocalStore)
   const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
 
   // 看板数据(与总览页同源)
@@ -336,6 +339,7 @@ export function Review() {
 
       <div className="min-h-full bg-[radial-gradient(circle_at_15%_-5%,rgba(59,130,246,0.10),transparent_30%),radial-gradient(circle_at_85%_5%,rgba(139,92,246,0.08),transparent_30%)] px-4 py-4 sm:px-6">
         <div className="mx-auto max-w-[1280px] space-y-3">
+          {ux3Cockpit.enabled && <ReviewBriefingPanel />}
 
           {marketQuery.isLoading && !data ? (
             <div className="flex h-40 items-center justify-center">
