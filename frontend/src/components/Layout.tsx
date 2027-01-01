@@ -73,7 +73,9 @@ import { formatDocumentTitle, resolveAppBrand } from '@/lib/brand'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
 import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
-import { UiV9LocalStoreContext, useEtfCenterFlag, useUiV9WorkspaceNavFlag } from '@/lib/uiV9Flags'
+import { UiV9LocalStoreContext, useEtfCenterFlag, useUiV9WorkspaceNavFlag, type KVStoreLike } from '@/lib/uiV9Flags'
+import { useUx1bThemeFlag } from '@/lib/ux1bThemeFlag'
+import { deriveFreshnessStatus } from '@/lib/marketStateEnvelope'
 import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
 import { useUxDerivedSubFlagEnabled, useUxMasterPreviewFlag } from '@/lib/uxMasterPreviewFlag'
 import { buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
@@ -82,6 +84,9 @@ import { V9MobileBottomNav } from '@/components/layout/V9MobileBottomNav'
 import { UxSceneNavTree } from '@/components/layout/UxSceneNavTree'
 import { UxMobileBottomNav } from '@/components/layout/UxMobileBottomNav'
 import { UxCommandPaletteHost } from '@/components/layout/UxCommandPalette'
+import { OverlayRootProvider, useOverlayRoot } from '@/components/ux/OverlayRootProvider'
+import { LaTopStatusBar } from '@/components/ux/LaTopStatusBar'
+import '@/styles/laDesignTokens.css'
 import './layout/ux0Preview.css'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
@@ -145,6 +150,29 @@ function ThemeToggle() {
     >
       {dark ? <Sun className="h-4 w-4 shrink-0" /> : <Moon className="h-4 w-4 shrink-0" />}
     </button>
+  )
+}
+
+function CommandPaletteOverlayBridge({
+  open,
+  onOpenChange,
+  localStore,
+  onBeforeOpen,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  localStore: KVStoreLike | null
+  onBeforeOpen?: () => void
+}) {
+  const overlay = useOverlayRoot()
+  return (
+    <UxCommandPaletteHost
+      open={open}
+      onOpenChange={onOpenChange}
+      localStore={localStore}
+      onBeforeOpen={onBeforeOpen}
+      overlayContainer={overlay?.overlayContainer ?? null}
+    />
   )
 }
 
@@ -401,10 +429,30 @@ export function Layout() {
   // 自选分组 — 仅当用户开启「显示在侧边栏」时拉取
   const groupsInNav = prefs?.watchlist_groups_in_nav ?? false
   const location = useLocation()
-  const brand = resolveAppBrand()
+  const rawBrand = resolveAppBrand()
+  const brand = useMemo(
+    () => ({
+      name: rawBrand.name,
+      zhName: rawBrand.zhName,
+      tagline: rawBrand.tagline,
+      pageTitle: rawBrand.pageTitle,
+      shortTitle: rawBrand.shortTitle,
+      ariaLabel: rawBrand.ariaLabel,
+      isCustom: rawBrand.isCustom,
+    }),
+    [
+      rawBrand.name,
+      rawBrand.zhName,
+      rawBrand.tagline,
+      rawBrand.pageTitle,
+      rawBrand.shortTitle,
+      rawBrand.ariaLabel,
+      rawBrand.isCustom,
+    ],
+  )
   useEffect(() => {
     document.title = formatDocumentTitle(location.pathname, brand)
-  }, [location.pathname, brand.pageTitle, brand.shortTitle])
+  }, [location.pathname, brand])
   const { data: watchlistGroupsData } = useQuery({
     queryKey: QK.watchlistGroups,
     queryFn: api.watchlistGroups,
@@ -433,6 +481,7 @@ export function Layout() {
   }), [])
   const { enabled: uiV9Enabled, exitToClassic: exitV9ToClassic } = useUiV9WorkspaceNavFlag(uiV9LocalStore)
   const { enabled: masterUxEnabled, disableUxPreview: disableMasterUx } = useUxMasterPreviewFlag(uiV9LocalStore)
+  const ux1bTheme = useUx1bThemeFlag(uiV9LocalStore)
   const s1DerivedEnabled = useUxDerivedSubFlagEnabled('s1Nav', uiV9Enabled, uiV9LocalStore)
   const etfNavFlag = useEtfCenterFlag(uiV9LocalStore)
   const etfDerivedEnabled = useUxDerivedSubFlagEnabled('etfCenter', etfNavFlag.enabled, uiV9LocalStore)
@@ -541,6 +590,16 @@ export function Layout() {
   // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
   const streamStatus = useQuoteStreamStatus()
   const streamDataStatus = useQuoteStreamDataStatus()
+  const ux1bActive = ux1bTheme.enabled
+  const ux1bMode = ux1bTheme.mode
+  const ux1bDataStatus = deriveFreshnessStatus({
+    as_of: null,
+    hasValidData: false,
+    reconnecting: streamStatus === 'reconnecting',
+    backfilling: false,
+    stale: false,
+    stale_after: null,
+  })
 
   const toggleQuote = useToggleRealtimeQuotes()
   const isRunning = quoteStatus?.running ?? false
@@ -690,8 +749,11 @@ export function Layout() {
   return (
     <UiV9LocalStoreContext.Provider value={uiV9LocalStore}>
     <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
+    <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive}>
     <div
-      className="h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth"
+      className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope')}
+      data-la-theme={ux1bActive ? ux1bMode : undefined}
+      data-la-shell={ux1bActive ? 'true' : undefined}
       style={{ gridTemplateColumns: isDesktop && !overlayPreview ? (navState === 'expanded' ? '14rem 1fr' : navState === 'rail' ? '3.5rem 1fr' : '0 1fr') : '1fr' }}
     >
       {/* 移动端抽屉遮罩 */}
@@ -1158,7 +1220,21 @@ export function Layout() {
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
         className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || showUxSceneTree) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
+        style={ux1bActive ? { scrollPaddingBlockStart: 'var(--la-topbar-min-height)' } : undefined}
       >
+        {ux1bActive && (
+          <div className="la-top-status-bar" style={{ position: 'sticky', top: 0, zIndex: 30 }}>
+            <LaTopStatusBar
+              theme={ux1bMode}
+              onToggleTheme={ux1bTheme.setMode}
+              onOpenCommandPalette={() => setCommandOpen(true)}
+              onDisableThemePreview={ux1bTheme.disableTheme}
+              sourceAsOf={null}
+              dataStatus={ux1bDataStatus}
+              stale={false}
+            />
+          </div>
+        )}
         {masterUxEnabled && (
           <div
             data-testid="ux-preview-topbar"
@@ -1236,7 +1312,7 @@ export function Layout() {
           ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
           : null}
       {masterUxEnabled && (
-        <UxCommandPaletteHost
+        <CommandPaletteOverlayBridge
           open={commandOpen}
           onOpenChange={setCommandOpen}
           localStore={uiV9LocalStore}
@@ -1268,6 +1344,7 @@ export function Layout() {
         </div>
       )}
     </div>
+    </OverlayRootProvider>
     </EvidenceFlagStoreContext.Provider>
     </UiV9LocalStoreContext.Provider>
   )

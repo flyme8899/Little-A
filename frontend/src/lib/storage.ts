@@ -46,11 +46,19 @@ export function getRawStorageItem(key: string): string | null {
   }
 }
 
-/** 原始字符串写入（不 JSON.stringify），异常静默忽略。 */
-export function setRawStorageItem(key: string, value: string): void {
+/** 原始字符串写入（不 JSON.stringify），返回写入是否成功，异常静默忽略。 */
+export function trySetRawStorageItem(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value)
-  } catch { /* ignore */ }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 原始字符串写入（不 JSON.stringify），异常静默忽略。 */
+export function setRawStorageItem(key: string, value: string): void {
+  trySetRawStorageItem(key, value)
 }
 
 /** 清空原始存储（主要供测试隔离使用），异常静默忽略。 */
@@ -220,4 +228,9 @@ export const storage = {
 
   /** 可选用户自定义品牌覆盖（仅只读消费，默认不主动落盘） */
   customBrand: kv<unknown>('tf-custom-brand'),
+
+  /** Wave UX-1B 独立主题子开关（默认严格 false；显式关闭永久优先） */
+  ux1bTheme: kv<boolean>('tf-ux-1b-theme'),
+  /** Wave UX-1B 深浅主题偏好（仅 ux1bTheme 激活后写入，默认 dark） */
+  ux1bThemeMode: kv<'dark' | 'light'>('tf-ux-1b-theme-mode'),
 } as const
