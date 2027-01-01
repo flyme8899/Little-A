@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -14,7 +14,7 @@ import { EvidenceCardDrawerHost } from '@/components/evidence/EvidenceCardDrawer
 import { DecisionDrawerProvider, useDecisionDrawer, type DecisionDrawerContextValue } from './DecisionDrawerContext'
 import { todayCstDate } from './contract'
 import type { DrawerDataLoader } from './drawerDataSource'
-import { buildEtfDrawerInput, buildNewsEntryEvidenceRefs, entryAsOfOrNull, entryDateFromTimestamp, normalizeAshareSymbolCode } from './entryAdapters'
+import { buildEtfDrawerInput, buildNewsEntryEvidenceRefs, entryAsOfOrNull, entryDateFromTimestamp, extractNewsEntrySymbol, normalizeAshareSymbolCode } from './entryAdapters'
 
 const h = vi.hoisted(() => ({
   overviewMarket: vi.fn(),
@@ -29,6 +29,7 @@ const h = vi.hoisted(() => ({
   preferences: vi.fn(),
   updateReviewSchedule: vi.fn(),
   updateReviewPush: vi.fn(),
+  blockNav: false,
 }))
 
 vi.mock('@/lib/api', async importOriginal => {
@@ -59,6 +60,19 @@ vi.mock('@/lib/useSharedQueries', async importOriginal => {
     ...actual,
     usePreferences: () => ({ data: {} }),
     useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, mode: 'realtime' } }),
+  }
+})
+vi.mock('react-router-dom', async importOriginal => {
+  const actual = await importOriginal<typeof import('react-router-dom')>()
+  return {
+    ...actual,
+    useNavigate: (...args: Parameters<typeof actual.useNavigate>) => {
+      const real = actual.useNavigate(...args)
+      return (...navArgs: Parameters<typeof real>) => {
+        if (h.blockNav) return
+        return real(...navArgs)
+      }
+    },
   }
 })
 vi.mock('@/components/Toast', () => ({ toast: vi.fn(), ToastContainer: () => null }))
@@ -256,6 +270,7 @@ function setupReviewBase() {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  h.blockNav = false
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -331,6 +346,12 @@ describe('纯适配 helper 契约', () => {
     expect(buildEtfDrawerInput({ symbol: '510300.SH', name: '沪深300ETF', kline_trade_date: '2026-12-26' })?.symbol).toBe('510300.SH')
     expect(buildEtfDrawerInput({ symbol: '', name: '空码', kline_trade_date: null })).toBeNull()
     expect(buildEtfDrawerInput({ symbol: '   ', name: '纯空白码', kline_trade_date: null })).toBeNull()
+    expect(normalizeAshareSymbolCode('520500')).toBe('520500.SH')
+    expect(normalizeAshareSymbolCode('160706')).toBe('160706.SZ')
+    expect(normalizeAshareSymbolCode('501018')).toBe('501018.SH')
+    expect(normalizeAshareSymbolCode('508000')).toBe('508000.SH')
+    expect(buildEtfDrawerInput({ symbol: '123456', name: '非法', kline_trade_date: null })).toBeNull()
+    expect(buildEtfDrawerInput({ symbol: 'INVALID', name: '非法2', kline_trade_date: null })).toBeNull()
   })
 })
 
@@ -868,5 +889,200 @@ describe('入口 4b：Review 龙虎榜 fallback_prev 回退日只读与展开态
     click(expandBtn)
     await flush(6)
     expect(Array.from(document.querySelectorAll('button')).filter(b => b.textContent?.trim() === '决策')).toHaveLength(0)
+  })
+})
+
+describe('R2 P3-2 / P3-3③：ETF 代码前缀扩展与 isFetching 禁用门控', () => {
+  it('EtfRankingTab 对非法代码（123456/INVALID）不渲染任何决策按钮，合法 520500/160706 可渲染', async () => {
+    vi.spyOn(etfCenterApi, 'ranking').mockResolvedValue({
+      ...ETF_RANK_BASE,
+      kline_as_of_trade_date: todayCstDate(),
+      items: [
+        makeEtfItem('123456', '非法码A', todayCstDate()),
+        makeEtfItem('INVALID', '非法码B', todayCstDate()),
+        makeEtfItem('520500', '跨境ETF', todayCstDate()),
+        makeEtfItem('160706', '深基ETF', todayCstDate()),
+      ],
+    })
+    renderTree(<EtfCenterPage localStore={makeMemStore({ 'tf-ui-v9-etf-center': '1' }).api} />, '/etf', true)
+    await flush(8)
+    expect(maybeByTestId('ux2-etf-drawer-123456')).toBeNull()
+    expect(maybeByTestId('ux2-etf-drawer-mobile-123456')).toBeNull()
+    expect(maybeByTestId('ux2-etf-drawer-INVALID')).toBeNull()
+    expect(maybeByTestId('ux2-etf-drawer-mobile-INVALID')).toBeNull()
+    const validBtn = byTestId('ux2-etf-drawer-520500') as HTMLButtonElement
+    click(validBtn)
+    await flush(4)
+    expect(sessionJson().inputSymbol).toBe('520500.SH')
+    pressEscape()
+    await flush(2)
+  })
+
+  it('etfCenterApi.ranking 重拉未 settle 时 isFetching=true，桌面与移动两个决策按钮均 disabled 且中文 title', async () => {
+    const resp: EtfRankingResponse = {
+      ...ETF_RANK_BASE,
+      kline_as_of_trade_date: todayCstDate(),
+      items: [makeEtfItem('510300', '沪深300ETF', todayCstDate())],
+    }
+    let calls = 0
+    let releaseSecond: ((v: EtfRankingResponse) => void) | null = null
+    vi.spyOn(etfCenterApi, 'ranking').mockImplementation(() => {
+      calls += 1
+      if (calls === 1) return Promise.resolve(resp)
+      return new Promise<EtfRankingResponse>(res => { releaseSecond = res })
+    })
+    renderTree(<EtfCenterPage localStore={makeMemStore({ 'tf-ui-v9-etf-center': '1' }).api} />, '/etf', true)
+    await flush(8)
+    const dBtn = byTestId('ux2-etf-drawer-510300') as HTMLButtonElement
+    const mBtn = byTestId('ux2-etf-drawer-mobile-510300') as HTMLButtonElement
+    expect(dBtn.disabled).toBe(false)
+    expect(mBtn.disabled).toBe(false)
+
+    const sortBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === '涨跌幅')!
+    click(sortBtn)
+    await flush(6)
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(dBtn.disabled).toBe(true)
+    expect(mBtn.disabled).toBe(true)
+    expect(dBtn.title).toContain('加载或刷新')
+    expect(mBtn.title).toContain('加载或刷新')
+
+    await act(async () => { releaseSecond?.(resp) })
+    await flush(6)
+    expect(dBtn.disabled).toBe(false)
+    expect(mBtn.disabled).toBe(false)
+  })
+})
+
+describe('R2 P3-1 / 观察①：宏观 member_record 不冒贴外层 symbol、显式代码字段冲突拒绝', () => {
+  it('member_records 中无代码的宏观记录（uid=macro-b）直接跳过，fact_ids 精确只有 r-same', async () => {
+    const today = todayCstDate()
+    const cluster = {
+      cluster_id: 'c-with-macro-rec',
+      as_of: today,
+      pub_time: `${today} 09:00:00`,
+      symbol: '600519',
+      freshness_status: 'live',
+      member_count: 2,
+      sources: ['jin10'],
+      source: 'jin10',
+      member_records: [
+        { uid: 'r-same', symbol: '600519', record_key: 'rk-a', cluster_id: 'c-with-macro-rec', source: 'jin10', normalized_title: '同标记录', as_of: today },
+        { uid: 'macro-b', record_key: 'rk-b', cluster_id: 'c-with-macro-rec', source: 'jin10', normalized_title: '无标的宏观记录' },
+      ],
+    }
+    setupNewsMocks([cluster])
+    renderTree(<NewsHubV2Page localStore={makeMemStore({ 'tf-ui-v9-news-hub-v2': '1' }).api} />, '/news-hub-v2', true)
+    await flush(12)
+    const btn = host.querySelector<HTMLButtonElement>('button[data-news-symbol="600519.SH"]')!
+    expect(btn).toBeTruthy()
+    click(btn)
+    await flush(4)
+    expect(byTestId('drawer-fact-ids-detail').getAttribute('data-fact-ids')).toBe('r-same')
+    expect(byTestId('risk-strip-row-facts').getAttribute('data-fact-ids')).toBe('r-same')
+    pressEscape()
+    await flush(2)
+    assertNoCrossWallRequests()
+  })
+
+  it('多个显式代码字段指向不同合法代码或任一非空字段为非法/矛盾代码时 extractNewsEntrySymbol 返回 null 且卡片无按钮', async () => {
+    expect(extractNewsEntrySymbol({ symbol: '600519', code: '000001' })).toBeNull()
+    expect(extractNewsEntrySymbol({ symbol: 'SZ600519.SH', code: '000001' })).toBeNull()
+    expect(extractNewsEntrySymbol({ symbol: '600519.SH', thscode: '600519' })).toBe('600519.SH')
+    expect(extractNewsEntrySymbol({ code: '000001' })).toBe('000001.SZ')
+
+    const pub = `${todayCstDate()} 10:00:00`
+    const baseRec = { source: 'jin10', normalized_title: '冲突测试', pub_time: pub, cluster_id: 'c-x' }
+    setupNewsMocks([
+      { cluster_id: 'c-conflict', pub_time: pub, freshness_status: 'live', symbol: '600519', code: '000001', member_count: 1, sources: ['jin10'], member_records: [{ ...baseRec, record_key: 'r1' }] },
+      { cluster_id: 'c-badfield', pub_time: pub, freshness_status: 'live', symbol: 'SZ600519.SH', code: '000001', member_count: 1, sources: ['jin10'], member_records: [{ ...baseRec, record_key: 'r2' }] },
+    ])
+    renderTree(<NewsHubV2Page localStore={makeMemStore({ 'tf-ui-v9-news-hub-v2': '1' }).api} />, '/news-hub-v2', true)
+    await flush(12)
+    expect(host.querySelectorAll('button[data-news-symbol]').length).toBe(0)
+    expect(host.textContent).toContain('冲突测试')
+  })
+})
+
+describe('R2 P3-3①/②：Monitor sector 合法码仍不出按钮 + 关开关清 pendingDecision 防陈旧重弹', () => {
+  it('source=sector 但 symbol 为合法 600519.SH 也不渲染决策按钮', async () => {
+    const rows = [
+      { uid: 'sec-legal-sym', ts: Date.now(), source: 'sector', type: 'sector_x', symbol: '600519.SH', message: '板块关联个股' },
+      { uid: 'sig-ok', ts: Date.now(), source: 'signal', type: 't', symbol: '000001.SZ', message: '个股信号' },
+    ]
+    h.alertsList.mockResolvedValue({ total: rows.length, alerts: rows })
+    renderTree(<Monitor />, '/monitor', true)
+    await flush(10)
+    expect(maybeByTestId('ux2-monitor-drawer-sec-legal-sym')).toBeNull()
+    const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).filter(b => b.textContent?.trim() === '决策')
+    expect(btns).toHaveLength(1)
+    expect(byTestId('ux2-monitor-drawer-sig-ok')).toBeTruthy()
+  })
+
+  it('证据抽屉打开→点决策挂起 pending（阻断导航模拟窗口期）→开关切 OFF 清 pending→关证据抽屉→再切回 ON 绝不自动弹陈旧抽屉', async () => {
+    const pendingAlert = {
+      uid: 'pending-alert-1', ts: Date.now(), rule_id: 'mr_1', rule_name: '放量突破', source: 'signal', type: 'signal_demo',
+      symbol: '600519.SH', name: '贵州茅台', message: '命中', severity: 'info',
+    }
+    const evStore = makeMemStore({ 'tf-ui-v9-evidence-card': '1' }).api
+
+    function Harness() {
+      const [on, setOn] = React.useState(true)
+      return (
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/monitor']}>
+            <button type="button" data-testid="ctrl-enable-off" onClick={() => setOn(false)}>OFF</button>
+            <button type="button" data-testid="ctrl-enable-on" onClick={() => setOn(true)}>ON</button>
+            <DecisionDrawerProvider enabled={on} dataLoader={defaultLoader}>
+              <AlertsList
+                alertsQuery={{ data: { alerts: [pendingAlert], total: 1 }, isLoading: false, isError: false } as never}
+                confirmClear={false}
+                setConfirmClear={() => {}}
+                total={1}
+                enterTs={0}
+                monitorExtFields={{ concept: null, industry: null }}
+                evidenceCardEnabled
+              />
+              <EvidenceCardDrawerHost localStore={evStore} />
+            </DecisionDrawerProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      )
+    }
+
+    await act(async () => { root.render(<Harness />) })
+    await flush(6)
+    // 1) 正常打开证据抽屉
+    click(byTestId('open-evidence-drawer'))
+    await flush(8)
+    expect(document.querySelector('[data-testid="evidence-drawer-backdrop"]')).toBeTruthy()
+    expect(maybeByTestId('ux2-decision-drawer')).toBeNull()
+
+    // 2) 阻断 navigate 使证据深链暂不被剥离，点击「决策」后 pendingDecision 被挂起且证据抽屉仍开
+    h.blockNav = true
+    click(byTestId(`ux2-monitor-drawer-${pendingAlert.uid}`))
+    await flush(4)
+    expect(document.querySelector('[data-testid="evidence-drawer-backdrop"]')).toBeTruthy()
+    expect(maybeByTestId('ux2-decision-drawer')).toBeNull()
+
+    // 3) 挂起窗口内把抽屉开关切 OFF -> pendingDecision 必须被清空
+    click(byTestId('ctrl-enable-off'))
+    await flush(4)
+    expect(byTestId('ctrl-enable-off')).toBeTruthy()
+    expect(maybeByTestId('ux2-decision-drawer')).toBeNull()
+
+    // 4) 恢复导航，关闭证据抽屉（enabled 仍为 OFF）
+    h.blockNav = false
+    const closeEvidenceBtn = document.querySelector<HTMLButtonElement>('button[aria-label="关闭只读证据抽屉"]')
+    expect(closeEvidenceBtn).toBeTruthy()
+    click(closeEvidenceBtn!)
+    await flush(6)
+    expect(document.querySelector('[data-testid="evidence-drawer-backdrop"]')).toBeNull()
+    expect(maybeByTestId('ux2-decision-drawer')).toBeNull()
+
+    // 5) 再把抽屉开关切回 ON：绝不自动弹出陈旧决策抽屉
+    click(byTestId('ctrl-enable-on'))
+    await flush(8)
+    expect(maybeByTestId('ux2-decision-drawer')).toBeNull()
   })
 })

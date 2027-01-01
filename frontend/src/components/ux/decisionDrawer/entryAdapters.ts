@@ -49,7 +49,7 @@ export function entryAsOfFromEpochMs(ts: unknown): string | null {
   return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? todayCstDate(new Date(ts)) : null
 }
 
-/** A 股（60/68/00/30）与场内 ETF（SH 51/56/58、SZ 15，含显式北交所后缀 43/83/87/88/92）合法 6 位代码归一。 */
+/** A 股（60/68/00/30）与场内基金/ETF（SH 50/51/52/56/58、SZ 15/16，含显式北交所 43/83/87/88/92）合法 6 位代码归一。 */
 export function normalizeAshareSymbolCode(value: unknown): string | null {
   if (typeof value !== 'string' && typeof value !== 'number') return null
   const s = String(value).trim().toUpperCase()
@@ -57,8 +57,8 @@ export function normalizeAshareSymbolCode(value: unknown): string | null {
   if (!m) return null
   const [, prefixEx, digits, suffixEx] = m
   if (prefixEx && suffixEx) return null
-  const sh = /^(60|68|51|56|58)/.test(digits)
-  const sz = /^(00|30|15)/.test(digits)
+  const sh = /^(60|68|50|51|52|56|58)/.test(digits)
+  const sz = /^(00|30|15|16)/.test(digits)
   const bj = /^(43|83|87|88|92)/.test(digits)
   const inferred = sh ? 'SH' : sz ? 'SZ' : bj ? 'BJ' : null
   if (!inferred) return null
@@ -88,10 +88,17 @@ function symbolFromEntityLike(value: unknown): string | null {
 export function extractNewsEntrySymbol(source: unknown): string | null {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return null
   const obj = source as Record<string, unknown>
+  const scalarCodes: string[] = []
   for (const key of NEWS_CODE_KEYS) {
-    const hit = normalizeAshareSymbolCode(obj[key])
-    if (hit) return hit
+    const raw = obj[key]
+    const hasValue = (typeof raw === 'string' && raw.trim().length > 0) || (typeof raw === 'number' && Number.isFinite(raw))
+    if (!hasValue) continue
+    const norm = normalizeAshareSymbolCode(raw)
+    if (norm === null) return null
+    scalarCodes.push(norm)
   }
+  if (new Set(scalarCodes).size > 1) return null
+  if (scalarCodes.length > 0) return scalarCodes[0]
   for (const key of NEWS_CODE_ARRAY_KEYS) {
     if (Array.isArray(obj[key])) {
       for (const v of obj[key]) {
@@ -140,7 +147,8 @@ export function buildNewsEntryEvidenceRefs(source: unknown, symbol: string, titl
         const r = rec as Record<string, unknown>
         const rid = nonEmptyId(r.uid) ?? nonEmptyId(r.id)
         if (rid === null) continue
-        const recSymbol = extractNewsEntrySymbol(r) ?? symbol
+        const recSymbol = extractNewsEntrySymbol(r)
+        if (recSymbol === null) continue
         const refAsOf = entryAsOfOrNull(r.as_of) ?? entryDateFromTimestamp(r.as_of) ?? entryDateFromTimestamp(r.pub_time)
         refs.push({
           uid: rid,
@@ -170,7 +178,7 @@ export function buildEtfDrawerInput(
   item: { symbol: string; name?: string | null; kline_trade_date?: string | null },
   respMeta?: { kline_as_of_trade_date?: string | null; as_of_trade_date?: string | null } | null,
 ): DecisionDrawerOpenInput | null {
-  const symbol = normalizeAshareSymbolCode(item.symbol) ?? entryTextOrNull(item.symbol)
+  const symbol = normalizeAshareSymbolCode(item.symbol)
   if (symbol === null) return null
   const asOf = entryAsOfOrNull(item.kline_trade_date)
     ?? entryAsOfOrNull(respMeta?.kline_as_of_trade_date)

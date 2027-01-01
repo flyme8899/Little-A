@@ -33,7 +33,7 @@ import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { ReviewV9FlowPanel } from '@/components/v9flow/ReviewV9FlowPanel'
 import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import { todayCstDate } from '@/components/ux/decisionDrawer/contract'
-import { entryAsOfOrNull, entryTextOrNull } from '@/components/ux/decisionDrawer/entryAdapters'
+import { entryAsOfOrNull, entryTextOrNull, normalizeAshareSymbolCode } from '@/components/ux/decisionDrawer/entryAdapters'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
@@ -1390,7 +1390,7 @@ function DragonTigerCard({ date, onOpenStock, decisionAsOf = null, decisionHisto
   const isFallback = d.state === 'fallback_prev'
   const renderDecision = decisionDrawerEnabled
     ? (item: DragonTigerStockItem) => {
-      const symbol = entryTextOrNull(item.thscode)
+      const symbol = normalizeAshareSymbolCode(item.thscode)
       if (!symbol) return null
       return (
         <button
