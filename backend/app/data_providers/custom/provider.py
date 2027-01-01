@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
+import threading
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 import polars as pl
@@ -45,6 +51,146 @@ _REQUIRED = {
 _PCT_FRACTION_MAX = 0.31
 
 _PCT_COLUMNS = ("change_pct", "amplitude", "turnover_rate")
+
+# 凭据脱敏: 默认敏感 query 键 + auth.param 自定义参数名 + userinfo + 密钥原值/编码值。
+SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "refresh_token", "api_key", "apikey", "api-key",
+    "key", "secret", "client_secret", "password", "passwd", "auth",
+    "sig", "signature", "credential", "ticket",
+})
+REDACTED = "***"
+_URL_PATTERN = re.compile(r"https?://[^\s'\"<>()]+", re.IGNORECASE)
+_HTTPX_FILTER_LOCK = threading.Lock()
+
+# 429 限流退避: 优先 Retry-After 响应头, 其次 JSON body retry_after, 缺省 2s。
+# 独立配额: 单批最多重试 4 次 (共 5 次尝试), 单次等待裁剪在 [0.2, 30.0]s,
+# 累计等待严格不超过 60.0s; 普通异常仍走原有 retries 短退避, 互不混用。
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+_RATE_LIMIT_DEFAULT_WAIT_S = 2.0
+_RATE_LIMIT_MIN_WAIT_S = 0.2
+_RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+
+
+def redact_url(url: str, extra_keys: Iterable[str] = ()) -> str:
+    """把 URL 中的 userinfo 与敏感 query 值替换为 ``***``, 保留 host/路径/非敏感参数。"""
+    sensitive = SENSITIVE_QUERY_KEYS | {
+        str(k).strip().lower() for k in extra_keys if k and str(k).strip()
+    }
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "<unparsable-url>"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = f"{REDACTED}@{netloc.rsplit('@', 1)[1]}"
+    if not parts.query:
+        return urlunsplit((parts.scheme, netloc, parts.path, "", parts.fragment))
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    redacted = [
+        (k, REDACTED if k.strip().lower() in sensitive else v)
+        for k, v in pairs
+    ]
+    return urlunsplit((
+        parts.scheme, netloc, parts.path, urlencode(redacted, safe="*,"), parts.fragment,
+    ))
+
+
+def redact_text(
+    text: str,
+    extra_keys: Iterable[str] = (),
+    secrets: Iterable[str] = (),
+) -> str:
+    """脱敏任意文本中的 http(s) URL, 以及非空密钥原值与其 URL 编码形态。"""
+    keys = tuple(extra_keys)
+    out = _URL_PATTERN.sub(lambda m: redact_url(m.group(0), keys), str(text))
+    variants: set[str] = set()
+    for secret in secrets:
+        if not isinstance(secret, str) or not secret:
+            continue  # 空字符串绝不能做全文替换
+        variants.update((
+            secret,
+            quote(secret, safe=""),
+            quote_plus(secret, safe=""),
+        ))
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        if variant in out:
+            out = out.replace(variant, REDACTED)
+    return out
+
+
+@contextmanager
+def _suppress_httpx_url_logs():
+    """抑制 httpx 自带的 INFO 全 URL 日志(含 query 密钥), 不影响其它线程日志。"""
+    transport_log = logging.getLogger("httpx")
+    caller = threading.get_ident()
+
+    def other_thread(record: logging.LogRecord) -> bool:
+        return record.thread != caller
+
+    with _HTTPX_FILTER_LOCK:
+        transport_log.addFilter(other_thread)
+    try:
+        yield
+    finally:
+        with _HTTPX_FILTER_LOCK:
+            transport_log.removeFilter(other_thread)
+
+
+def _parse_retry_after_seconds(raw: Any) -> float | None:
+    """解析秒数或 RFC 7231 HTTP-date 为秒数; bool/NaN/inf/非法值返回 None。"""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        seconds = float(raw)
+        return seconds if math.isfinite(seconds) else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+        return seconds if math.isfinite(seconds) else None
+    except ValueError:
+        pass
+    try:
+        at = parsedate_to_datetime(text)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        seconds = (at - datetime.now(UTC)).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """429 建议等待秒数(已裁剪到 [0.2, 30.0]); 非 429 返回 None。"""
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 429:
+        return None
+    wait: float | None = None
+    headers = getattr(response, "headers", None)
+    raw_header = None
+    if headers is not None:
+        raw_header = headers.get("Retry-After")
+        if raw_header is None and hasattr(headers, "items"):
+            for key, val in headers.items():
+                if str(key).lower() == "retry-after":
+                    raw_header = val
+                    break
+    if raw_header is not None:
+        wait = _parse_retry_after_seconds(raw_header)
+    if wait is None:
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001 — 非 JSON 响应体安全回退默认等待
+            body = None
+        if isinstance(body, dict):
+            wait = _parse_retry_after_seconds(body.get("retry_after"))
+    if wait is None:
+        wait = _RATE_LIMIT_DEFAULT_WAIT_S
+    return min(max(wait, _RATE_LIMIT_MIN_WAIT_S), _RATE_LIMIT_MAX_SINGLE_WAIT_S)
 
 
 def _normalize_pct_units(
@@ -137,19 +283,40 @@ class GenericHTTPProvider:
     def _request_rows_retry(
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1
     ) -> list[dict]:
-        """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
-        last: Exception | None = None
-        for attempt in range(retries + 1):
+        """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
+
+        429 使用独立配额: 最多 _RATE_LIMIT_MAX_RETRIES 次重试且累计等待严格
+        <= _RATE_LIMIT_MAX_WAIT_S 秒 (超出即抛出, 不截断硬睡); 非 429 保持原
+        retries 次短退避, 两者互不消耗配额。
+        """
+        ordinary = 0
+        rate_retries = 0
+        rate_waited = 0.0
+        while True:
             try:
                 return self._request_rows(
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time
                 )
-            except Exception as e:  # noqa: BLE001
-                last = e
-                if attempt < retries:
-                    time.sleep(1.0 * (attempt + 1))
-        assert last is not None
-        raise last
+            except Exception as e:
+                wait = _rate_limit_wait(e)
+                if wait is not None:
+                    if (
+                        rate_retries >= _RATE_LIMIT_MAX_RETRIES
+                        or rate_waited + wait > _RATE_LIMIT_MAX_WAIT_S
+                    ):
+                        raise
+                    rate_retries += 1
+                    rate_waited += wait
+                    logger.warning(
+                        "custom %s: 429 rate limited, retrying in %.1fs (%d/%d, total wait %.1fs)",
+                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES, rate_waited,
+                    )
+                    time.sleep(wait)
+                    continue
+                if ordinary >= retries:
+                    raise
+                ordinary += 1
+                time.sleep(1.0 * ordinary)
 
     def get_daily(
         self,
@@ -175,7 +342,7 @@ class GenericHTTPProvider:
                 failed.extend(chunk)
                 logger.warning(
                     "custom daily: batch %d/%d failed (%d symbols), skipped: %s",
-                    i + 1, len(chunks), len(chunk), e,
+                    i + 1, len(chunks), len(chunk), self._redact_text(str(e)),
                 )
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
@@ -215,7 +382,7 @@ class GenericHTTPProvider:
                 failed.extend(chunk)
                 logger.warning(
                     "custom adj_factor: batch %d/%d failed (%d symbols), skipped: %s",
-                    i + 1, len(chunks), len(chunk), e,
+                    i + 1, len(chunks), len(chunk), self._redact_text(str(e)),
                 )
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
@@ -479,9 +646,80 @@ class GenericHTTPProvider:
         else:
             request_kwargs["params"] = auth_params
             request_kwargs["json"] = body
-        resp = self._client.request(method, cfg.url, **request_kwargs)
-        resp.raise_for_status()
+        try:
+            with _suppress_httpx_url_logs():
+                resp = self._client.request(method, cfg.url, **request_kwargs)
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise self._redacted_error(exc) from None
         return extract_rows(resp.json(), cfg.response_path)
+
+    def _sensitive_keys(self) -> tuple[str, ...]:
+        auth = self.config.auth
+        if auth.type == "query" and auth.param:
+            return (auth.param,)
+        return ()
+
+    def _secret_values(self) -> tuple[str, ...]:
+        auth = self.config.auth
+        values: list[str] = []
+        for attr in ("value", "token"):
+            val = getattr(auth, attr, None)
+            if isinstance(val, str) and val:
+                values.append(val)
+        if auth.token_env:
+            token = _token_from_env(auth.token_env)
+            if token:
+                values.append(token)
+        # 兼容直接把鉴权值写进 dataset.params 的配置形态
+        if auth.param:
+            for ds in self.config.datasets.values():
+                raw = ds.params.get(auth.param) if isinstance(ds.params, dict) else None
+                if isinstance(raw, str) and raw:
+                    values.append(raw)
+        return tuple(dict.fromkeys(values))
+
+    def _redact_text(self, text: str) -> str:
+        return redact_text(text, self._sensitive_keys(), self._secret_values())
+
+    def _redacted_error(self, exc: httpx.HTTPError) -> httpx.HTTPError:
+        """重抛脱敏后的 HTTP 异常, 保留异常类型/status_code/Retry-After 与响应体。
+
+        配合调用处 ``raise ... from None`` 抑制原异常 traceback 链, 且 request.url
+        与 response.request.url 也已脱敏, 避免调用方读属性再次拿到密钥。
+        """
+        message = self._redact_text(str(exc))
+        extra_keys = self._sensitive_keys()
+        safe_req: httpx.Request | None = None
+        orig_req = getattr(exc, "_request", None)
+        if orig_req is not None:
+            try:
+                redacted_url = redact_text(
+                    redact_url(str(orig_req.url), extra_keys), extra_keys, self._secret_values()
+                )
+                safe_req = httpx.Request(orig_req.method, redacted_url)
+            except Exception:  # noqa: BLE001 — 构造安全 request 失败不影响脱敏抛出
+                safe_req = None
+        if isinstance(exc, httpx.HTTPStatusError):
+            try:
+                content = exc.response.content
+            except Exception:  # noqa: BLE001 — 流未读时退化为空 body
+                content = b""
+            safe_resp = httpx.Response(
+                exc.response.status_code,
+                headers=exc.response.headers,
+                content=content,
+                request=safe_req,
+            )
+            return httpx.HTTPStatusError(
+                message, request=safe_req, response=safe_resp,
+            )
+        if isinstance(exc, httpx.RequestError):
+            try:
+                return type(exc)(message, request=safe_req)
+            except Exception:  # noqa: BLE001 — 个别子类构造签名不同则退回基类
+                return httpx.RequestError(message, request=safe_req)
+        return httpx.HTTPError(message)
 
     def _auth_parts(self) -> tuple[dict[str, str], dict[str, str]]:
         auth = self.config.auth
