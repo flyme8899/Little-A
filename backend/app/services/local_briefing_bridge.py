@@ -78,7 +78,10 @@ _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 _DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:(?:\\|/(?!/))[^\s,，。;；\"'<>|?*]*")
 _UNC_PATH_RE = re.compile(r"\\\\[^\s\\/]+(?:\\[^\s,，。;；\"'<>|?*]*)*")
-_POSIX_ABS_RE = re.compile(r"(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+_POSIX_ABS_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])/[A-Za-z0-9_.-]+/(?:[^\s/,，。;；<>|?*'\"\\]+/)*"
+    r"[^\s/,，。;；<>|?*'\"\\]+(?: [^\s/,，。;；<>|?*'\"\\]+\.[A-Za-z0-9]{1,8})?"
+)
 _URL_PROTECT_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _FILE_URI_RE = re.compile(r"file://[^\s,，。;；\"'<>|?*]+", re.IGNORECASE)
 _TRACE_BLOCK_RE = re.compile(
@@ -363,6 +366,8 @@ def sanitize_text(value: Any, extra_roots: tuple[str, ...] = (), max_len: int = 
         text = re.sub(re.escape(h), "[redacted_host]", text, flags=re.IGNORECASE)
     text = _WIN_BAD_CHARS_RE.sub("", text)
     for idx, u in enumerate(urls):
+        for h in _LOCAL_HOSTNAMES:
+            u = re.sub(re.escape(h), "[redacted_host]", u, flags=re.IGNORECASE)
         token_prefix = f"QXZPHK{idx}QXZEND"
         text = re.sub(re.escape(token_prefix) + r"(?:[0-9]+QXZ)?", lambda _m, _u=u: _u, text, count=1)
     return text[:max_len]

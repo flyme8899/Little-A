@@ -1670,3 +1670,54 @@ def test_r2_p3_5_all_strict_models_frozen_and_extra_forbid():
     )
     with pytest.raises(ValidationError):
         s.status = "available"
+# ---------------------------------------------------------------------------
+# R3 清零 Grok R2 最后 2 项 P3
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("raw,expected,forbidden", [
+    ("path:/srv/private/x.json", "path:[redacted_path]", ("/srv", "private")),
+    ("root:/home/u/a.json", "root:[redacted_path]", ("/home", "a.json")),
+    ("/home/用户/私密/brief.json", "[redacted_path]", ("/home", "私密")),
+    ("/home/u/my file.json", "[redacted_path]", ("/home", "file.json")),
+])
+def test_r3_p3_1_posix_path_4_groups_sanitized(raw: str, expected: str, forbidden: tuple[str, ...]):
+    out = bridge.sanitize_text(raw)
+    assert out == expected, (raw, out)
+    for needle in forbidden:
+        assert needle not in (out or "")
+
+
+def test_r3_p3_1_url_hostname_sanitized_but_public_url_kept():
+    assert bridge._LOCAL_HOSTNAMES, "测试环境应能取得本机主机名"
+    host = bridge._LOCAL_HOSTNAMES[0]
+    u_local = f"http://{host}:8000/api/x"
+    out = bridge.sanitize_text(u_local) or ""
+    assert host not in out.lower() and "[redacted_host]" in out and ":8000/api/x" in out
+    # 内嵌在文本中的含本机名 URL 同样净化主机名
+    out2 = bridge.sanitize_text(f"访问 http://{host.upper()}:8000/api/x 获取") or ""
+    assert host not in out2.lower()
+    # 公网 URL 原样保留
+    assert bridge.sanitize_text("详见 https://example.com/a/b 结束") == "详见 https://example.com/a/b 结束"
+
+
+def test_r3_p3_2_surrogate_non_display_fields_mutation_sensitive(env: _Env):
+    # meta.trade_date 前 10 位合法但尾部带 \ud800 且不作展示/输出 → 唯一由 load_bounded_json 字符串扫描拦截
+    doc = _funnel_doc()
+    doc["meta"]["trade_date"] = "2026-12-31\ud800"
+    raw = json.dumps(doc, ensure_ascii=True).encode("ascii")
+    assert b"\\ud800" in raw
+    (env.root / f"daily_funnel_{TODAY.replace('-', '')}.json").write_bytes(raw)
+    c = env.client()
+    r = c.get("/api/local-briefing/daily", params={"date": TODAY})
+    assert r.status_code == 200
+    b = r.json()
+    assert b["status"] == "unavailable" and b["reason_code"] == "schema_invalid", b
+
+    # redlist_version 带孤立代理项 → 200 redlist_unavailable
+    snap_raw = json.dumps({
+        "as_of": TODAY, "redlist_version": "v1\ud800", "source_snapshot_hash": HASH_A,
+        "symbols": ["600519"], "decision_cutoff": f"{TODAY}T15:00:00+08:00",
+        "query_snapshot_id": "qs_r3_test", "data_status": "ok",
+    }, ensure_ascii=True).encode("ascii")
+    (env.root / f"redlist_{TODAY.replace('-', '')}.json").write_bytes(snap_raw)
+    rr = c.get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "600519"})
+    assert rr.status_code == 200 and rr.json()["redlist_status"] == "redlist_unavailable"
