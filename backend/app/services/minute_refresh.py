@@ -85,7 +85,7 @@ _CATCHUP_RETRY_INTERVAL_S = 60.0
 # 首根晚于该时刻且未经全日定向核实 → 可能存在开盘以来前段缺口。
 _LEADING_FIRST_BAR_LATEST_HM = (9, 34)
 
-# 逐只覆盖确认与定向补拉口径参考 (纯 MIT 目录, 未读取/引用任何 tivelo-* 或 PolyForm 代码):
+# 逐只覆盖确认与定向补拉口径参考 (纯 MIT 目录, 未读取/引用上游非 MIT 目录或任何非 MIT 代码):
 # MIT License, Copyright (c) 2026 tick-stock-panel contributors
 # 来源: shy3130/tick-stock-panel v0.5.5 (commit 62dd454cf23f0ca7fbff6c6b45d5a7912092af70)
 # 参考文件:

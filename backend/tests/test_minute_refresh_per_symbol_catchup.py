@@ -3,7 +3,7 @@
 许可与来源声明 (纯 MIT):
 - MIT License, Copyright (c) 2026 tick-stock-panel contributors
 - 参考来源: shy3130/tick-stock-panel v0.5.5 (commit 62dd454cf23f0ca7fbff6c6b45d5a7912092af70)
-- 参考文件路径 (仅纯 MIT backend/ 下这三个文件, 未读取任何 packages/tivelo-* 或 PolyForm 代码):
+- 参考文件路径 (仅纯 MIT backend/ 下这三个文件, 未读取上游非 MIT 目录代码):
   - backend/app/services/minute_refresh.py
   - backend/tests/test_custom_minute_increment.py
   - backend/tests/test_custom_minute_increment_coverage.py
