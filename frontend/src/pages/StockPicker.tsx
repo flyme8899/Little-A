@@ -16,6 +16,7 @@ import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { useV9FlowFlag } from '@/lib/v9FlowFlag'
 import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { StockPickerV9FlowPanel } from '@/components/v9flow/StockPickerV9FlowPanel'
+import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import { QK } from '@/lib/queryKeys'
 import { validationBadgeClass, validationLabel, validationNote, validationTextClass, type ValidationStatus } from '@/lib/strategyValidation'
 
@@ -198,6 +199,25 @@ export function StockPicker() {
   const [preview, setPreview] = useState<string | null>(null)
   const uiV9LocalStore = useContext(UiV9LocalStoreContext)
   const { enabled: v9FlowOwnEnabled } = useV9FlowFlag(uiV9LocalStore)
+  const decisionDrawer = useDecisionDrawer()
+  const decisionDrawerEnabled = decisionDrawer.enabled
+
+  const openRowDecisionDrawer = (row: PickerRow, triggerEl: HTMLButtonElement) => {
+    if (!decisionDrawerEnabled) return
+    decisionDrawer.openDrawer({
+      symbol: row.symbol,
+      name: row.name || null,
+      asOf: summary?.as_of ?? null,
+      decisionCutoff: null,
+      sourceSnapshotHash: snapshot?.signature ?? null,
+      barDataHash: null,
+      adjustment: 'none',
+      shareAsofMode: 'display_compat',
+      interval: 'day',
+      evidenceRefs: [],
+      sourceLabel: '选股器快照',
+    }, triggerEl)
+  }
   const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
 
   const groups = sources.data?.groups
@@ -605,6 +625,17 @@ export function StockPicker() {
                       </td>
                       <td className="px-3 py-2">
                         <button type="button" className="font-mono text-accent" onClick={() => setPreview(row.symbol)}>{row.symbol}</button>
+                        {decisionDrawerEnabled && (
+                          <button
+                            type="button"
+                            className="ml-2 rounded border border-border px-1.5 py-0.5 text-[11px] text-accent"
+                            data-testid={`ux2-open-drawer-${row.symbol}`}
+                            aria-label={`打开 ${row.symbol} 决策抽屉`}
+                            onClick={e => openRowDecisionDrawer(row, e.currentTarget)}
+                          >
+                            决策
+                          </button>
+                        )}
                       </td>
                       <td className="px-3 py-2">{row.name || '—'}</td>
                       <td className="px-3 py-2">{row.industry || '—'}</td>
@@ -650,6 +681,17 @@ export function StockPicker() {
                         <span className="font-mono text-sm text-accent">{row.symbol}</span>
                         <span className="ml-2 text-sm text-foreground">{row.name}</span>
                       </button>
+                      {decisionDrawerEnabled && (
+                        <button
+                          type="button"
+                          className="ml-2 rounded border border-border px-1.5 py-0.5 text-[11px] text-accent"
+                          data-testid={`ux2-open-drawer-mobile-${row.symbol}`}
+                          aria-label={`打开 ${row.symbol} 决策抽屉（卡片）`}
+                          onClick={e => openRowDecisionDrawer(row, e.currentTarget)}
+                        >
+                          决策
+                        </button>
+                      )}
                       <p className="mt-1 text-[11px] text-muted">{row.industry || '—'} · 得分 {row.score ?? '—'} · {row.change === 'new' ? '新进' : '保留'}</p>
                       <div className="mt-1 flex flex-wrap gap-0.5">
                         {row.strategies.map(item => (

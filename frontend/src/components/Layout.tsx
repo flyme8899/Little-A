@@ -86,6 +86,8 @@ import { UxMobileBottomNav } from '@/components/layout/UxMobileBottomNav'
 import { UxCommandPaletteHost } from '@/components/layout/UxCommandPalette'
 import { OverlayRootProvider, useOverlayRoot } from '@/components/ux/OverlayRootProvider'
 import { LaTopStatusBar } from '@/components/ux/LaTopStatusBar'
+import { useUxDecisionDrawerFlag } from '@/lib/uxDecisionDrawerFlag'
+import { DecisionDrawerProvider } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import '@/styles/laDesignTokens.css'
 import './layout/ux0Preview.css'
 import { useIsDesktop } from '@/lib/useMediaQuery'
@@ -482,6 +484,7 @@ export function Layout() {
   const { enabled: uiV9Enabled, exitToClassic: exitV9ToClassic } = useUiV9WorkspaceNavFlag(uiV9LocalStore)
   const { enabled: masterUxEnabled, disableUxPreview: disableMasterUx } = useUxMasterPreviewFlag(uiV9LocalStore)
   const ux1bTheme = useUx1bThemeFlag(uiV9LocalStore)
+  const uxDecisionDrawerFlag = useUxDecisionDrawerFlag(uiV9LocalStore)
   const s1DerivedEnabled = useUxDerivedSubFlagEnabled('s1Nav', uiV9Enabled, uiV9LocalStore)
   const etfNavFlag = useEtfCenterFlag(uiV9LocalStore)
   const etfDerivedEnabled = useUxDerivedSubFlagEnabled('etfCenter', etfNavFlag.enabled, uiV9LocalStore)
@@ -1294,15 +1297,17 @@ export function Layout() {
             连接已恢复 · 正在同步最新行情
           </div>
         )}
-        <Suspense
-          fallback={
-            <div className="flex items-center justify-center py-24">
-              <Loader2 className="h-5 w-5 animate-spin text-muted" />
-            </div>
-          }
-        >
-          <Outlet />
-        </Suspense>
+        <DecisionDrawerProvider enabled={uxDecisionDrawerFlag.enabled}>
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-24">
+                <Loader2 className="h-5 w-5 animate-spin text-muted" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
+        </DecisionDrawerProvider>
       </motion.main>
       <ToastContainer />
       <AlertToastContainer />
