@@ -27,7 +27,11 @@ import { useV9FlowFlag } from '@/lib/v9FlowFlag'
 import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
 import { MonitorV9FlowPanel } from '@/components/v9flow/MonitorV9FlowPanel'
 import { SignalEvidenceCard } from '@/components/evidence/SignalEvidenceCard'
-import { buildEvidenceDrawerSearch, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
+import { buildEvidenceDrawerSearch, parseEvidenceDrawerParams, stripEvidenceDrawerParams, type EvidenceDrawerTarget } from '@/lib/evidenceLinks'
+import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
+import type { DecisionDrawerOpenInput } from '@/components/ux/decisionDrawer/contract'
+import { todayCstDate } from '@/components/ux/decisionDrawer/contract'
+import { buildMonitorEntryEvidenceRefs, entryAsOfFromEpochMs, entryTextOrNull, normalizeAshareSymbolCode } from '@/components/ux/decisionDrawer/entryAdapters'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -593,6 +597,50 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
   const location = useLocation()
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [evidenceCardRowKey, setEvidenceCardRowKey] = useState<string | null>(null)
+  const { enabled: decisionDrawerEnabled, openDrawer: openDecisionDrawer } = useDecisionDrawer()
+  const evidenceDrawerOpen = evidenceCardEnabled && parseEvidenceDrawerParams(location.search) !== null
+  const [pendingDecision, setPendingDecision] = useState<{ input: DecisionDrawerOpenInput; el: HTMLButtonElement } | null>(null)
+
+  useEffect(() => {
+    if (!decisionDrawerEnabled) {
+      if (pendingDecision !== null) setPendingDecision(null)
+      return
+    }
+    if (evidenceDrawerOpen || !pendingDecision) return
+    const p = pendingDecision
+    setPendingDecision(null)
+    openDecisionDrawer(p.input, p.el)
+  }, [decisionDrawerEnabled, evidenceDrawerOpen, pendingDecision, openDecisionDrawer])
+
+  const handleOpenDecisionDrawer = (ev: AlertEvent, el: HTMLButtonElement) => {
+    if (!decisionDrawerEnabled || ev.source === 'sector') return
+    const symbol = normalizeAshareSymbolCode(ev.symbol)
+    if (!symbol) return
+    const asOf = entryAsOfFromEpochMs(ev.ts)
+    const input: DecisionDrawerOpenInput = {
+      symbol,
+      name: entryTextOrNull(ev.name),
+      asOf,
+      decisionCutoff: null,
+      sourceSnapshotHash: null,
+      barDataHash: null,
+      adjustment: 'none',
+      shareAsofMode: 'display_compat',
+      evidenceRefs: buildMonitorEntryEvidenceRefs(ev, symbol, ev.rule_name ?? ev.message),
+      sourceLabel: '盯盘监控',
+      isHistoricalView: asOf !== null && asOf !== todayCstDate(),
+    }
+    if (evidenceDrawerOpen) {
+      // 先关闭既有证据抽屉（等其卸载清理焦点/overflow 后再开决策抽屉，绝不双开）
+      setPendingDecision({ input, el })
+      navigate(
+        { pathname: location.pathname, search: stripEvidenceDrawerParams(location.search), hash: location.hash },
+        { replace: true },
+      )
+      return
+    }
+    openDecisionDrawer(input, el)
+  }
   // flag 关闭时清掉已展开行: 再次开启不自动复活旧卡, 也不产生自动请求。
   useEffect(() => {
     if (!evidenceCardEnabled) setEvidenceCardRowKey(null)
@@ -673,6 +721,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
             const sev = SEVERITY_CONFIG[ev.severity ?? 'info'] ?? SEVERITY_CONFIG.info
             const SevIcon = sev.icon
             const isNew = ev.ts > enterTs
+            const decisionSymbol = decisionDrawerEnabled && ev.source !== 'sector' ? normalizeAshareSymbolCode(ev.symbol) : null
             return (
               <motion.div
                 key={alertRowKey(ev)}
@@ -933,6 +982,18 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
                   <span className="text-[10px] text-muted/60 font-mono">
                     {new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                   </span>
+                  {decisionSymbol && (
+                    <button
+                      type="button"
+                      data-testid={`ux2-monitor-drawer-${alertRowKey(ev)}`}
+                      aria-label={`打开 ${ev.symbol} 决策抽屉`}
+                      title="打开个股决策抽屉"
+                      onClick={e => handleOpenDecisionDrawer(ev, e.currentTarget)}
+                      className="rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent hover:bg-accent/20 cursor-pointer"
+                    >
+                      决策
+                    </button>
+                  )}
                   {isAlertConfirming(confirmId, ev) ? (
                     // 确认态: 红色实心按钮 (原删除图标位置), 再点确认删除
                     <button
