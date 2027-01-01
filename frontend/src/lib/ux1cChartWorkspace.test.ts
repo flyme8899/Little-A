@@ -1,0 +1,278 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/lib/api/core'
+import {
+  UX1C_INTERVAL_CAPABILITY_ALLOWLIST,
+  UX1C_SHORTCUT_INTERVAL_KEYS,
+  UX1C_WORKSPACE_INTERVALS,
+  assertUx1cRowContextMatches,
+  classifyUx1cEventAnchor,
+  classifyUx1cFetchError,
+  classifyUx1cMinuteResponse,
+  classifyUx1cRollupResponse,
+  canCommitUx1cOverlayResponse,
+  filterUx1cWatchPlans,
+  isolateUx1cDualHash,
+  isUx1cMinuteRequestPermitted,
+  readUx1cWorkspaceUrlParam,
+  resolveUx1cChartWorkspaceEnabled,
+  shouldHandleUx1cShortcut,
+  stripUx1cWorkspaceParams,
+  ux1cIntervalCapability,
+  ux1cSupportedEndpoint,
+} from './ux1cChartWorkspace'
+import { UX1C_UNAVAILABLE_REASON_MESSAGES_ZH } from './ux1cChartWorkspace'
+
+beforeEach(() => {
+  window.sessionStorage.clear()
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  window.sessionStorage.clear()
+})
+
+describe('UX-1C 显式 URL 参数（显式 0 永久优先）', () => {
+  it('chart_workspace=1 / tf-ui-v9-chart-workspace=1 各自生效', () => {
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=1')).toBe(true)
+    expect(readUx1cWorkspaceUrlParam('?tf-ui-v9-chart-workspace=1')).toBe(true)
+  })
+
+  it('任一参数显式 0 永久优先：压过另一个 1、压过存储偏好', () => {
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=1&tf-ui-v9-chart-workspace=0')).toBe(false)
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=0&tf-ui-v9-chart-workspace=1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_workspace=0', '1', '1')).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('?tf-ui-v9-chart-workspace=0&chart_workspace=1', '1', '1')).toBe(false)
+  })
+
+  it('非法值（true/yes/2/空串/乱码）忽略并回落下一优先级', () => {
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=true')).toBeNull()
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=yes')).toBeNull()
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=2')).toBeNull()
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=')).toBeNull()
+    expect(readUx1cWorkspaceUrlParam('?chart_workspace=%E4%B9%B1%E7%A0%81')).toBeNull()
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_workspace=true', '1', null)).toBe(true)
+    expect(resolveUx1cChartWorkspaceEnabled('?chart_workspace=2', null, '1')).toBe(true)
+  })
+
+  it('?ux_preview=1 与 tf-ux-1b-theme 与图表工作区完全独立，不得隐式打开', () => {
+    expect(resolveUx1cChartWorkspaceEnabled('?ux_preview=1', null, null)).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('', '1', null)).toBe(true)
+    // ux_preview 开启但未显式设置图表工作区时，仅由既有存储偏好决定
+    expect(resolveUx1cChartWorkspaceEnabled('?ux_preview=1&foo=bar', null, null)).toBe(false)
+  })
+
+  it('优先级回落链：显式 > session 预览 > localStorage 偏好 > 默认 false', () => {
+    expect(resolveUx1cChartWorkspaceEnabled('', null, null)).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('', '1', null)).toBe(true)
+    expect(resolveUx1cChartWorkspaceEnabled('', '0', null)).toBe(false)
+    expect(resolveUx1cChartWorkspaceEnabled('', null, '1')).toBe(true)
+    expect(resolveUx1cChartWorkspaceEnabled('', null, '0')).toBe(false)
+  })
+
+  it('stripUx1cWorkspaceParams 只剥离两个显式参数，保留其余 query 与 hash', () => {
+    expect(stripUx1cWorkspaceParams('?chart_workspace=1&foo=bar')).toBe('?foo=bar')
+    expect(stripUx1cWorkspaceParams('?tf-ui-v9-chart-workspace=0&chart_workspace=1&a=1')).toBe('?a=1')
+    expect(stripUx1cWorkspaceParams('?chart_workspace=0')).toBe('')
+  })
+})
+
+describe('静态周期 capability allowlist（0 发 HTTP 的未支持周期）', () => {
+  it('7 个周期与快捷键 1–7 一一对应', () => {
+    expect(UX1C_WORKSPACE_INTERVALS).toEqual(['1m', '5m', '15m', '60m', 'day', 'week', 'month'])
+    expect(UX1C_SHORTCUT_INTERVAL_KEYS).toEqual({
+      '1': '1m', '2': '5m', '3': '15m', '4': '60m', '5': 'day', '6': 'week', '7': 'month',
+    })
+  })
+
+  it('仅 main@f678a514 后端真实存在契约的周期放行：day/1m/week/month', () => {
+    expect(ux1cIntervalCapability('day')).toEqual({ supported: true, endpoint: 'daily' })
+    expect(ux1cIntervalCapability('1m')).toEqual({ supported: true, endpoint: 'minute' })
+    expect(ux1cIntervalCapability('week')).toEqual({ supported: true, endpoint: 'rollup' })
+    expect(ux1cIntervalCapability('month')).toEqual({ supported: true, endpoint: 'rollup' })
+    expect(ux1cSupportedEndpoint('day')).toBe('daily')
+    expect(ux1cSupportedEndpoint('1m')).toBe('minute')
+    expect(ux1cSupportedEndpoint('week')).toBe('rollup')
+    expect(ux1cSupportedEndpoint('month')).toBe('rollup')
+  })
+
+  it('5m/15m/60m 无后端聚合端点契约：本地 unavailable + unsupported_interval，禁止发请求', () => {
+    for (const interval of ['5m', '15m', '60m'] as const) {
+      const cap = UX1C_INTERVAL_CAPABILITY_ALLOWLIST[interval]
+      expect(cap.supported).toBe(false)
+      if (!cap.supported) expect(cap.reason).toBe('unsupported_interval')
+      expect(ux1cSupportedEndpoint(interval)).toBeNull()
+    }
+  })
+})
+
+describe('显式中文原因枚举（unavailable / stale / 空数据 三态严格互斥）', () => {
+  it('HTTP 403 → forbidden；422 → invalid_params；其余 → fetch_failed；中止 → aborted', () => {
+    expect(classifyUx1cFetchError(new ApiError('无权限', 403))).toMatchObject({ kind: 'unavailable', reason: 'forbidden' })
+    expect(classifyUx1cFetchError(new ApiError('参数非法', 422))).toMatchObject({ kind: 'unavailable', reason: 'invalid_params' })
+    expect(classifyUx1cFetchError(new ApiError('服务器错误', 500))).toMatchObject({ kind: 'unavailable', reason: 'fetch_failed' })
+    const abortError = new Error('aborted')
+    abortError.name = 'AbortError'
+    expect(classifyUx1cFetchError(abortError)).toMatchObject({ kind: 'aborted' })
+    expect(classifyUx1cFetchError(new Error('boom'))).toMatchObject({ kind: 'unavailable', reason: 'fetch_failed' })
+  })
+
+  it('分钟响应：空集 → empty（绝不替代 unavailable）；返回日期早于请求日期 → stale', () => {
+    expect(classifyUx1cMinuteResponse({ rows: [], date: '2026-12-31' }, '2026-12-31')).toMatchObject({ kind: 'empty', reason: 'empty_bars' })
+    expect(classifyUx1cMinuteResponse({ rows: [{ open: 1 }], date: '2026-12-30' }, '2026-12-31')).toMatchObject({ kind: 'stale' })
+    expect(classifyUx1cMinuteResponse({ rows: [{ open: 1 }], date: '2026-12-31' }, '2026-12-31')).toMatchObject({ kind: 'ready' })
+    expect(classifyUx1cMinuteResponse({ rows: [{ open: 1 }], date: null }, null)).toMatchObject({ kind: 'ready' })
+  })
+
+  it('rollup 响应：空集 → empty；有桶 → ready（临时桶由 has_provisional_bar 独立角标表达）', () => {
+    expect(classifyUx1cRollupResponse({ bars: [] })).toMatchObject({ kind: 'empty', reason: 'empty_bars' })
+    expect(classifyUx1cRollupResponse({ bars: [{ period_start: '2026-12-29' }] })).toMatchObject({ kind: 'ready' })
+  })
+
+  it('三态原因文案全中文且互不替代（0 英文 unknown）', () => {
+    for (const message of Object.values(UX1C_UNAVAILABLE_REASON_MESSAGES_ZH)) {
+      expect(message).not.toMatch(/unknown/i)
+      expect(message.length).toBeGreaterThan(8)
+    }
+  })
+})
+
+describe('分钟前置判定（分钟端点不接受 adjustment / as_of 查询参数）', () => {
+  it('adjustment=none 允许发请求；forward → 本地 unavailable 0 发 HTTP，绝不静默降级', () => {
+    expect(isUx1cMinuteRequestPermitted('none', null)).toEqual({ permitted: true, reason: null })
+    const result = isUx1cMinuteRequestPermitted('forward', null)
+    expect(result.permitted).toBe(false)
+    expect(result.reason).toBe('minute_adjustment_unsupported')
+  })
+})
+
+describe('双哈希隔离（缺失严格 null，禁空串禁互填）', () => {
+  it('缺失/空串/空白一律严格 null；合法值各自保留', () => {
+    expect(isolateUx1cDualHash({})).toEqual({ source_snapshot_hash: null, bar_data_hash: null })
+    expect(isolateUx1cDualHash({ source_snapshot_hash: '', bar_data_hash: '  ' })).toEqual({ source_snapshot_hash: null, bar_data_hash: null })
+    expect(isolateUx1cDualHash({ source_snapshot_hash: 'abc', bar_data_hash: 'def' })).toEqual({ source_snapshot_hash: 'abc', bar_data_hash: 'def' })
+  })
+
+  it('rollup 场景：仅 bar_data_hash 透出，source_snapshot_hash 恒 null，bar_data_hash 绝不冒充快照哈希', () => {
+    const isolated = isolateUx1cDualHash({ source_snapshot_hash: null, bar_data_hash: 'barchash64' })
+    expect(isolated.source_snapshot_hash).toBeNull()
+    expect(isolated.bar_data_hash).toBe('barchash64')
+  })
+})
+
+describe('观察计划位资格过滤（排除 archived/superseded/strict_pit/跨 as_of 错配）', () => {
+  const basePlan = { plan_id: 'p1', symbol: '600000.SH', price: 10.5, as_of: null, share_asof_mode: null, status: 'active' }
+
+  it('当日交互模式：排除 archived / superseded / strict_pit / 绑定历史日期的计划', () => {
+    const result = filterUx1cWatchPlans([
+      basePlan,
+      { ...basePlan, plan_id: 'p2', status: 'archived' },
+      { ...basePlan, plan_id: 'p3', status: 'superseded' },
+      { ...basePlan, plan_id: 'p4', share_asof_mode: 'strict_pit' },
+      { ...basePlan, plan_id: 'p5', as_of: '2026-12-30' },
+      { ...basePlan, plan_id: 'p6', symbol: '000001.SZ' },
+      { ...basePlan, plan_id: 'p7', price: Number.NaN },
+      { plan_id: '', symbol: '600000.SH', price: 1 },
+    ], { symbol: '600000.SH', viewAsOf: null })
+    expect(result.eligible.map(p => p.plan_id)).toEqual(['p1'])
+    const reasons = Object.fromEntries(result.excluded.map(e => [e.plan_id, e.reason]))
+    expect(reasons['p2']).toBe('archived')
+    expect(reasons['p3']).toBe('superseded')
+    expect(reasons['p4']).toBe('strict_pit')
+    expect(reasons['p5']).toBe('as_of_mismatch')
+    expect(reasons['p6']).toBe('symbol_mismatch')
+    expect(reasons['p7']).toBe('invalid_price')
+  })
+
+  it('历史只读视图：跨日合格计划进入 staleInHistoryView（展示必须带跨日过期提示），不冒充当日计划', () => {
+    const result = filterUx1cWatchPlans([
+      basePlan,
+      { ...basePlan, plan_id: 'p2', as_of: '2026-12-31' },
+    ], { symbol: '600000.SH', viewAsOf: '2026-12-31' })
+    expect(result.eligible.map(p => p.plan_id)).toEqual(['p1', 'p2'])
+    expect(result.staleInHistoryView).toEqual([])
+    const crossDay = filterUx1cWatchPlans([{ ...basePlan, plan_id: 'p3', as_of: '2026-12-30' }], { symbol: '600000.SH', viewAsOf: '2026-12-31' })
+    expect(crossDay.eligible).toEqual([])
+    expect(crossDay.staleInHistoryView.map(p => p.plan_id)).toEqual(['p3'])
+  })
+})
+
+describe('事件证据锚点（B-02 6 元组门禁 + 跨日 stale）', () => {
+  const validAnchor = {
+    symbol: '600000.SH',
+    bar_time: '2026-12-31 14:55:00',
+    adjustment: 'none',
+    as_of: '2026-12-31',
+    source_snapshot_hash: 'a'.repeat(64),
+    rule_version: 'rule_v1',
+  }
+
+  it('6 元组齐全合法 → ready 且坐标可用', () => {
+    expect(classifyUx1cEventAnchor(validAnchor, { viewAsOf: '2026-12-31' })).toMatchObject({ status: 'ready' })
+    expect(classifyUx1cEventAnchor(validAnchor, { viewAsOf: null })).toMatchObject({ status: 'ready' })
+  })
+
+  it('缺 source_snapshot_hash / 拿 bar_data_hash 冒充 → unavailable，绝不猜坐标', () => {
+    const missing = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null }, { viewAsOf: '2026-12-31' })
+    expect(missing.status).toBe('unavailable')
+    expect(missing.target).toBeNull()
+    const impostor = classifyUx1cEventAnchor({ ...validAnchor, source_snapshot_hash: null, bar_data_hash: 'b'.repeat(64) }, { viewAsOf: '2026-12-31' })
+    expect(impostor.status).toBe('unavailable')
+    if (impostor.status === 'unavailable') expect(impostor.reason_code).toBe('bar_data_hash_not_accepted')
+  })
+
+  it('6 元组合法但 as_of 与视图跨日不一致 → stale 过期提示（不猜坐标）', () => {
+    const stale = classifyUx1cEventAnchor(validAnchor, { viewAsOf: '2026-12-30' })
+    expect(stale.status).toBe('stale')
+    expect(stale.target).toBeNull()
+  })
+})
+
+describe('受控快捷键防抢焦点红线', () => {
+  const baseEvent = { defaultPrevented: false, ctrlKey: false, metaKey: false, altKey: false, target: null }
+
+  it('输入类焦点（input/textarea/select/contenteditable）静默跳过', () => {
+    const mkTarget = (tag: string, contentEditable = false) => ({ tagName: tag, isContentEditable: contentEditable })
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, target: mkTarget('INPUT') }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, target: mkTarget('TEXTAREA') }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, target: mkTarget('SELECT') }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, target: mkTarget('DIV', true) }, false)).toBe(false)
+  })
+
+  it('defaultPrevented / Ctrl|Meta|Alt / 高层浮层打开 一律静默跳过', () => {
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, defaultPrevented: true }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, ctrlKey: true }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, metaKey: true }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, altKey: true }, false)).toBe(false)
+    expect(shouldHandleUx1cShortcut(baseEvent, true)).toBe(false)
+  })
+
+  it('正常按键（无焦点冲突、无修饰、无浮层）放行', () => {
+    expect(shouldHandleUx1cShortcut({ ...baseEvent, target: { tagName: 'BUTTON' } }, false)).toBe(true)
+    expect(shouldHandleUx1cShortcut(baseEvent, false)).toBe(true)
+  })
+})
+
+describe('切票唯一行上下文（重复 symbol 防串票）', () => {
+  it('rowIndex 或 symbol 任一不一致即拒绝提交', () => {
+    expect(assertUx1cRowContextMatches({ rowIndex: 3, symbol: '600000.SH' }, { rowIndex: 3, symbol: '600000.SH' })).toBe(true)
+    expect(assertUx1cRowContextMatches({ rowIndex: 3, symbol: '600000.SH' }, { rowIndex: 4, symbol: '600000.SH' })).toBe(false)
+    expect(assertUx1cRowContextMatches({ rowIndex: 3, symbol: '600000.SH' }, { rowIndex: 3, symbol: '000001.SZ' })).toBe(false)
+  })
+})
+
+describe('叠加层响应提交守卫（三重门，变异自证锁定）', () => {
+  const base = { aborted: false, isCurrentSeq: true, rowMatches: true }
+  it('全部通过才提交', () => {
+    expect(canCommitUx1cOverlayResponse(base)).toBe(true)
+  })
+  it('已中止响应物理丢弃', () => {
+    expect(canCommitUx1cOverlayResponse({ ...base, aborted: true })).toBe(false)
+  })
+  it('非当前 seq（晚到响应）物理丢弃，绝不改写可见状态', () => {
+    expect(canCommitUx1cOverlayResponse({ ...base, isCurrentSeq: false })).toBe(false)
+  })
+  it('行上下文不匹配（重复 symbol 串票）物理丢弃', () => {
+    expect(canCommitUx1cOverlayResponse({ ...base, rowMatches: false })).toBe(false)
+  })
+})
