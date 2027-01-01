@@ -9,6 +9,29 @@ import {
 } from './contract'
 import type { ActiveDrawerSession, LoadedDrawerState } from './DecisionDrawerContext'
 import type { WatchPlan } from '@/lib/api/v9Flow'
+import type { MarketStateEnvelope } from '@/lib/marketStateEnvelope'
+
+/** 交互模式可选计划：排除归档/替代等非活跃态、strict_pit 以及与当前 as_of / adjustment 冲突的计划。 */
+function isPlanSelectableForContext(p: WatchPlan, envelope: MarketStateEnvelope): boolean {
+  if (p.status === 'archived' || p.status === 'superseded') return false
+  if (p.status !== 'draft' && p.status !== 'confirmed' && p.status !== 'active') return false
+  if (p.share_asof_mode === 'strict_pit') return false
+  if (p.share_asof_mode !== null && p.share_asof_mode !== envelope.share_asof_mode) return false
+  if (p.source_as_of !== null && envelope.as_of !== null && p.source_as_of !== envelope.as_of) return false
+  const frozenAdj = p.frozen_context ? (p.frozen_context as Record<string, unknown>).adjustment : undefined
+  const rawAdj = frozenAdj ?? (p as unknown as { adjustment?: unknown }).adjustment
+  if (typeof rawAdj === 'string' && rawAdj.trim().length > 0 && rawAdj !== envelope.adjustment) return false
+  return true
+}
+
+function planStatusLabels(p: WatchPlan): string[] {
+  const tags: string[] = []
+  if (p.status === 'archived') tags.push('已归档')
+  else if (p.status === 'superseded') tags.push('已替代')
+  else tags.push('非归档参考')
+  if (p.share_asof_mode === 'strict_pit') tags.push('严格时点')
+  return tags
+}
 
 interface DecisionStepsFlowProps {
   readonly session: ActiveDrawerSession
@@ -76,7 +99,7 @@ export function DecisionStepsFlow({
   onLiveMessage,
 }: DecisionStepsFlowProps) {
   const { envelope } = session.built
-  const readOnly = isReadOnlyDrawerMode(envelope, session.input.isHistoricalView, now)
+  const readOnly = isReadOnlyDrawerMode(envelope, session.input.isHistoricalView, now, session.input.snapshotStale)
   const [selectedPlanKey, setSelectedPlanKey] = useState<string>('')
   const [step1Confirmed, setStep1Confirmed] = useState(false)
   const [showPlanReference, setShowPlanReference] = useState(false)
@@ -92,12 +115,17 @@ export function DecisionStepsFlow({
     },
     [loaded, envelope.symbol],
   )
+  const activeSymbolPlans = useMemo(
+    () => symbolPlans.filter(p => isPlanSelectableForContext(p, envelope)),
+    [symbolPlans, envelope],
+  )
+  const filteredPlanCount = symbolPlans.length - activeSymbolPlans.length
   const planServiceAvailable = loaded.status === 'ready' && loaded.data !== null && loaded.data.planServiceAvailable
 
   const selectedPlan = useMemo<WatchPlan | null>(() => {
     if (!selectedPlanKey) return null
-    return symbolPlans.find(p => `${p.plan_id}::${p.plan_version}` === selectedPlanKey) ?? null
-  }, [selectedPlanKey, symbolPlans])
+    return activeSymbolPlans.find(p => `${p.plan_id}::${p.plan_version}` === selectedPlanKey) ?? null
+  }, [selectedPlanKey, activeSymbolPlans])
 
   const draftDims = useMemo<DraftSevenDims>(() => ({
     symbol: envelope.symbol,
@@ -130,6 +158,27 @@ export function DecisionStepsFlow({
     }
     wasConfirmOpenRef.current = confirmOpen
   }, [confirmOpen])
+
+  // 若可用活跃计划集合变化导致已选 key 失效，立即清空选择避免旧 key 残留。
+  useEffect(() => {
+    if (selectedPlanKey && !activeSymbolPlans.some(p => `${p.plan_id}::${p.plan_version}` === selectedPlanKey)) {
+      setSelectedPlanKey('')
+      setStep1Confirmed(false)
+    }
+  }, [selectedPlanKey, activeSymbolPlans])
+
+  // 实时重检红榜与只读门：开窗后红榜转过期/不可用或上下文进入只读时立即关窗并清除确认状态。
+  useEffect(() => {
+    if (!redlistGate.executable || readOnly) {
+      if (confirmOpen) setConfirmOpen(false)
+      setStep3Acknowledged(false)
+    }
+  }, [redlistGate.executable, readOnly, confirmOpen, setConfirmOpen])
+
+  // 七维上下文切换即重置步 3 确认痕迹。
+  useEffect(() => {
+    setStep3Acknowledged(false)
+  }, [draftDimsKey])
 
   if (readOnly) {
     const adjustmentLabel = envelope.adjustment === 'forward' ? '前复权（forward）' : '不复权（none）'
@@ -164,7 +213,13 @@ export function DecisionStepsFlow({
           </div>
           <div className="la-drawer-meta-item" data-testid="ro-meta-readonly-reason">
             <dt>只读原因</dt>
-            <dd>{envelope.share_asof_mode === 'strict_pit' ? '严格时点（strict_pit）口径仅允许只读核对，禁止带入当前执行' : '历史日期或历史复盘视图不可写入当前执行上下文，全部仅只读'}</dd>
+            <dd>
+              {session.input.snapshotStale === true
+                ? '入口选股快照已失效或已过期（筛选条件已变更 stale），结果失效不可执行，全部仅只读'
+                : envelope.share_asof_mode === 'strict_pit'
+                  ? '严格时点（strict_pit）口径仅允许只读核对，禁止带入当前执行'
+                  : '历史日期或历史复盘视图不可写入当前执行上下文，全部仅只读'}
+            </dd>
           </div>
         </dl>
         <button
@@ -180,9 +235,16 @@ export function DecisionStepsFlow({
         </button>
         {showPlanReference && (
           <div role="status" data-testid="plan-reference-result" className="la-drawer-hint">
-            {symbolPlans.length > 0
-              ? `只读计划参考：${symbolPlans.map(p => `${p.plan_id}（v${p.plan_version}）`).join('、')}；未执行任何写入`
-              : '暂无可展示的计划参考记录；未执行任何写入'}
+            {symbolPlans.length > 0 ? (
+              <ul className="la-drawer-fact-list">
+                {symbolPlans.map(p => (
+                  <li key={`${p.plan_id}::${p.plan_version}`} data-plan-id={p.plan_id}>
+                    只读计划参考：{p.plan_id}（v{p.plan_version}）［{planStatusLabels(p).join('、')}］
+                  </li>
+                ))}
+              </ul>
+            ) : '暂无可展示的计划参考记录'}
+            <div>以上仅为只读计划参考展示，未执行任何写入</div>
           </div>
         )}
       </section>
@@ -222,16 +284,21 @@ export function DecisionStepsFlow({
                 }}
               >
                 <option value="">不指定计划（plan_id=null）</option>
-                {symbolPlans.map(p => (
+                {activeSymbolPlans.map(p => (
                   <option key={`${p.plan_id}::${p.plan_version}`} value={`${p.plan_id}::${p.plan_version}`}>
                     {p.plan_id} · 第 {p.plan_version} 版
                   </option>
                 ))}
               </select>
             </div>
-            {symbolPlans.length === 0 && (
-              <div className="la-drawer-hint">当前标的暂无匹配的观察计划版本，仅可带入标的快照。</div>
+            {activeSymbolPlans.length === 0 && (
+              <div className="la-drawer-hint" role="status" data-testid="step1-no-active-plans">
+                当前标的暂无满足当日与口径匹配的有效活跃观察计划（已排除归档/已替代/严格时点或口径冲突计划），仅可带入标的快照。
+              </div>
             )}
+            <div className="la-drawer-hint" data-testid="filtered-plans-count">
+              已过滤的非活跃或口径不符计划数：{filteredPlanCount} 条
+            </div>
             <button
               type="button"
               className="la-drawer-btn"
@@ -352,7 +419,13 @@ export function DecisionStepsFlow({
                 type="button"
                 className="la-drawer-btn la-drawer-btn--primary"
                 data-testid="step3-confirm-submit"
+                disabled={!redlistGate.executable || readOnly}
                 onClick={() => {
+                  if (!redlistGate.executable || readOnly) {
+                    setConfirmOpen(false)
+                    setStep3Acknowledged(false)
+                    return
+                  }
                   setConfirmOpen(false)
                   setStep3Acknowledged(true)
                   onLiveMessage(`已人工确认核对 ${envelope.symbol} 计划，未执行任何下单`)

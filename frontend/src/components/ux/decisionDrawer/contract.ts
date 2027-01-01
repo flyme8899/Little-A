@@ -21,6 +21,8 @@ export interface RedlistState {
   readonly as_of?: string | null
   readonly source_snapshot_hash?: string | null
   readonly bar_data_hash?: string | null
+  /** 原始 redlist_stale 缺失或非布尔时置 true 供诊断原因输出（已 fail-closed 降级不可用）。 */
+  readonly redlist_stale_invalid?: boolean
 }
 
 export const REDLIST_STATUS_LABELS: Readonly<Record<RedlistStatus, string>> = {
@@ -30,7 +32,30 @@ export const REDLIST_STATUS_LABELS: Readonly<Record<RedlistStatus, string>> = {
 }
 
 function nonEmptyOrNull(v: unknown): string | null {
-  return typeof v === 'string' && v.trim().length > 0 ? v : null
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+const CHECKED_AT_RE = /^(\d{4}-\d{2}-\d{2})(?:T|\s)(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/
+
+/** 核对时间严格校验：ISO8601 带时区或 YYYY-MM-DD HH:MM(:SS)?，日期须通过真实日历回环且时分秒不越界。 */
+export function isValidCheckedAt(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const m = CHECKED_AT_RE.exec(value.trim())
+  if (!m) return false
+  const day = m[1]
+  const hh = Number(m[2])
+  const mm = Number(m[3])
+  const ss = m[4] === undefined ? 0 : Number(m[4])
+  const tz = m[5]
+  const d = new Date(`${day}T00:00:00Z`)
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== day) return false
+  if (hh > 23 || mm > 59 || ss > 59) return false
+  if (tz !== undefined && Number.isNaN(Date.parse(value))) return false
+  return true
 }
 
 /** 未注入任何真实红榜源时的唯一默认态：严格 unavailable + version=null + stale=false（0 补零、0 猜测）。 */
@@ -56,11 +81,14 @@ export function normalizeRedlistState(input: unknown): RedlistState {
   if (status !== 'on_redlist' && status !== 'not_on_redlist' && status !== 'redlist_unavailable') {
     return DEFAULT_UNAVAILABLE_REDLIST
   }
+  const staleValid = hasOwn(raw, 'redlist_stale') && typeof raw.redlist_stale === 'boolean'
   const stale = raw.redlist_stale === true
   const staleReason = nonEmptyOrNull(raw.redlist_stale_reason)
   const querySnapshotId = nonEmptyOrNull(raw.query_snapshot_id)
-  const checkedAt = nonEmptyOrNull(raw.checked_at)
+  const checkedAtValid = isValidCheckedAt(raw.checked_at)
+  const checkedAt = checkedAtValid ? (raw.checked_at as string) : null
   const common = {
+    redlist_stale_invalid: status !== 'redlist_unavailable' && !staleValid,
     redlist_stale: stale,
     redlist_stale_reason: staleReason,
     query_snapshot_id: querySnapshotId,
@@ -73,8 +101,12 @@ export function normalizeRedlistState(input: unknown): RedlistState {
   if (status === 'redlist_unavailable') {
     return Object.freeze({ ...common, redlist_status: 'redlist_unavailable', redlist_version: null })
   }
+  if (!staleValid) {
+    // fail-closed：非 unavailable 状态必须显式携带布尔 redlist_stale，缺失或 'true'/1 绝不当作未过期放行。
+    return Object.freeze({ ...common, redlist_status: 'redlist_unavailable', redlist_version: null })
+  }
   if (status === 'not_on_redlist') {
-    if (querySnapshotId === null || checkedAt === null) {
+    if (querySnapshotId === null || !checkedAtValid) {
       return Object.freeze({ ...common, redlist_status: 'redlist_unavailable', redlist_version: null })
     }
     return Object.freeze({ ...common, redlist_status: 'not_on_redlist', redlist_version: null })
@@ -110,10 +142,28 @@ export function evaluateRedlistGate(raw: unknown, ctx?: RedlistCheckContext): Re
   if (state.redlist_status === 'redlist_unavailable') {
     reasons.push('红榜数据不可用（redlist_unavailable），无有效红榜源或有效查询快照，步骤 3 模拟盘核对不可执行')
   }
+  if (state.redlist_stale_invalid === true) {
+    reasons.push('redlist_stale 字段缺失或非布尔值，已按 fail-closed 阻断步骤 3')
+  }
   if (state.redlist_status === 'not_on_redlist' && (state.query_snapshot_id === null || state.checked_at === null)) {
     reasons.push('不在红榜缺少有效查询快照或核对时间，已降级为不可用')
   }
   // 4 项严格核对：仅当非 unavailable 且传入 ctx 时逐项严格相等，字段缺失或为 null 不等时一律阻断。
+  if (ctx && state.redlist_status !== 'redlist_unavailable' && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const rawObj = raw as Record<string, unknown>
+    for (const key of ['symbol', 'as_of', 'source_snapshot_hash', 'bar_data_hash'] as const) {
+      if (!hasOwn(rawObj, key)) reasons.push(`红榜原始记录缺少核对字段 ${key}，已阻断步骤 3`)
+    }
+    // 哈希原始值严格只能是 null 或非空非纯空白字符串：空串 "" 绝不悄悄归一成 null 去匹配 ctx 的 null。
+    for (const hk of ['source_snapshot_hash', 'bar_data_hash'] as const) {
+      if (hasOwn(rawObj, hk)) {
+        const hv = rawObj[hk]
+        if (hv !== null && !(typeof hv === 'string' && hv.trim().length > 0)) {
+          reasons.push(`红榜原始 ${hk} 值非法（仅允许 null 或非空字符串，严禁空串）`)
+        }
+      }
+    }
+  }
   if (ctx && state.redlist_status !== 'redlist_unavailable') {
     if (state.symbol !== ctx.symbol) {
       reasons.push('核对不一致或缺失：红榜标的 symbol 与当前标的不符或未提供')
@@ -179,6 +229,8 @@ export interface DecisionDrawerOpenInput {
   readonly freshnessRaw?: unknown
   readonly sourceLabel?: string
   readonly isHistoricalView?: boolean
+  /** 入口快照已失效（如选股条件变更触发 stale）时为 true：强制只读降级并显示中文原因。 */
+  readonly snapshotStale?: boolean
   readonly chartNavigationSlot?: ReactNode
 }
 
@@ -232,8 +284,9 @@ export function isReadOnlyDrawerMode(
   envelope: MarketStateEnvelope,
   isHistoricalView?: boolean,
   now: Date = new Date(),
+  snapshotStale?: boolean,
 ): boolean {
-  if (isHistoricalView === true) return true
+  if (isHistoricalView === true || snapshotStale === true) return true
   if (envelope.share_asof_mode === 'strict_pit') return true
   return envelope.as_of === null || envelope.as_of !== todayCstDate(now)
 }

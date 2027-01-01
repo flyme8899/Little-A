@@ -8,6 +8,7 @@ import { OverlayRootProvider } from '../OverlayRootProvider'
 import type { DrawerDataLoader, DrawerLoadedData } from './drawerDataSource'
 import type { DecisionDrawerOpenInput, RedlistState } from './contract'
 import type { WatchPlan } from '@/lib/api/v9Flow'
+import { defaultDrawerDataLoader } from './drawerDataSource'
 
 const FIXED_NOW = new Date('2027-01-01T12:00:00+08:00')
 const TODAY = '2027-01-01'
@@ -208,23 +209,45 @@ describe('UX-2A §四 14 项硬阻断对抗反例（组件集成层）', () => {
     for (let i = 0; i < 9; i += 1) expect(pending[i].signal.aborted).toBe(true)
     expect(pending[9].signal.aborted).toBe(false)
 
-    // 最后一次先返回
+    // 最后一次（新标的 B）先返回：携带 B 专属盘中异动、龙虎榜与观察计划
     await act(async () => {
       pending[9].resolve({
         ...makeReadyData('600009.SH'),
-        plans: [makePlan('last-plan', 9, ['600009.SH'])],
-        marketRisk: { ...makeReadyData('600009.SH').marketRisk, items: [{ symbol: '600009.SH', signals: ['limit_up'] }] },
+        plans: [makePlan('fresh-plan-B-unique', 9, ['600009.SH'])],
+        marketRisk: {
+          ...makeReadyData('600009.SH').marketRisk,
+          items: [{ symbol: '600009.SH', name: 'B专属盘中异动记录', signals: ['volume_surge'] }],
+          dragonTigerStatus: 'ok',
+          dragonTigerTradeDate: TODAY,
+          dragonTigerItems: [{ thscode: '600009.SH', ticker: '600009', name: 'B专属龙虎榜记录' } as never],
+        },
       })
       await Promise.resolve()
     })
-    // 第 1 个请求延迟到最后晚返回（含过期 evidence/计划）
+    // 第 1 个请求（旧标的 A）延迟到最后晚返回：携带 A 专属盘中异动、龙虎榜与观察计划
     await act(async () => {
       pending[0].resolve({
         ...makeReadyData('600000.SH'),
-        plans: [makePlan('stale-plan-from-0', 1, ['600000.SH'])],
+        plans: [makePlan('stale-plan-from-A-unique', 1, ['600000.SH'])],
+        marketRisk: {
+          ...makeReadyData('600000.SH').marketRisk,
+          items: [{ symbol: '600000.SH', name: 'A专属旧盘中异动记录', signals: ['limit_up'] }],
+          dragonTigerStatus: 'ok',
+          dragonTigerTradeDate: TODAY,
+          dragonTigerItems: [{ thscode: '600000.SH', ticker: '600000', name: 'A专属旧龙虎榜记录' } as never],
+        },
       })
       await Promise.resolve()
     })
+
+    // P3-7 强断言：实际异步加载的盘中异动、龙虎榜、观察计划全部保留 B 且 0 出现 A
+    expect(requiredQ('[data-testid="market-intraday-list"]').textContent).toContain('B专属盘中异动记录')
+    expect(requiredQ('[data-testid="dragon-tiger-list"]').textContent).toContain('B专属龙虎榜记录')
+    const planSelectText = requiredQ('[data-testid="step1-plan-select"]').textContent ?? ''
+    expect(planSelectText).toContain('fresh-plan-B-unique')
+    expect(drawerText()).not.toContain('A专属旧盘中异动记录')
+    expect(drawerText()).not.toContain('A专属旧龙虎榜记录')
+    expect(drawerText()).not.toContain('stale-plan-from-A-unique')
 
     expect(requiredQ('[data-testid="drawer-common-header"]').textContent).toContain('600009.SH')
     expect(q('[data-testid="ux2-decision-drawer"]')?.textContent).not.toContain('600000.SH 个股决策抽屉')
@@ -727,5 +750,200 @@ describe('UX-2A §四 14 项硬阻断对抗反例（组件集成层）', () => {
         expect(q('[data-testid="freshness-delay-subtitle"]')).toBeNull()
       }
     }
+  })
+})
+
+
+describe('Grok R1 → R2 清零回归（P2-1 / P2-2 / P3-3 / P3-4 / P3-5 UI / P3-6）', () => {
+  it('P2-1 龙虎榜字段匹配与展示：主源 thscode（不区分大小写去空）、备用源 ticker 回退、thscode 优先防误配', async () => {
+    let stockItems: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('/api/v9-flow/health')) return jsonRes({ enabled: false, status: 'disabled' })
+      if (u.includes('/api/abnormal/intraday')) return jsonRes({ cache_date: TODAY, rows: [] })
+      if (u.includes('/api/market-recap/dragon-tiger')) {
+        return jsonRes({ state: 'ok', trade_date: TODAY, all: { stock_items: stockItems } })
+      }
+      return jsonRes({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderHarness({ dataLoader: defaultDrawerDataLoader })
+
+    stockItems = [
+      { thscode: ' 600519.sh ', name: '主源thscode命中茅台' },
+      { thscode: '000001.SZ', ticker: '000001', name: '其他标的应隔离' },
+    ]
+    act(() => openWithInput({ symbol: '600519.SH', asOf: TODAY }))
+    await flush(10)
+    const dtBlock1 = requiredQ('[data-testid="dragon-tiger-sub-block"]')
+    expect(dtBlock1.textContent).toContain('主源thscode命中茅台')
+    expect(dtBlock1.textContent).toContain('600519.sh')
+    expect(dtBlock1.textContent).not.toContain('其他标的应隔离')
+    pressEscape()
+
+    // 备用源仅 ticker + 有 thscode 冲突项（thscode 非空时不应回退 ticker 造成误配）
+    stockItems = [
+      { ticker: '600519', name: '备用源仅ticker茅台' },
+      { thscode: '600520.SH', ticker: '600519', name: 'thscode不符不可回退ticker' },
+    ]
+    act(() => openWithInput({ symbol: '600519.SH', asOf: TODAY }))
+    await flush(10)
+    const dtBlock2 = requiredQ('[data-testid="dragon-tiger-sub-block"]')
+    expect(dtBlock2.textContent).toContain('备用源仅ticker茅台')
+    expect(dtBlock2.textContent).toContain('600519')
+    expect(dtBlock2.textContent).not.toContain('thscode不符不可回退ticker')
+  })
+
+  it('P2-2 历史/strict_pit 日期隔离：跨日盘中异动隐藏 + 回退龙虎榜醒目日期标注（复现 Grok 原场景）', async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('/api/v9-flow/health')) return jsonRes({ enabled: false, status: 'disabled' })
+      if (u.includes('/api/abnormal/intraday')) {
+        return jsonRes({ cache_date: '2027-01-01', rows: [{ symbol: '600519.SH', name: '跨日盘中异动不应显示', signals: ['limit_up'] }] })
+      }
+      if (u.includes('/api/market-recap/dragon-tiger')) {
+        return jsonRes({
+          state: 'fallback_prev',
+          trade_date: '2026-12-30',
+          all: { stock_items: [{ thscode: '600519.SH', name: '回退龙虎榜茅台' }] },
+        })
+      }
+      return jsonRes({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderHarness({ dataLoader: defaultDrawerDataLoader })
+
+    act(() => openWithInput({ symbol: '600519.SH', asOf: '2026-12-01' }))
+    await flush(10)
+    expect(requiredQ('[data-testid="intraday-cache-date"]').textContent).toContain('盘中异动数据日期：2027-01-01')
+    const notice = requiredQ('[data-testid="intraday-date-mismatch-notice"]')
+    expect(notice.textContent).toContain('已隐藏非目标日期（2026-12-01）')
+    expect(q('[data-testid="market-intraday-list"]')).toBeNull()
+    expect(requiredQ('[data-testid="intraday-sub-block"]').textContent).not.toContain('跨日盘中异动不应显示')
+
+    expect(requiredQ('[data-testid="dragon-tiger-trade-date"]').textContent).toContain('龙虎榜交易日期：2026-12-30')
+    expect(requiredQ('[data-testid="dragon-tiger-fallback-banner"]').textContent).toContain('回退交易日：2026-12-30（非目标日期 2026-12-01）')
+    expect(requiredQ('[data-testid="dragon-tiger-list"]').textContent).toContain('回退龙虎榜茅台')
+  })
+
+  it('P3-3 双源独立降级：盘中异动 403 时龙虎榜照常展示；反向龙虎榜 403 时盘中异动照常展示', async () => {
+    let mode: 'intra403' | 'dt403' = 'intra403'
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('/api/v9-flow/health')) return jsonRes({ enabled: false, status: 'disabled' })
+      if (u.includes('/api/abnormal/intraday')) {
+        if (mode === 'intra403') return jsonRes({ detail: '无权限' }, 403)
+        return jsonRes({ cache_date: TODAY, rows: [{ symbol: '600519.SH', name: '正常盘中异动茅台', signals: ['new_high'] }] })
+      }
+      if (u.includes('/api/market-recap/dragon-tiger')) {
+        if (mode === 'dt403') return jsonRes({ detail: '无权限' }, 403)
+        return jsonRes({ state: 'ok', trade_date: TODAY, all: { stock_items: [{ thscode: '600519.SH', name: '正常龙虎榜茅台' }] } })
+      }
+      return jsonRes({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderHarness({ dataLoader: defaultDrawerDataLoader })
+
+    act(() => openWithInput({ symbol: '600519.SH', asOf: TODAY }))
+    await flush(10)
+    expect(requiredQ('[data-testid="intraday-sub-block"] [data-placeholder-kind="forbidden"]')).not.toBeNull()
+    expect(requiredQ('[data-testid="dragon-tiger-sub-block"]').textContent).toContain('正常龙虎榜茅台')
+    pressEscape()
+
+    mode = 'dt403'
+    act(() => openWithInput({ symbol: '600519.SH', asOf: TODAY }))
+    await flush(10)
+    expect(requiredQ('[data-testid="dragon-tiger-sub-block"] [data-placeholder-kind="forbidden"]')).not.toBeNull()
+    expect(requiredQ('[data-testid="intraday-sub-block"]').textContent).toContain('正常盘中异动茅台')
+  })
+
+  it('P3-4 二次确认开窗后红榜变 stale=true：自动关窗、提交钮禁用且已确认状态被清除', async () => {
+    const valid: RedlistState = {
+      redlist_status: 'not_on_redlist', redlist_version: null, redlist_stale: false, redlist_stale_reason: null,
+      query_snapshot_id: 'qs-live', checked_at: '2027-01-01T10:00:00+08:00',
+      symbol: '600000.SH', as_of: TODAY, source_snapshot_hash: 'sig-600000.SH', bar_data_hash: null,
+    }
+    let current: RedlistState = valid
+    renderHarness({ redlistState: () => current })
+    const trigger = requiredQ<HTMLButtonElement>('[data-testid="open-btn-600000.SH"]')
+    act(() => trigger.click())
+    await flush()
+
+    // 先完成一次确认产生 ack，验证 stale 变化会把 ack 一并清除
+    act(() => requiredQ<HTMLButtonElement>('[data-testid="step3-paper-check-btn"]').click())
+    act(() => requiredQ<HTMLButtonElement>('[data-testid="step3-confirm-submit"]').click())
+    expect(q('[data-testid="step3-ack-status"]')).not.toBeNull()
+
+    // 再次打开弹窗（stale=false 时重新打开）
+    act(() => requiredQ<HTMLButtonElement>('[data-testid="step3-paper-check-btn"]').click())
+    expect(q('[data-testid="step3-confirm-modal"]')).not.toBeNull()
+
+    // 注入红榜实时变为跨日 stale
+    current = { ...valid, redlist_stale: true, redlist_stale_reason: 'cross_day_expired' }
+    act(() => {
+      renderHarness({ redlistState: () => current })
+    })
+    await flush()
+    expect(q('[data-testid="step3-confirm-modal"]')).toBeNull()
+    expect(requiredQ<HTMLButtonElement>('[data-testid="step3-paper-check-btn"]').disabled).toBe(true)
+    expect(q('[data-testid="step3-ack-status"]')).toBeNull()
+    expect(drawerText()).not.toContain('已完成人工二次确认')
+  })
+
+  it('P3-6 步骤 1 计划过滤：交互仅含有效活跃计划，只读参考显式标出已归档/已替代/严格时点', async () => {
+    const plans: WatchPlan[] = [
+      { ...makePlan('p-archived', 1), status: 'archived' },
+      { ...makePlan('p-superseded', 2), status: 'superseded' },
+      { ...makePlan('p-strict', 1), share_asof_mode: 'strict_pit' },
+      { ...makePlan('p-active-ok', 4), status: 'confirmed', share_asof_mode: 'display_compat', source_as_of: TODAY },
+      { ...makePlan('p-asof-mismatch', 1), source_as_of: '2026-12-20' },
+    ]
+    const loader: DrawerDataLoader = async () => ({
+      planServiceAvailable: true,
+      planServiceMessage: null,
+      plans,
+      marketRisk: makeReadyData('600000.SH').marketRisk,
+    })
+    renderHarness({ dataLoader: loader })
+
+    // 交互模式
+    act(() => openWithInput({ symbol: '600000.SH', asOf: TODAY, sourceSnapshotHash: 's1' }))
+    await flush()
+    const opts = Array.from(requiredQ<HTMLSelectElement>('[data-testid="step1-plan-select"]').querySelectorAll('option')).map(o => (o as HTMLOptionElement).value)
+    expect(opts).toEqual(['', 'p-active-ok::4'])
+    expect(requiredQ('[data-testid="filtered-plans-count"]').textContent).toContain('4 条')
+    pressEscape()
+
+    // 只读模式（历史日期）计划参考带中文状态标签
+    act(() => openWithInput({ symbol: '600000.SH', asOf: '2026-12-01', sourceSnapshotHash: 's1' }))
+    await flush()
+    act(() => requiredQ<HTMLButtonElement>('[data-testid="view-plan-reference-btn"]').click())
+    const refText = requiredQ('[data-testid="plan-reference-result"]').textContent ?? ''
+    expect(refText).toContain('p-archived')
+    expect(refText).toContain('已归档')
+    expect(refText).toContain('p-superseded')
+    expect(refText).toContain('已替代')
+    expect(refText).toContain('p-strict')
+    expect(refText).toContain('严格时点')
+  })
+
+  it('P3-5 UI 反例：ctx.bar_data_hash 为 null 时注入空串 bar_data_hash 仍阻断步 3', async () => {
+    renderHarness({
+      redlistState: {
+        redlist_status: 'not_on_redlist',
+        redlist_version: null,
+        redlist_stale: false,
+        redlist_stale_reason: null,
+        query_snapshot_id: 'qs-raw',
+        checked_at: '2027-01-01T10:00:00+08:00',
+        symbol: '600000.SH',
+        as_of: TODAY,
+        source_snapshot_hash: 'sig-600000.SH',
+        bar_data_hash: '',
+      },
+    })
+    act(() => openWithInput({ symbol: '600000.SH', asOf: TODAY, sourceSnapshotHash: 'sig-600000.SH', barDataHash: null }))
+    await flush()
+    expect(requiredQ<HTMLButtonElement>('[data-testid="step3-paper-check-btn"]').disabled).toBe(true)
   })
 })

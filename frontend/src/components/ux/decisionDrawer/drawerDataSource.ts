@@ -16,6 +16,8 @@ export interface MarketRiskLayerData {
   readonly items: readonly AbnormalIntradayRow[]
   readonly dragonTigerStatus: ReadOnlySourceErrorKind | 'ok' | 'source_unavailable'
   readonly dragonTigerTradeDate: string | null
+  /** 后端是否回退到上一已发布交易日（state=fallback_prev 或显式 fallback_prev=true）。 */
+  readonly dragonTigerIsFallback?: boolean
   readonly dragonTigerItems: readonly DragonTigerStockItem[]
 }
 
@@ -48,6 +50,24 @@ function classifyPlanError(err: unknown): { available: false; message: string } 
   return { available: false, message: WATCH_PLAN_DISABLED_TEXT }
 }
 
+/**
+ * 龙虎榜标的匹配：优先 thscode 精确匹配完整 symbol（不区分大小写、去空）；缺少 thscode 时回退 ticker 匹配 6 位代码，兼容 symbol/code。
+ */
+export function matchDragonTigerItem(rec: Record<string, unknown>, fullSymbol: string, symbolCode: string): boolean {
+  const norm = (v: unknown) => (typeof v === 'string' ? v.trim().toUpperCase() : '')
+  const fullU = norm(fullSymbol)
+  const codeU = norm(symbolCode)
+  const th = norm(rec.thscode)
+  if (th) return th === fullU || th === codeU
+  const tk = norm(rec.ticker)
+  if (tk) return tk === codeU
+  for (const key of ['symbol', 'code']) {
+    const val = norm(rec[key])
+    if (val && (val === fullU || val === codeU)) return true
+  }
+  return false
+}
+
 async function loadMarketRiskLayer(
   envelope: MarketStateEnvelope,
   signal: AbortSignal,
@@ -73,6 +93,7 @@ async function loadMarketRiskLayer(
 
   let dragonTigerStatus: MarketRiskLayerData['dragonTigerStatus'] = 'ok'
   let dragonTigerTradeDate: string | null = null
+  let dragonTigerIsFallback = false
   let dragonTigerItems: DragonTigerStockItem[] = []
   try {
     const qs = envelope.as_of ? `?date=${encodeURIComponent(envelope.as_of)}` : ''
@@ -82,15 +103,13 @@ async function loadMarketRiskLayer(
     )
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
     dragonTigerTradeDate = payload.trade_date ?? null
+    dragonTigerIsFallback = payload.state === 'fallback_prev' || (payload as unknown as { fallback_prev?: unknown }).fallback_prev === true
     if (payload.state === 'ok' || payload.state === 'fallback_prev') {
       const rawItems = payload.all?.stock_items
       if (Array.isArray(rawItems)) {
-        const symbolCode = (envelope.symbol ?? '').split('.')[0]
-        dragonTigerItems = rawItems.filter(item => {
-          const rec = item as unknown as Record<string, unknown>
-          const code = typeof rec.code === 'string' ? rec.code : typeof rec.symbol === 'string' ? rec.symbol : ''
-          return code === envelope.symbol || code === symbolCode
-        })
+        const fullSymbol = envelope.symbol ?? ''
+        const symbolCode = fullSymbol.split('.')[0]
+        dragonTigerItems = rawItems.filter(item => matchDragonTigerItem(item as unknown as Record<string, unknown>, fullSymbol, symbolCode))
       }
     } else {
       dragonTigerStatus = 'source_unavailable'
@@ -107,6 +126,7 @@ async function loadMarketRiskLayer(
     items,
     dragonTigerStatus,
     dragonTigerTradeDate,
+    dragonTigerIsFallback,
     dragonTigerItems,
   }
 }

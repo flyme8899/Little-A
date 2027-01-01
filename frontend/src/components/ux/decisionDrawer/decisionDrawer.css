@@ -308,6 +308,29 @@
   font-size: 12px;
   line-height: 1.5;
   color: var(--la-text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+}
+
+[data-la-drawer-scope] .la-drawer-panel,
+[data-la-drawer-scope] .la-drawer-step-block,
+[data-la-drawer-scope] .la-drawer-fact-detail,
+[data-la-drawer-scope] .la-drawer-kv,
+[data-la-drawer-scope] .la-drawer-kv > span,
+[data-la-drawer-scope] .la-drawer-kv > strong,
+[data-la-drawer-scope] .la-drawer-meta-item,
+[data-la-drawer-scope] .la-drawer-meta-item dd,
+[data-la-drawer-scope] .la-drawer-risk-strip,
+[data-la-drawer-scope] .la-drawer-risk-strip-row,
+[data-la-drawer-scope] .la-drawer-evidence-item,
+[data-la-drawer-scope] .la-drawer-evidence-title,
+[data-la-drawer-scope] .la-drawer-modal {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 
 [data-la-drawer-scope] .la-drawer-steps {

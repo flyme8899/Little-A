@@ -10,6 +10,7 @@ import { UiV9LocalStoreContext } from '@/lib/uiV9Flags'
 import { clearRawStorageItems, getRawStorageItem } from '@/lib/storage'
 import { normalizePickerTextOrNull, StockPicker } from '@/pages/StockPicker'
 import { DecisionDrawerProvider, useDecisionDrawer } from './DecisionDrawerContext'
+import { todayCstDate } from './contract'
 
 const layoutTestState = vi.hoisted(() => ({
   isDesktop: true,
@@ -292,12 +293,15 @@ describe('Layout 接入与 StockPicker 首入口（#12 默认 OFF 四零、39 �
     await flush(12)
     expect(layoutTestState.pickerRunCalls).toBe(1)
 
-    // 修改市值过滤输入（模拟筛选条件）
+    // 修改市值过滤输入后重新运行刷新快照（stale 状态下按钮按 P3-1 禁用），验证筛选值在抽屉关开后保持
     const capInput = Array.from(host.querySelectorAll('input')).find(i => i.parentElement?.textContent?.includes('市值亿'))!
     act(() => {
       Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(capInput, '100')
       capInput.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    expect((document.querySelector('[data-testid="ux2-open-drawer-600000.SH"]') as HTMLButtonElement).disabled).toBe(true)
+    act(() => runBtn.click())
+    await flush(12)
 
     const main = document.querySelector('main') ?? host
     main.scrollTop = 0
@@ -374,3 +378,74 @@ function requiredEl(sel: string): HTMLElement {
   expect(el, sel).not.toBeNull()
   return el!
 }
+
+
+describe('P3-1 StockPicker 快照失效（stale）入口禁用与 snapshotStale 只读降级', () => {
+  function StaleProbeButton() {
+    const d = useDecisionDrawer()
+    return (
+      <button
+        type="button"
+        data-testid="open-stale-programmatic"
+        onClick={e => d.openDrawer({
+          symbol: '600000.SH',
+          asOf: todayCstDate(),
+          sourceSnapshotHash: 'sig-stale',
+          barDataHash: null,
+          snapshotStale: true,
+        }, e.currentTarget)}
+      >
+        模拟失效快照触发
+      </button>
+    )
+  }
+
+  it('改筛选触发 stale 后桌面与移动决策按钮均禁用且有中文提示；snapshotStale=true 即使程序触发也只读不可执行步 1', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('offline'))))
+    act(() => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/stock-picker']} future={{ v7_startTransition: false, v7_relativeSplatPath: false }}>
+            <DecisionDrawerProvider enabled>
+              <StockPicker />
+              <StaleProbeButton />
+            </DecisionDrawerProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+    act(() => { (host.querySelector('[data-testid="mock-source-基本面"]') as HTMLButtonElement).click() })
+    const runBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === '运行')!
+    act(() => runBtn.click())
+    await flush(12)
+
+    const desk = document.querySelector<HTMLButtonElement>('[data-testid="ux2-open-drawer-600000.SH"]')!
+    const mob = document.querySelector<HTMLButtonElement>('[data-testid="ux2-open-drawer-mobile-600000.SH"]')!
+    expect(desk.disabled).toBe(false)
+    expect(mob.disabled).toBe(false)
+
+    // 改市值条件触发 stale
+    const capInput = Array.from(host.querySelectorAll('input')).find(i => i.parentElement?.textContent?.includes('市值亿'))!
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(capInput, '250')
+      capInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    expect(desk.disabled).toBe(true)
+    expect(mob.disabled).toBe(true)
+    expect(desk.title).toContain('结果已过期')
+    expect(mob.title).toContain('请先重新运行选股')
+
+    act(() => { desk.click(); mob.click() })
+    expect(document.querySelector('[data-testid="ux2-decision-drawer"]')).toBeNull()
+
+    // 即便绕过 UI 按钮以 snapshotStale=true 程序触发，也进入纯只读降级且步 1 不可执行
+    act(() => requiredEl('[data-testid="open-stale-programmatic"]').click())
+    await flush()
+    expect(document.querySelector('[data-testid="steps-readonly-mode"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="step1-confirm-btn"]')).toBeNull()
+    expect(document.querySelector('[data-testid="step3-paper-check-btn"]')).toBeNull()
+    expect(document.querySelector('[data-testid="ro-meta-readonly-reason"]')?.textContent).toContain('失效')
+  })
+})

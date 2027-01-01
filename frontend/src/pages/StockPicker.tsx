@@ -223,6 +223,7 @@ export function StockPicker() {
       interval: 'day',
       evidenceRefs: [],
       sourceLabel: '选股器快照',
+      snapshotStale: Boolean(stale),
     }, triggerEl)
   }
   const v9FlowEnabled = useUxDerivedSubFlagEnabled('v9Flow', v9FlowOwnEnabled, uiV9LocalStore)
@@ -339,6 +340,8 @@ export function StockPicker() {
   }
 
   const allChecked = rows.length > 0 && rows.every(row => checked.has(row.symbol))
+  const decisionDrawerBtnDisabled = Boolean(stale) || run.isPending
+  const decisionDrawerBtnTitle = decisionDrawerBtnDisabled ? '筛选条件已变更，结果已过期，请先重新运行选股' : '打开个股决策抽屉'
 
   return (
     <div className="flex min-h-full flex-col bg-base">
@@ -638,6 +641,8 @@ export function StockPicker() {
                             className="ml-2 rounded border border-border px-1.5 py-0.5 text-[11px] text-accent"
                             data-testid={`ux2-open-drawer-${row.symbol}`}
                             aria-label={`打开 ${row.symbol} 决策抽屉`}
+                            disabled={decisionDrawerBtnDisabled}
+                            title={decisionDrawerBtnTitle}
                             onClick={e => openRowDecisionDrawer(row, e.currentTarget)}
                           >
                             决策
@@ -694,6 +699,8 @@ export function StockPicker() {
                           className="ml-2 rounded border border-border px-1.5 py-0.5 text-[11px] text-accent"
                           data-testid={`ux2-open-drawer-mobile-${row.symbol}`}
                           aria-label={`打开 ${row.symbol} 决策抽屉（卡片）`}
+                          disabled={decisionDrawerBtnDisabled}
+                          title={decisionDrawerBtnTitle}
                           onClick={e => openRowDecisionDrawer(row, e.currentTarget)}
                         >
                           决策

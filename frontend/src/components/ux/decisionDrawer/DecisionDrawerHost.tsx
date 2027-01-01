@@ -4,7 +4,7 @@ import { deriveFactIdsFromEvidenceRefs } from '@/lib/marketStateEnvelope'
 import { LaFreshnessPill } from '../LaFreshnessPill'
 import { LaStatePlaceholder } from '../LaStatePlaceholder'
 import { useOverlayRoot } from '../OverlayRootProvider'
-import { DECISION_CUTOFF_EMPTY_TEXT, evaluateRedlistGate, REDLIST_STATUS_LABELS, type RedlistState } from './contract'
+import { DECISION_CUTOFF_EMPTY_TEXT, evaluateRedlistGate, REDLIST_STATUS_LABELS, todayCstDate, type RedlistState } from './contract'
 import type { ActiveDrawerSession, LoadedDrawerState } from './DecisionDrawerContext'
 import { ANNOUNCEMENT_RISK_EMPTY_TEXT, INTRADAY_SIGNAL_LABELS } from './drawerDataSource'
 import { DecisionStepsFlow } from './DecisionStepsFlow'
@@ -139,6 +139,14 @@ export function DecisionDrawerHost({ session, loaded, closeDrawer, redlistState,
   }
 
   const marketRisk = loaded.data?.marketRisk ?? null
+  // 日期隔离判定只看目标日期与 strict_pit，不受失效快照只读降级误伤。
+  const dateIsolated = envelope.share_asof_mode === 'strict_pit' || envelope.as_of === null || envelope.as_of !== todayCstDate(now)
+  const intradayCrossDateHidden = Boolean(
+    marketRisk && dateIsolated && (marketRisk.cache_date === null || marketRisk.cache_date !== envelope.as_of),
+  )
+  const dragonFallbackOrMismatch = Boolean(
+    marketRisk && (marketRisk.dragonTigerIsFallback === true || marketRisk.dragonTigerTradeDate !== envelope.as_of),
+  )
   const factIdsAttr = derivedFacts.fact_ids.join(',')
   const mappedFreshness = session.built.mappedFreshness
 
@@ -301,19 +309,29 @@ export function DecisionDrawerHost({ session, loaded, closeDrawer, redlistState,
             </section>
 
             <section aria-label="盘面与异动层" data-testid="risk-market-section" className="la-drawer-col-section">
-              <h3 className="la-drawer-section-title">盘面与异动层（只读）</h3>
-              {loaded.status === 'loading' ? (
-                <LaStatePlaceholder kind="loading" detail="正在读取盘面与异动只读数据" />
-              ) : loaded.status === 'error' ? (
-                <LaStatePlaceholder kind="offline" detail="盘面与异动数据请求未成功，未展示替代数值" />
-              ) : marketRisk && marketRisk.status !== 'ok' ? (
-                <LaStatePlaceholder
-                  kind={panelErrorKind(marketRisk.status)}
-                  detail={marketRisk.status === 'forbidden' ? '当前账号无权查看盘面与异动数据' : '盘面与异动数据不可用，未做补零或乐观推断'}
-                />
-              ) : (
-                <div className="la-drawer-market-body">
-                  {marketRisk && marketRisk.items.length > 0 ? (
+              <h3 className="la-drawer-section-title">盘面与异动层（只读 · 双源独立降级）</h3>
+
+              {/* 盘中异动子区块：独立错误状态 + 日期隔离 */}
+              <div className="la-drawer-step-block" data-testid="intraday-sub-block">
+                <strong>盘中异动</strong>
+                <div className="la-drawer-hint" data-testid="intraday-cache-date">
+                  盘中异动数据日期：{marketRisk?.cache_date ?? '暂无'}
+                </div>
+                {loaded.status === 'loading' ? (
+                  <LaStatePlaceholder kind="loading" detail="正在读取盘中异动只读数据" />
+                ) : loaded.status === 'error' ? (
+                  <LaStatePlaceholder kind="offline" detail="盘中异动请求未成功，未展示替代数值" />
+                ) : marketRisk && marketRisk.status !== 'ok' ? (
+                  <LaStatePlaceholder
+                    kind={panelErrorKind(marketRisk.status)}
+                    detail={marketRisk.status === 'forbidden' ? '当前账号无权查看盘中异动数据' : '盘中异动数据不可用，未做补零或乐观推断'}
+                  />
+                ) : marketRisk ? (
+                  intradayCrossDateHidden ? (
+                    <div className="la-drawer-hint la-drawer-tag-warn" data-testid="intraday-date-mismatch-notice" data-cross-date-hidden="true">
+                      历史/严格时点视图下已隐藏非目标日期（{envelope.as_of ?? '暂无'}）或缺失日期的盘中异动（实际日期 {marketRisk.cache_date ?? '暂无'}），避免跨时点混用
+                    </div>
+                  ) : marketRisk.items.length > 0 ? (
                     <ul className="la-drawer-evidence-list" data-testid="market-intraday-list">
                       {marketRisk.items.map(item => (
                         <li key={item.symbol} className="la-drawer-evidence-item">
@@ -327,26 +345,54 @@ export function DecisionDrawerHost({ session, loaded, closeDrawer, redlistState,
                     </ul>
                   ) : (
                     <LaStatePlaceholder kind="empty" detail="当前标的暂无已返回的盘中异动记录" />
-                  )}
-                  <div className="la-drawer-dragon-tiger" data-testid="market-dragon-tiger">
-                    <strong>龙虎榜（官方只读口径）</strong>
-                    {marketRisk?.dragonTigerStatus !== 'ok' ? (
-                      <div className="la-drawer-hint">龙虎榜只读数据暂不可用，未做推测填充</div>
-                    ) : marketRisk.dragonTigerItems.length === 0 ? (
+                  )
+                ) : null}
+              </div>
+
+              {/* 龙虎榜子区块：独立状态渲染，不受盘中异动 403 影响 */}
+              <div className="la-drawer-dragon-tiger la-drawer-step-block" data-testid="dragon-tiger-sub-block">
+                <strong>龙虎榜（官方只读口径）</strong>
+                <div className="la-drawer-hint" data-testid="dragon-tiger-trade-date">
+                  龙虎榜交易日期：{marketRisk?.dragonTigerTradeDate ?? '暂无'}
+                </div>
+                {loaded.status === 'loading' ? (
+                  <LaStatePlaceholder kind="loading" detail="正在读取龙虎榜只读数据" />
+                ) : loaded.status === 'error' ? (
+                  <LaStatePlaceholder kind="unavailable" detail="龙虎榜数据暂不可用，未做推测填充" />
+                ) : !marketRisk || marketRisk.dragonTigerStatus === 'source_unavailable' ? (
+                  <div className="la-drawer-hint">龙虎榜只读数据源暂不可用，未做推测填充</div>
+                ) : marketRisk.dragonTigerStatus !== 'ok' ? (
+                  <LaStatePlaceholder
+                    kind={panelErrorKind(marketRisk.dragonTigerStatus)}
+                    detail="龙虎榜只读数据暂不可用，未做推测填充"
+                  />
+                ) : (
+                  <>
+                    {dragonFallbackOrMismatch && (
+                      <div className="la-drawer-hint la-drawer-tag-warn" data-testid="dragon-tiger-fallback-banner">
+                        回退交易日：{marketRisk.dragonTigerTradeDate ?? '暂无'}（非目标日期 {envelope.as_of ?? '暂无'}）
+                      </div>
+                    )}
+                    {marketRisk.dragonTigerItems.length === 0 ? (
                       <div className="la-drawer-hint">未匹配到当前标的的龙虎榜记录</div>
                     ) : (
-                      <ul className="la-drawer-evidence-list">
+                      <ul className="la-drawer-evidence-list" data-testid="dragon-tiger-list">
                         {marketRisk.dragonTigerItems.slice(0, 10).map((item, i) => {
                           const rec = item as unknown as Record<string, unknown>
                           const label = typeof rec.name === 'string' ? rec.name : envelope.symbol ?? ''
-                          const code = typeof rec.code === 'string' ? rec.code : envelope.symbol ?? ''
-                          return <li key={`${code}-${i}`} className="la-drawer-evidence-item"><span>{label}</span><span className="la-num">{code}</span></li>
+                          const code = [rec.thscode, rec.ticker, rec.symbol, rec.code]
+                            .find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? envelope.symbol ?? '暂无'
+                          return (
+                            <li key={`${code}-${i}`} className="la-drawer-evidence-item" data-testid="dragon-tiger-item">
+                              <span>{label}</span><span className="la-num">{code}</span>
+                            </li>
+                          )
                         })}
                       </ul>
                     )}
-                  </div>
-                </div>
-              )}
+                  </>
+                )}
+              </div>
             </section>
 
             <section aria-label="B-02 图表定位只读插槽" className="la-drawer-col-section">

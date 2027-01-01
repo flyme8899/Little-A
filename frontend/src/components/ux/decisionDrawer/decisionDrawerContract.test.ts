@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { matchDragonTigerItem } from './drawerDataSource'
 import {
   createMarketStateEnvelope,
   deriveFactIdsFromEvidenceRefs,
@@ -12,6 +13,7 @@ import {
   computeDraftSevenDimsKey,
   DEFAULT_UNAVAILABLE_REDLIST,
   evaluateRedlistGate,
+  isValidCheckedAt,
   isReadOnlyDrawerMode,
   normalizeRedlistState,
   type DraftSevenDims,
@@ -243,5 +245,77 @@ describe('UX-2A 契约纯函数（双哈希 / freshness 映射 / fact_ids 派生
       if (sel.startsWith('from') || sel.startsWith('to') || /^\d+%$/.test(sel)) continue
       expect(sel.startsWith('[data-la-drawer-scope]')).toBe(true)
     }
+  })
+})
+
+
+describe('R2 预检反例纯函数回归（P2-1 匹配 / P3-5 fail-closed 三类反例）', () => {
+  it('P2-1 matchDragonTigerItem：thscode 优先精确去空忽略大小写，缺 thscode 回退 ticker，兼容 symbol/code', () => {
+    expect(matchDragonTigerItem({ thscode: ' 600519.sh ' }, '600519.SH', '600519')).toBe(true)
+    expect(matchDragonTigerItem({ ticker: '600519' }, '600519.SH', '600519')).toBe(true)
+    expect(matchDragonTigerItem({ ticker: '600520' }, '600519.SH', '600519')).toBe(false)
+    expect(matchDragonTigerItem({ thscode: '600520.SH', ticker: '600519' }, '600519.SH', '600519')).toBe(false)
+    expect(matchDragonTigerItem({ code: '600519' }, '600519.SH', '600519')).toBe(true)
+    expect(matchDragonTigerItem({ symbol: '600519.SH' }, '600519.SH', '600519')).toBe(true)
+    expect(matchDragonTigerItem({}, '600519.SH', '600519')).toBe(false)
+  })
+
+  it('P3-5 fail-closed：空串哈希/缺键 vs ctx null、redlist_stale 缺失或非布尔、非法 checked_at 全部阻断', () => {
+    const ctx = { symbol: '600000.SH', as_of: '2027-01-01', source_snapshot_hash: null, bar_data_hash: null }
+    const good = {
+      redlist_status: 'not_on_redlist' as const,
+      redlist_version: null,
+      redlist_stale: false,
+      redlist_stale_reason: null,
+      query_snapshot_id: 'qs-1',
+      checked_at: '2027-01-01 10:05:30',
+      symbol: '600000.SH',
+      as_of: '2027-01-01',
+      source_snapshot_hash: null,
+      bar_data_hash: null,
+    }
+    expect(isValidCheckedAt(good.checked_at)).toBe(true)
+    expect(evaluateRedlistGate(good, ctx).executable).toBe(true)
+
+    // 1) 空串 / 纯空白 / 非字符串 哈希，即使 ctx 对应哈希为 null 也绝不放行
+    for (const badHash of ['', '   ', 0, false, undefined]) {
+      expect(evaluateRedlistGate({ ...good, bar_data_hash: badHash }, ctx).executable).toBe(false)
+      expect(evaluateRedlistGate({ ...good, source_snapshot_hash: badHash }, ctx).executable).toBe(false)
+    }
+    // 直接缺键（hasOwnProperty 为 false）
+    const { bar_data_hash: _omitBar, ...noBarKey } = good
+    void _omitBar
+    expect('bar_data_hash' in noBarKey).toBe(false)
+    expect(evaluateRedlistGate(noBarKey, ctx).executable).toBe(false)
+    const { source_snapshot_hash: _omitSrc, ...noSrcKey } = good
+    void _omitSrc
+    expect(evaluateRedlistGate(noSrcKey, ctx).executable).toBe(false)
+    // symbol / as_of 缺键同样阻断
+    const { symbol: _omitSym, ...noSym } = good
+    void _omitSym
+    expect(evaluateRedlistGate(noSym, ctx).executable).toBe(false)
+
+    // 2) redlist_stale 缺失 / 字符串 'true' / 数字 / null 一律 fail-closed
+    for (const badStale of [undefined, null, 'true', 'false', 1, 0]) {
+      const r = { ...good, redlist_stale: badStale } as Record<string, unknown>
+      if (badStale === undefined) delete r.redlist_stale
+      const gate = evaluateRedlistGate(r, ctx)
+      expect(gate.executable).toBe(false)
+      expect(gate.reasons.join(' ')).toContain('redlist_stale')
+    }
+    // on_redlist 缺 redlist_stale 也阻断
+    const { redlist_stale: _omitSt, ...onNoStale } = { ...good, redlist_status: 'on_redlist', redlist_version: 'v1' }
+    void _omitSt
+    expect(evaluateRedlistGate(onNoStale, ctx).executable).toBe(false)
+
+    // 3) checked_at 非有效日期时间（not-a-date / 2月31日 / 纯日期无时间）
+    for (const badDate of ['not-a-date', '2026-02-31T10:00:00+08:00', '2027-02-29T10:00:00Z', '2027-01-01', '2027-01-01 25:00:00', '']) {
+      expect(isValidCheckedAt(badDate)).toBe(false)
+      const gate = evaluateRedlistGate({ ...good, checked_at: badDate }, ctx)
+      expect(gate.state.redlist_status).toBe('redlist_unavailable')
+      expect(gate.executable).toBe(false)
+    }
+    // 合法闰日与带时区 ISO8601 正例
+    expect(isValidCheckedAt('2028-02-29T23:59:59+08:00')).toBe(true)
   })
 })
