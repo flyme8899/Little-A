@@ -1,10 +1,14 @@
 """盘中分钟K增量落盘服务 (全量分钟能力, 按能力路由)。
 
-两段式拉取 (见 feat/minute-strategy 方案):
+两段式拉取 (见 feat/minute-strategy 方案) + 逐只缺口定向补拉:
 - 全天修复轮: 全市场日内分时批量并发脉冲一次拉当日全部分钟K — 冷启动
-  (如 10 点才开服务, 补 9:30 起缺口) / 覆盖滞后超阈值 / 连续空轮自愈时触发。
+  (如 10 点才开服务, 补 9:30 起缺口) / 大面积覆盖滞后超阈值 / 连续空轮自愈时触发。
 - 稳态增量轮: 传标的池/universe 单请求返回全市场每只最新 3 根, 靠
-  _write_minute_partition 的 unique(symbol,datetime) 幂等合并滚出全天。
+  _write_minute_partition 的 unique(symbol,datetime) 幂等合并滚出全天; 写盘前按逐只
+  (首根/尾根/去重根数) 检测尾根滞后、内部断档与前段缺口, 仅对缺口标的做小批量全日
+  窗口定向补拉并合并成单次原子写盘 (同一标的 60s 内至多一次定向尝试节流, 防停牌/限流放大)。
+  PR #322 口径守卫: 分区 bar_convention 为 unknown (含口径元数据损坏 fail-closed) 时,
+  不升级全市场修复脉冲也不触发全日定向补拉, 仅做正常稳态增量。
 
 单轮合并写入当日 kline_minute 分区, 供分钟策略 (minute_filter) 读到新鲜数据。
 
@@ -45,6 +49,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +74,26 @@ _EMPTY_ROUNDS_TO_REPAIR = 2
 # 仅修复轮的自定义源 (无 get_intraday_latest 廉价增量): 全天批量节奏下限,
 # 6s 一轮全市场拉取会把绝大多数源打爆。
 _REPAIR_ONLY_MIN_INTERVAL_S = 60
+# 增量轮确认范围覆盖率低于该比例 (或尾根滞后标的占比超 1-比例) → 回到全量修复;
+# 低于 10% 的少量标的缺口由逐只定向补拉精确补齐, 不打全市场脉冲。
+_INCREMENT_MIN_COVERAGE = 0.9
+# 逐只区间缺口容忍的无成交分钟数: 冷门股个别分钟零成交常见, 超过 3 根才判内部断档。
+_GAP_TOLERANCE_BARS = 3
+# 同一标的两次定向补拉的最小间隔 (秒): 防停牌/源头限流时每 6s 重复打批量接口。
+_CATCHUP_RETRY_INTERVAL_S = 60.0
+# 开盘首根容忍最晚时间 (09:30 后 4 分钟, 兼容 bar_start=09:30 与 bar_end=09:31 口径):
+# 首根晚于该时刻且未经全日定向核实 → 可能存在开盘以来前段缺口。
+_LEADING_FIRST_BAR_LATEST_HM = (9, 34)
+
+# 逐只覆盖确认与定向补拉口径参考 (纯 MIT 目录, 未读取/引用任何 tivelo-* 或 PolyForm 代码):
+# MIT License, Copyright (c) 2026 tick-stock-panel contributors
+# 来源: shy3130/tick-stock-panel v0.5.5 (commit 62dd454cf23f0ca7fbff6c6b45d5a7912092af70)
+# 参考文件:
+#   - backend/app/services/minute_refresh.py
+#   - backend/tests/test_custom_minute_increment.py
+#   - backend/tests/test_custom_minute_increment_coverage.py
+# 本仓实现结合本地 _write_minute_partition 原子合并落盘链路净室改写, 不引入上游 observer/
+# 内存暂存缓冲或额外依赖。
 
 
 def _in_continuous_session(now=None) -> bool:
@@ -112,6 +137,16 @@ class MinuteRefreshService:
         self._state = _RefreshState()
         self._round_lock = threading.Lock()  # 同时只允许一轮 (手动触发与定时轮互斥)
         self._empty_rounds = 0               # 连续空轮计数 (escalate 到全天修复)
+        # 当日出现过分钟数据的活跃标的 → 最新分钟时间 (本会话观测 ∪ 当日分区, 重启可恢复)
+        self._active_symbols: dict[str, datetime] = {}
+        self._active_day: date | None = None
+        self._confirmed_symbols: list[str] | None = None  # 全量修复确认/维表恢复的确认范围
+        self._coverage_gaps: set[str] = set()  # 上轮补拉后仍未消除覆盖缺口的标的
+        self._verified_leading: dict[str, datetime] = {}  # 已全日核实过的前段缺口 (标的 → 核实后首根时间)
+        self._verified_missing: set[str] = set()  # 已全日核实过"本地完全无行"的标的 (当日不再重复空探)
+        self._catchup_throttle: dict[str, float] = {}  # 标的 → 上次定向补拉尝试的北京时间 epoch 秒
+        self._disk_pairs: tuple[date, tuple[int, int, int, int, int], pl.DataFrame] | None = None
+        self._disk_stats_cache: tuple[date, tuple[int, int, int, int, int], dict[str, tuple[datetime, datetime, int]]] | None = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -119,6 +154,15 @@ class MinuteRefreshService:
 
     def set_repo(self, repo) -> None:
         self._repo = repo
+        self._active_symbols = {}
+        self._active_day = None
+        self._confirmed_symbols = None
+        self._coverage_gaps = set()
+        self._verified_leading = {}
+        self._verified_missing = set()
+        self._catchup_throttle = {}
+        self._disk_pairs = None
+        self._disk_stats_cache = None
 
     def set_app_state(self, app_state: Any) -> None:
         self._app_state = app_state
@@ -156,7 +200,7 @@ class MinuteRefreshService:
             from app.tickflow.capabilities import Cap
 
             return capset.has(Cap.INTRADAY_UNIVERSE)
-        except Exception:
+        except Exception:  # noqa: BLE001 — 能力探测异常按不具备能力处理
             return False
 
     def active_provider(self) -> str:
@@ -193,7 +237,7 @@ class MinuteRefreshService:
 
     def repair_only(self) -> bool:
         """当前生效源只能全天修复轮 (无廉价增量端点) — 节奏下限抬到 60s。"""
-        provider, name = self._resolve_custom()
+        provider, _name = self._resolve_custom()
         return provider is not None and not self._custom_supports_increment(provider)
 
     def _effective_interval(self) -> int:
@@ -245,7 +289,7 @@ class MinuteRefreshService:
                             break
                         self._stop.wait(min(_LOOP_STEP_S, max(0.0, self._state.next_round_at - now)))
                     continue
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — 单轮异常不终止后台循环
                 self._state.last_error = f"round failed: {e}"
                 logger.warning("全量分钟轮次异常: %s", e)
             self._stop.wait(_LOOP_STEP_S)
@@ -254,44 +298,323 @@ class MinuteRefreshService:
     # 单轮
     # ------------------------------------------------------------------
 
-    def _today_coverage_lag_minutes(self) -> float | None:
-        """当日分区最新K距现在的分钟数; None = 当日无数据。
+    def _today_part_path(self) -> Path:
+        return (
+            Path(self._repo.store.data_dir)
+            / "kline_minute"
+            / f"date={cn_today().isoformat()}"
+            / "part.parquet"
+        )
 
-        覆盖度探测只读当日分区文件 (毫秒级); 任何异常按无数据处理 →
-        本轮走全天修复, 不会因探测失败而丢增量。
+    @staticmethod
+    def _part_fingerprint(part: Path) -> tuple[int, int, int, int, int] | None:
+        """五元文件指纹 (含 st_dev/st_ino/st_ctime_ns), 防 Linux 同尺寸同 tick 原子替换漏检。"""
+        try:
+            st = part.stat()
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _bar_convention_unknown(self) -> bool:
+        """PR #322 口径守卫: 显式声明 unknown 或口径元数据损坏 (fail-closed unknown)。"""
+        try:
+            from app.services import minute_coverage
+
+            declared, _auction = minute_coverage.declared_convention_for_frame(self._today_part_path())
+            return declared == "unknown"
+        except Exception:  # noqa: BLE001 — 口径读取异常时不放大补拉范围
+            return True
+
+    def _today_pair_frame(self) -> pl.DataFrame:
+        """当日分区 (symbol, datetime) 帧, 按五元指纹缓存; 分区不存在/读取异常返回空帧。"""
+        day = cn_today()
+        part = self._today_part_path()
+        fp = self._part_fingerprint(part)
+        if fp is None:
+            return pl.DataFrame()
+        cached = self._disk_pairs
+        if cached is not None and cached[0] == day and cached[1] == fp:
+            return cached[2]
+        with contextlib.suppress(Exception):
+            df = pl.read_parquet(part, columns=["symbol", "datetime"]).drop_nulls()
+            if "symbol" in df.columns and df.schema["symbol"] != pl.Utf8:
+                df = df.with_columns(pl.col("symbol").cast(pl.Utf8))
+            if self._part_fingerprint(part) == fp:
+                self._disk_pairs = (day, fp, df)
+            return df
+        return pl.DataFrame()
+
+    @staticmethod
+    def _pair_stats(pairs: pl.DataFrame) -> dict[str, tuple[datetime, datetime, int]]:
+        """逐只统计 (最早分钟, 最新分钟, 去重分钟 bar 数)。"""
+        if pairs.is_empty() or "symbol" not in pairs.columns or "datetime" not in pairs.columns:
+            return {}
+        clean = pairs.select(["symbol", "datetime"]).drop_nulls().unique(subset=["symbol", "datetime"])
+        if clean.is_empty():
+            return {}
+        agg = clean.group_by("symbol").agg(
+            pl.col("datetime").min().alias("lo"),
+            pl.col("datetime").max().alias("hi"),
+            pl.len().alias("n"),
+        )
+        return {
+            str(s): (lo, hi, int(n))
+            for s, lo, hi, n in agg.iter_rows()
+            if s is not None and lo is not None and hi is not None
+        }
+
+    @staticmethod
+    def _trading_minutes_between(lo: datetime, hi: datetime) -> int:
+        """(lo, hi] 内的连续竞价分钟刻度数 (09:31..11:30 ∪ 13:01..15:00)。
+
+        对 bar_end (09:31 起) 与 bar_start (09:30 起) 均适用: bar_start 含 09:30 时 n-1 与刻度差一致。
+        """
+        if hi <= lo:
+            return 0
+        s = lo.hour * 60 + lo.minute
+        e = hi.hour * 60 + hi.minute
+        morning = max(0, min(e, 690) - max(s + 1, 571) + 1)
+        afternoon = max(0, min(e, 900) - max(s + 1, 781) + 1)
+        return morning + afternoon
+
+    @staticmethod
+    def _fresh_after() -> datetime:
+        """新鲜尾根截止时刻: now 整分钟 - 3 分钟, 跨午休 (13 点初) 扣掉午休 90 分钟。"""
+        now = cn_now().replace(tzinfo=None, second=0, microsecond=0)
+        cutoff = now - timedelta(minutes=_REPAIR_LAG_MINUTES)
+        if now.hour == 13 and cutoff.hour == 12:
+            cutoff -= timedelta(minutes=90)
+        return cutoff
+
+    def _today_disk_stats(self) -> dict[str, tuple[datetime, datetime, int]]:
+        """当日磁盘分区的逐只 (首根, 尾根, 去重根数), 按分区五元指纹缓存。"""
+        day = cn_today()
+        part = self._today_part_path()
+        fp = self._part_fingerprint(part)
+        if fp is None:
+            return {}
+        cached = self._disk_stats_cache
+        if cached is not None and cached[0] == day and cached[1] == fp:
+            return cached[2]
+        stats = self._pair_stats(self._today_pair_frame())
+        if self._part_fingerprint(part) == fp:
+            self._disk_stats_cache = (day, fp, stats)
+        return stats
+
+    def _today_symbol_latest(self) -> dict[str, datetime]:
+        """合并磁盘分区与本会话观测到的各标的最新分钟时间。"""
+        latest = {s: hi for s, (_lo, hi, _n) in self._today_disk_stats().items()}
+        if self._active_day == cn_today():
+            for s, hi in self._active_symbols.items():
+                prev = latest.get(s)
+                if prev is None or hi > prev:
+                    latest[s] = hi
+        return latest
+
+    def _restore_active_from_today(self) -> None:
+        """重启/换日后从当日落盘分区恢复活跃标的及各自最新时间 (停牌股无当日行, 不会混入)。"""
+        day = cn_today()
+        if self._active_day == day and self._active_symbols:
+            return
+        if self._active_day != day:
+            self._confirmed_symbols = None
+            self._coverage_gaps = set()
+            self._verified_leading = {}
+            self._verified_missing = set()
+            self._catchup_throttle = {}
+        self._active_day = day
+        disk_latest = {s: hi for s, (_lo, hi, _n) in self._today_disk_stats().items()}
+        merged = dict(self._active_symbols)
+        for s, hi in disk_latest.items():
+            prev = merged.get(s)
+            if prev is None or hi > prev:
+                merged[s] = hi
+        self._active_symbols = merged
+
+    def _restore_confirmed_scope(self) -> None:
+        """盘中重启后确认范围为空时, 从仓库 instruments 维表恢复确认标的池。"""
+        if self._confirmed_symbols:
+            return
+        scope = self._universe()
+        if scope:
+            self._confirmed_symbols = scope
+
+    def _record_active(self, df: pl.DataFrame, day: date) -> None:
+        """用本轮响应里当日的标的最新分钟时间更新活跃池。"""
+        if self._active_day != day:
+            self._active_day = day
+            self._active_symbols = {}
+            self._verified_leading = {}
+            self._verified_missing = set()
+            self._catchup_throttle = {}
+        if df.is_empty() or "symbol" not in df.columns or "datetime" not in df.columns:
+            return
+        today = df.filter(pl.col("datetime").dt.date() == day)
+        if today.is_empty():
+            return
+        agg = today.group_by("symbol").agg(pl.col("datetime").max())
+        for s, moment in agg.iter_rows():
+            if s is None or moment is None:
+                continue
+            key = str(s)
+            prev = self._active_symbols.get(key)
+            if prev is None or moment > prev:
+                self._active_symbols[key] = moment
+
+    def _today_coverage_lag_minutes(self) -> float | None:
+        """当日活跃标的覆盖滞后分钟数 (逐只看, 不被更新快的股票掩盖); None = 当日无数据。
+
+        活跃标的是当日分区出现过的股票或本会话响应出现过的股票; 从未成交的停牌股不在其中。
+        任何异常按无数据处理 → 本轮走全天修复 (unknown 口径由 _select_mode 单独拦截)。
         """
         with contextlib.suppress(Exception):
-            part = (
-                self._repo.store.data_dir / "kline_minute"
-                / f"date={cn_today().isoformat()}" / "part.parquet"
-            )
-            if not part.exists():
+            latest = self._today_symbol_latest()
+            if not latest:
                 return None
-            mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
-            if mx is None:
-                return None
+            now = cn_now().replace(tzinfo=None)
             # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比
-            return (cn_now().replace(tzinfo=None) - mx).total_seconds() / 60
+            return max((now - m).total_seconds() / 60 for m in latest.values())
         return None
+
+    def _lagging_active_symbols(self) -> set[str]:
+        cutoff = self._fresh_after()
+        return {s for s, m in self._today_symbol_latest().items() if m < cutoff}
 
     def _select_mode(self) -> str:
         """选轮次模式: 稳态增量 (universe 单请求) vs 全天修复 (burst 脉冲)。
 
-        当日已有数据且覆盖滞后 ≤ _REPAIR_LAG_MINUTES (≈ 3 根余量) → 增量;
-        冷启动 / 断档超阈值 / 连续空轮 → 全天修复。
+        - PR #322 `bar_convention == unknown`: 禁止因覆盖滞后/空轮升级触发自动全量补拉, 保持增量。
+        - 少量 (<10%) 活跃标的滞后 → 仍走稳态增量, 由 _repair_symbol_coverage 逐只定向补拉;
+        - 冷启动 / 大面积 (≥10%) 覆盖滞后 / 连续空轮 → 全天修复。
         """
+        if self._bar_convention_unknown():
+            return "increment"
         if self._empty_rounds >= _EMPTY_ROUNDS_TO_REPAIR:
             return "full"
         lag = self._today_coverage_lag_minutes()
-        if lag is None or lag > _REPAIR_LAG_MINUTES:
+        if lag is None:
+            return "full"
+        if lag > _REPAIR_LAG_MINUTES:
+            scope_n = len(self._confirmed_symbols or ()) or len(self._active_symbols)
+            lagging_n = len(self._lagging_active_symbols() | self._coverage_gaps)
+            if lagging_n and scope_n and (1.0 - lagging_n / scope_n) >= _INCREMENT_MIN_COVERAGE:
+                return "increment"
             return "full"
         return "increment"
+
+    def _catchup_targets_from_stats(
+        self,
+        stats: dict[str, tuple[datetime, datetime, int]],
+        inc_symbols: set[str],
+    ) -> set[str]:
+        """从逐只 (首根, 尾根, 去重根数) 推导需要全日定向补拉的标的集合。"""
+        cutoff = self._fresh_after()
+        lead_h, lead_m = _LEADING_FIRST_BAR_LATEST_HM
+        now_naive = cn_now().replace(tzinfo=None)
+        lead_cutoff = now_naive.replace(hour=lead_h, minute=lead_m, second=0, microsecond=0)
+        targets: set[str] = set()
+        for s, (lo, hi, n) in stats.items():
+            if hi < cutoff:
+                targets.add(s)
+                continue
+            missing_inside = max(0, self._trading_minutes_between(lo, hi) - (n - 1))
+            if missing_inside > _GAP_TOLERANCE_BARS:
+                targets.add(s)
+                continue
+            if lo > lead_cutoff and self._verified_leading.get(s) != lo:
+                targets.add(s)
+        # 本会话已活跃但当轮完全未报出且磁盘无当日行的标的, 一并定向补拉
+        active_today = set(self._active_symbols) if self._active_day == cn_today() else set()
+        targets.update((active_today - set(stats) - self._verified_missing) - inc_symbols)
+        # 确认范围内本地完全无当日行且增量也未返回的标的 (如重启前首轮拉取失败): 占比 ≤10% 时
+        # 每只标的当日至多一次全日定向核实 (停牌股核实一次后入 _verified_missing, 不重复打源)。
+        expected = set(self._confirmed_symbols or ())
+        missing_all = expected - set(stats) - self._verified_missing
+        budget = max(1, int(len(expected) * (1 - _INCREMENT_MIN_COVERAGE))) if expected else 0
+        if stats and missing_all and len(missing_all) <= budget:
+            targets.update(missing_all - inc_symbols)
+        return targets
+
+    def _fetch_symbol_catchup(
+        self,
+        targets: set[str],
+        custom: object | None,
+        provider_name: str,
+    ) -> tuple[pl.DataFrame, int, set[str]]:
+        """对目标标的调用小批量全日窗口拉取 (同一标的 60s 内至多 1 次定向尝试防限流)。"""
+        from app.services import kline_sync
+
+        now_ts = cn_now().timestamp()
+        todo = [
+            s for s in sorted(targets)
+            if now_ts - self._catchup_throttle.get(s, float("-inf")) >= _CATCHUP_RETRY_INTERVAL_S
+        ]
+        if not todo:
+            return pl.DataFrame(), 0, set()
+        # 记录本轮尝试时刻: 即便源头失败/停牌数据未变化, 也至少间隔 60s 才重试同一标的
+        for s in todo:
+            self._catchup_throttle[s] = now_ts
+        if custom is not None:
+            extra_df, extra_req = kline_sync.fetch_intraday_custom_batch(custom, provider_name, todo)
+        else:
+            capset = getattr(self._app_state, "capabilities", None) if self._app_state else None
+            extra_df, extra_req = kline_sync.fetch_intraday_full_market_burst(todo, capset)
+        return extra_df, extra_req, set(todo)
+
+    def _repair_symbol_coverage(
+        self,
+        custom: object | None,
+        provider_name: str,
+        df: pl.DataFrame,
+    ) -> tuple[pl.DataFrame, int, set[str]]:
+        """增量响应按逐只覆盖校验并合并定向补拉结果 (单次原子写盘前合并, 不制造重复 bar)。"""
+        if df.is_empty() or "datetime" not in df.columns or self._bar_convention_unknown():
+            return df, 0, set()
+        day = cn_today()
+        today_df = df.filter(pl.col("datetime").dt.date() == day)
+        disk_pairs = self._today_pair_frame()
+        today_pairs = today_df.select(pl.col("symbol").cast(pl.Utf8), "datetime")
+        if disk_pairs.is_empty():
+            pairs = today_pairs
+        else:
+            pairs = pl.concat(
+                [disk_pairs.select("symbol", "datetime"), today_pairs],
+                how="vertical_relaxed",
+            )
+        stats = self._pair_stats(pairs)
+        inc_symbols = set(today_df["symbol"].cast(pl.Utf8).unique().to_list()) if not today_df.is_empty() else set()
+        targets = self._catchup_targets_from_stats(stats, inc_symbols)
+        if not targets:
+            return df, 0, set()
+        extra_df, extra_req, attempted = self._fetch_symbol_catchup(targets, custom, provider_name)
+        self._verified_missing.update(attempted - set(stats))
+        extra_today = (
+            extra_df.filter(pl.col("datetime").dt.date() == day)
+            if not extra_df.is_empty() and "datetime" in extra_df.columns
+            else pl.DataFrame()
+        )
+        if extra_today.is_empty():
+            return df, extra_req, attempted
+        # 已做全日补拉核实: 以合并后的最早首根时间登记, 防同一真实晚开/停牌标的每轮重复补前段
+        pre_probe = self._pair_stats(pairs)
+        extra_stats = self._pair_stats(extra_today)
+        for s in attempted:
+            lo_candidates = [
+                x for x in (pre_probe.get(s, (None,))[0], extra_stats.get(s, (None,))[0])
+                if x is not None
+            ]
+            if lo_candidates:
+                self._verified_leading[s] = min(lo_candidates)
+        merged = pl.concat([df, extra_today], how="diagonal_relaxed")
+        return merged, extra_req, attempted
 
     def _run_round(self) -> None:
         from app.services import kline_sync
 
         t0 = time.perf_counter()
         custom, provider_name = self._resolve_custom()
+        self._restore_active_from_today()
+        self._restore_confirmed_scope()
         mode = self._select_mode()
         if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
             # 无廉价增量端点的源: 增量轮退化为修复轮 (全天批量幂等覆盖, 数据不丢)
@@ -325,8 +648,8 @@ class MinuteRefreshService:
                     capset = getattr(self._app_state, "capabilities", None) if self._app_state else None
                     df, requests = kline_sync.fetch_intraday_full_market_burst(symbols, capset)
             fetch_ms = (time.perf_counter() - fetch_started) * 1000
-            self._state.last_requests = requests
             if df.is_empty():
+                self._state.last_requests = requests
                 self._empty_rounds += 1
                 self._state.last_error = f"intraday {mode} returned no data"
                 logger.warning(
@@ -335,12 +658,37 @@ class MinuteRefreshService:
                 )
                 return
             self._empty_rounds = 0
+            extra_requests = 0
+            attempted: set[str] = set()
+            if mode == "increment":
+                df, extra_requests, attempted = self._repair_symbol_coverage(
+                    custom, provider_name, df,
+                )
+            self._state.last_requests = requests + extra_requests
+            self._state.last_symbols = df["symbol"].n_unique() if not df.is_empty() else 0
             write_started = time.perf_counter()
             written = kline_sync._write_minute_partition(
                 df, self._repo.store.data_dir / "kline_minute",
             )
             self._record_raw_day_sidecar(df, written)
             write_ms = (time.perf_counter() - write_started) * 1000
+            day = cn_today()
+            self._record_active(df, day)
+            if mode == "full":
+                self._confirmed_symbols = list(symbols)
+                self._coverage_gaps = set()
+            elif attempted:
+                # 以真实落盘后分区尾根刷新未消除缺口集合 (供节流重试与状态观测)
+                post_latest = {
+                    s: hi for s, (_lo, hi, _n) in self._pair_stats(self._today_pair_frame()).items()
+                }
+                cutoff = self._fresh_after()
+                self._coverage_gaps = {
+                    s for s in attempted
+                    if s not in post_latest or post_latest[s] < cutoff
+                }
+            else:
+                self._coverage_gaps = set()
 
         self._state.rounds += 1
         self._state.last_round_at = time.time()
@@ -442,6 +790,8 @@ class MinuteRefreshService:
             "last_symbols": self._state.last_symbols,
             "last_requests": self._state.last_requests,
             "last_mode": self._state.last_mode,
+            "coverage_gaps": len(self._coverage_gaps),
+            "active_symbols": len(self._active_symbols),
             "next_round_at": self._state.next_round_at,
             "last_error": self._state.last_error,
         }
