@@ -56,7 +56,9 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function isIsoDate(value: unknown): value is string {
-  return typeof value === 'string' && ISO_DATE_RE.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false
+  const d = new Date(`${value}T00:00:00Z`)
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value
 }
 
 function isIso8601(value: unknown): value is string {
@@ -146,6 +148,12 @@ export function validateMarketStateEnvelopeInput(input: unknown): EnvelopeValida
   if (obj.rule_version !== null && !isNonEmptyString(obj.rule_version)) errors.push('rule_version 非法')
   if (typeof obj.stale !== 'boolean') errors.push('stale 必须为布尔值')
   if (!isFreshnessStatus(obj.freshness_status)) errors.push('freshness_status 非法')
+  if (
+    obj.freshness_status === 'fresh'
+    && (obj.stale === true || obj.as_of === null || obj.source_snapshot_hash === null)
+  ) {
+    errors.push('freshness_status=fresh 与 stale=true / as_of=null / source_snapshot_hash=null 自相矛盾')
+  }
   if (obj.event_anchors_sha256 !== null && !isNonEmptyString(obj.event_anchors_sha256)) {
     errors.push('event_anchors_sha256 非法')
   }

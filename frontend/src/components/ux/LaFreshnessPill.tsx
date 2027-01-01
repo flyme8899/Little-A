@@ -1,4 +1,4 @@
-import type { FreshnessStatus } from '@/utils/marketStateEnvelope'
+import type { FreshnessStatus } from '@/lib/marketStateEnvelope'
 
 export interface LaFreshnessPillProps {
   readonly status: FreshnessStatus

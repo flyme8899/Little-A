@@ -1,4 +1,4 @@
-import type { MarketStateEnvelope } from '@/utils/marketStateEnvelope'
+import type { MarketStateEnvelope } from '@/lib/marketStateEnvelope'
 import { LaFreshnessPill } from './LaFreshnessPill'
 
 export interface LaEnvelopeInspectorCardProps {
@@ -14,8 +14,22 @@ export function LaEnvelopeInspectorCard({ envelope, title = '当前血缘上下�
     { key: '标的', value: envelope?.symbol ?? EMPTY_TEXT },
     { key: 'source_as_of', value: envelope?.as_of ?? EMPTY_TEXT },
     { key: 'decision_cutoff', value: envelope?.decision_cutoff ?? EMPTY_TEXT },
-    { key: 'adjustment', value: envelope?.adjustment ?? EMPTY_TEXT },
-    { key: 'share_asof_mode', value: envelope?.share_asof_mode ?? EMPTY_TEXT },
+    {
+      key: 'adjustment',
+      value: envelope?.adjustment === 'none'
+        ? '不复权'
+        : envelope?.adjustment === 'forward'
+          ? '前复权'
+          : EMPTY_TEXT,
+    },
+    {
+      key: 'share_asof_mode',
+      value: envelope?.share_asof_mode === 'display_compat'
+        ? '展示兼容'
+        : envelope?.share_asof_mode === 'strict_pit'
+          ? '严格时点'
+          : EMPTY_TEXT,
+    },
     { key: 'source_snapshot_hash', value: envelope?.source_snapshot_hash ?? EMPTY_TEXT },
   ]
   return (

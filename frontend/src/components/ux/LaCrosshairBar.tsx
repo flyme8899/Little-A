@@ -20,12 +20,14 @@ export function LaCrosshairBar({ symbol, barTime, price, changePct, adjustment, 
     : typeof changePct === 'number'
       ? (Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : null)
       : changePct
+  const pctNum = pct === null ? null : Number.parseFloat(pct)
+  const pctArrow = pctNum === null || !Number.isFinite(pctNum) ? '' : pctNum > 0 ? '▲ ' : pctNum < 0 ? '▼ ' : ''
   return (
     <div className="la-crosshair-bar" data-testid="la-crosshair-bar" role="status" aria-live="off">
       <span className="la-num">{symbol ?? '--'}</span>
       <span className="la-num">{barTime ?? '--'}</span>
       <span className="la-num">价 {fmtNum(price)}</span>
-      <span className="la-num">{pct === null ? '涨跌 --' : `${pct.startsWith('-') ? '▼' : '▲'} ${pct}`}</span>
+      <span className="la-num">{pct === null ? '涨跌 --' : `${pctArrow}${pct}`}</span>
       {adjustment && <span className="la-num">{adjustment === 'none' ? '不复权' : '前复权'}</span>}
       {children}
     </div>

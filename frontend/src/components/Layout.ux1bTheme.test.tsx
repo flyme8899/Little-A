@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
@@ -7,11 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Layout } from './Layout'
 import { clearRawStorageItems, getRawStorageItem, storage } from '@/lib/storage'
 import { UX1B_THEME_LOCAL_STORAGE_KEY, UX1B_THEME_MODE_LOCAL_STORAGE_KEY, resolveUx1bThemeEnabled } from '@/lib/ux1bThemeFlag'
-import { createMarketStateEnvelope, deriveFreshnessStatus } from '@/utils/marketStateEnvelope'
+import { createMarketStateEnvelope, deriveFreshnessStatus } from '@/lib/marketStateEnvelope'
 import { LaFreshnessPill } from './ux/LaFreshnessPill'
 import { LaStatePlaceholder } from './ux/LaStatePlaceholder'
 import { LaRiskBadge } from './ux/LaRiskBadge'
 import { LaEnvelopeInspectorCard } from './ux/LaEnvelopeInspectorCard'
+import { LaCrosshairBar } from './ux/LaCrosshairBar'
+import { LaTopStatusBar } from './ux/LaTopStatusBar'
 
 const layoutState = vi.hoisted(() => ({ isDesktop: true, streamStatus: 'connected', streamDataStatus: 'fresh' }))
 const outletLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
@@ -166,7 +170,7 @@ describe('PR-UX1B-visual 独立子开关与 OFF 物理四零', () => {
     const overlay = document.getElementById('la-overlay-root')
     expect(rootEl?.getAttribute('data-la-theme')).toBe('dark')
     expect(overlay?.getAttribute('data-la-theme')).toBe('dark')
-    expect(host.querySelector('[data-testid="la-top-status-bar"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-testid="la-top-status-bar"]').length).toBe(1)
     expect(document.documentElement.hasAttribute('data-la-theme')).toBe(false)
     expect(getRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBeNull()
 
@@ -249,6 +253,71 @@ describe('PR-UX1B-visual 原语与不可变 MarketStateEnvelope', () => {
     expect(host.querySelector('svg')).not.toBeNull()
     act(() => { root.render(<LaEnvelopeInspectorCard envelope={null} />) })
     expect(host.textContent).toContain('不可用')
+    expect(host.textContent?.toLowerCase()).not.toContain('unknown')
+  })
+})
+
+describe('PR-UX1B-visual 送审前加固反例', () => {
+  it('UX-0 ON + UX-1B OFF 时仅 1 份命令面板、1 套 Cmd+K 监听，切换 ON↔OFF 不重挂 Outlet', () => {
+    renderLayout('/?ux_preview=1')
+    expect(host.querySelectorAll('[data-testid="ux-command-backdrop"]').length).toBe(0)
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
+    expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)
+    expect(document.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(0)
+    expect(outletLifecycle.mounts).toBe(1)
+    expect(outletLifecycle.unmounts).toBe(0)
+  })
+
+  it('CSS 复合作用域选择器匹配真实元素且修正重试按钮焦点环类名', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/laDesignTokens.css'), 'utf8')
+    expect(css).toContain(':where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme])')
+    expect(css).not.toContain(':where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root)')
+    expect(css).not.toContain('.la-placeholder__retry')
+    expect(css).toContain('.la-state-placeholder__retry:focus-visible')
+    renderLayout('/?ux_preview=1&ux_theme=1')
+    const shell = host.querySelector<HTMLElement>('[data-la-shell="true"]')
+    expect(shell?.classList.contains('la-ux-scope')).toBe(true)
+    expect(shell?.hasAttribute('data-la-theme')).toBe(true)
+    expect(document.getElementById('la-overlay-root')?.hasAttribute('data-la-theme')).toBe(true)
+    expect(shell?.matches(':where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme])')).toBe(true)
+    expect(document.getElementById('la-overlay-root')?.matches(':where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme])')).toBe(true)
+  })
+
+  it('Envelope 校验拒绝 2026-02-31 日历回环与 fresh 自相矛盾状态', () => {
+    const base = {
+      symbol: null, interval: null, as_of: '2026-12-31', decision_cutoff: null,
+      adjustment: 'none' as const, share_asof_mode: 'display_compat' as const,
+      source_snapshot_hash: 'abc123', input_snapshot_hash: null, rule_version: null,
+      stale: false, freshness_status: 'fresh' as const, event_anchors_sha256: null,
+      created_at: '2026-12-31T15:00:00+08:00', stale_after: null,
+    }
+    expect(() => createMarketStateEnvelope({ ...base, as_of: '2026-02-31' })).toThrow()
+    expect(() => createMarketStateEnvelope({ ...base, stale: true })).toThrow()
+    expect(() => createMarketStateEnvelope({ ...base, as_of: null })).toThrow()
+    expect(() => createMarketStateEnvelope({ ...base, source_snapshot_hash: null })).toThrow()
+    expect(createMarketStateEnvelope(base).freshness_status).toBe('fresh')
+  })
+
+  it('0 涨跌幅无上涨箭头、unavailable 不显示非过期、检查器中文口径', () => {
+    act(() => { root.render(<LaCrosshairBar symbol="000001.SH" barTime="2026-12-31" price={10} changePct={0} adjustment="none" />) })
+    expect(host.textContent).not.toContain('▲')
+    expect(host.textContent).toContain('+0.00%')
+    act(() => { root.render(<LaCrosshairBar symbol="000001.SH" barTime="2026-12-31" price={10} changePct={-1.2} adjustment="none" />) })
+    expect(host.textContent).toContain('▼')
+    act(() => { root.render(<LaTopStatusBar theme="dark" onToggleTheme={() => {}} sourceAsOf={null} dataStatus="unavailable" stale={false} />) })
+    expect(host.textContent).toContain('口径待核')
+    expect(host.textContent).not.toContain('非过期')
+    const env = createMarketStateEnvelope({
+      symbol: '000001.SH', interval: 'day', as_of: '2026-12-31', decision_cutoff: null,
+      adjustment: 'forward', share_asof_mode: 'strict_pit', source_snapshot_hash: null,
+      input_snapshot_hash: null, rule_version: null, stale: true, freshness_status: 'stale',
+      event_anchors_sha256: null, created_at: '2026-12-31T15:00:00+08:00', stale_after: null,
+    })
+    act(() => { root.render(<LaEnvelopeInspectorCard envelope={env} />) })
+    expect(host.textContent).toContain('前复权')
+    expect(host.textContent).toContain('严格时点')
     expect(host.textContent?.toLowerCase()).not.toContain('unknown')
   })
 })

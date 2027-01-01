@@ -13,7 +13,7 @@ import {
 } from './uxMasterPreviewFlag'
 import {
   getRawStorageItem,
-  setRawStorageItem,
+  trySetRawStorageItem,
 } from './storage'
 import type { KVStoreLike } from './uiV9Flags'
 
@@ -164,9 +164,12 @@ function subscribeState(state: Ux1bThemeStoreState, onChange: () => void): () =>
   }
   return () => {
     state.subscribers.delete(onChange)
-    if (state.subscribers.size === 0 && state.storageListener) {
-      if (typeof window !== 'undefined') window.removeEventListener('storage', state.storageListener)
-      state.storageListener = null
+    if (state.subscribers.size === 0) {
+      if (state.storageListener) {
+        if (typeof window !== 'undefined') window.removeEventListener('storage', state.storageListener)
+        state.storageListener = null
+      }
+      if (state === nullStoreState) nullStoreState = null
     }
   }
 }
@@ -201,7 +204,9 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
       localPref: string | null
       sessionPref: string | null
       modeRaw: string | null
+      modeSessionRaw: string | null
       masterUrl: boolean | null
+      masterEnabled: boolean
       snap: { enabled: boolean; mode: LaThemeMode }
     } | null = null
     return (): { enabled: boolean; mode: LaThemeMode } => {
@@ -209,6 +214,7 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
       const localPref = getStoreItem(localStore, UX1B_THEME_LOCAL_STORAGE_KEY)
       const sessionPref = getSessionItem(UX1B_THEME_LOCAL_STORAGE_KEY)
       const modeRaw = getStoreItem(localStore, UX1B_THEME_MODE_LOCAL_STORAGE_KEY)
+      const modeSessionRaw = getSessionItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)
       const masterUrl = readUxMasterUrlParam(search)
       const masterEnabled = masterUrl !== null
         ? masterUrl
@@ -218,7 +224,7 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
             ? false
             : getStoreItem(localStore, UX_MASTER_LOCAL_STORAGE_KEY) === '1'
       const enabled = resolveUx1bThemeEnabled(masterEnabled, search, localPref, sessionPref)
-      const mode = enabled ? resolveUx1bThemeMode(modeRaw) : UX1B_THEME_DEFAULT_MODE
+      const mode = enabled ? resolveUx1bThemeMode(modeRaw ?? modeSessionRaw) : UX1B_THEME_DEFAULT_MODE
       if (
         cached
         && cached.version === state.version
@@ -226,12 +232,14 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
         && cached.localPref === localPref
         && cached.sessionPref === sessionPref
         && cached.modeRaw === modeRaw
+        && cached.modeSessionRaw === modeSessionRaw
         && cached.masterUrl === masterUrl
+        && cached.masterEnabled === masterEnabled
       ) {
         return cached.snap
       }
       const snap = { enabled, mode }
-      cached = { version: state.version, search, localPref, sessionPref, modeRaw, masterUrl, snap }
+      cached = { version: state.version, search, localPref, sessionPref, modeRaw, modeSessionRaw, masterUrl, masterEnabled, snap }
       return snap
     }
   }, [localStore, state])
@@ -240,10 +248,14 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   const writeEnabled = useCallback((next: boolean) => {
-    let localOk = localStore !== null
+    let localOk: boolean
     try {
-      if (localStore) localStore.setItem(UX1B_THEME_LOCAL_STORAGE_KEY, next ? '1' : '0')
-      else setRawStorageItem(UX1B_THEME_LOCAL_STORAGE_KEY, next ? '1' : '0')
+      if (localStore) {
+        localStore.setItem(UX1B_THEME_LOCAL_STORAGE_KEY, next ? '1' : '0')
+        localOk = true
+      } else {
+        localOk = trySetRawStorageItem(UX1B_THEME_LOCAL_STORAGE_KEY, next ? '1' : '0')
+      }
     } catch {
       localOk = false
     }
@@ -263,12 +275,19 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
   const disableTheme = useCallback(() => writeEnabled(false), [writeEnabled])
   const setMode = useCallback((mode: LaThemeMode) => {
     if (!snap.enabled) return
+    let localOk: boolean
     try {
-      if (localStore) localStore.setItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
-      else setRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
+      if (localStore) {
+        localStore.setItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
+        localOk = true
+      } else {
+        localOk = trySetRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
+      }
     } catch {
-      setSessionItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
+      localOk = false
     }
+    if (localOk) removeSessionItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)
+    else setSessionItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY, mode)
     bump(state)
   }, [localStore, snap.enabled, state])
 

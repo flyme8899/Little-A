@@ -2,7 +2,7 @@ import { useCallback, type ReactNode } from 'react'
 import { Sun, Moon, Search } from 'lucide-react'
 import type { LaThemeMode } from '@/lib/ux1bThemeFlag'
 import { LaFreshnessPill } from './LaFreshnessPill'
-import type { FreshnessStatus } from '@/utils/marketStateEnvelope'
+import type { FreshnessStatus } from '@/lib/marketStateEnvelope'
 
 export interface LaTopStatusBarProps {
   readonly theme: LaThemeMode
@@ -40,7 +40,13 @@ export function LaTopStatusBar({
         </span>
         <LaFreshnessPill status={dataStatus} />
         <span className="la-pill la-pill--unavailable la-num" data-stale={stale ? 'true' : 'false'}>
-          {stale ? '昨日口径' : '非过期'}
+          {dataStatus === 'unavailable'
+            ? '口径待核'
+            : stale
+              ? '昨日口径'
+              : sourceAsOf
+                ? '当前口径'
+                : '口径待核'}
         </span>
         {children}
       </div>

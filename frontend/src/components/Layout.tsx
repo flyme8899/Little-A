@@ -75,7 +75,7 @@ import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
 import { UiV9LocalStoreContext, useEtfCenterFlag, useUiV9WorkspaceNavFlag, type KVStoreLike } from '@/lib/uiV9Flags'
 import { useUx1bThemeFlag } from '@/lib/ux1bThemeFlag'
-import { deriveFreshnessStatus } from '@/utils/marketStateEnvelope'
+import { deriveFreshnessStatus } from '@/lib/marketStateEnvelope'
 import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
 import { useUxDerivedSubFlagEnabled, useUxMasterPreviewFlag } from '@/lib/uxMasterPreviewFlag'
 import { buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
@@ -153,37 +153,6 @@ function ThemeToggle() {
   )
 }
 
-/** Wave UX-1B 顶栏与命令面板桥：读取浮层宿主，保证 Portal 主题同步。 */
-function LaTopStatusBarBridge({
-  theme,
-  onToggleTheme,
-  onOpenCommandPalette,
-  onDisableThemePreview,
-  sourceAsOf,
-  dataStatus,
-  stale,
-}: {
-  theme: 'dark' | 'light'
-  onToggleTheme: (mode: 'dark' | 'light') => void
-  onOpenCommandPalette: () => void
-  onDisableThemePreview: () => void
-  sourceAsOf: string | null
-  dataStatus: ReturnType<typeof deriveFreshnessStatus>
-  stale: boolean
-}) {
-  return (
-    <LaTopStatusBar
-      theme={theme}
-      onToggleTheme={onToggleTheme}
-      sourceAsOf={sourceAsOf}
-      dataStatus={dataStatus}
-      stale={stale}
-      onOpenCommandPalette={onOpenCommandPalette}
-      onDisableThemePreview={onDisableThemePreview}
-    />
-  )
-}
-
 function CommandPaletteOverlayBridge({
   open,
   onOpenChange,
@@ -197,19 +166,13 @@ function CommandPaletteOverlayBridge({
 }) {
   const overlay = useOverlayRoot()
   return (
-    <>
-      <UxCommandPaletteHost
-        open={open}
-        onOpenChange={onOpenChange}
-        localStore={localStore}
-        onBeforeOpen={onBeforeOpen}
-        overlayContainer={overlay?.overlayContainer ?? null}
-      />
-      {/* 同步镜像仅供外部查询测试钩子：ON 时且仅面板打开时渲染，OFF 态 0 节点 */}
-      {overlay?.overlayContainer && open && (
-        <span className="la-sr-only" data-testid="ux-command-palette" aria-hidden="true" />
-      )}
-    </>
+    <UxCommandPaletteHost
+      open={open}
+      onOpenChange={onOpenChange}
+      localStore={localStore}
+      onBeforeOpen={onBeforeOpen}
+      overlayContainer={overlay?.overlayContainer ?? null}
+    />
   )
 }
 
@@ -510,7 +473,6 @@ export function Layout() {
     [etfDerivedEnabled, newsDerivedEnabled],
   )
   const [commandOpen, setCommandOpen] = useState(false)
-  const [ux1bThemeState, setUx1bThemeState] = useState<{ enabled: boolean; mode: 'dark' | 'light' } | null>(null)
   useEffect(() => { if (!masterUxEnabled) setCommandOpen(false) }, [masterUxEnabled])
   const exitMasterPreview = () => {
     setCommandOpen(false)
@@ -608,12 +570,8 @@ export function Layout() {
   // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
   const streamStatus = useQuoteStreamStatus()
   const streamDataStatus = useQuoteStreamDataStatus()
-  const ux1bActive = ux1bThemeState?.enabled === true
-  const ux1bMode = ux1bThemeState?.mode ?? 'dark'
-  // 仅在客户端挂载后按用户已有显式设置计算 UX-1B 主题；OFF 态 0 写入、0 主题属性。
-  useEffect(() => {
-    setUx1bThemeState({ enabled: ux1bTheme.enabled, mode: ux1bTheme.mode })
-  }, [ux1bTheme.enabled, ux1bTheme.mode])
+  const ux1bActive = ux1bTheme.enabled
+  const ux1bMode = ux1bTheme.mode
   const ux1bDataStatus = deriveFreshnessStatus({
     as_of: null,
     hasValidData: false,
@@ -774,7 +732,7 @@ export function Layout() {
     <div
       className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope')}
       data-la-theme={ux1bActive ? ux1bMode : undefined}
-      data-la-shell={ux1bTheme.enabled ? 'true' : undefined}
+      data-la-shell={ux1bActive ? 'true' : undefined}
       style={{ gridTemplateColumns: isDesktop && !overlayPreview ? (navState === 'expanded' ? '14rem 1fr' : navState === 'rail' ? '3.5rem 1fr' : '0 1fr') : '1fr' }}
     >
       {/* 移动端抽屉遮罩 */}
@@ -1245,7 +1203,7 @@ export function Layout() {
       >
         {ux1bActive && (
           <div className="la-top-status-bar" style={{ position: 'sticky', top: 0, zIndex: 30 }}>
-            <LaTopStatusBarBridge
+            <LaTopStatusBar
               theme={ux1bMode}
               onToggleTheme={ux1bTheme.setMode}
               onOpenCommandPalette={() => setCommandOpen(true)}
@@ -1332,29 +1290,17 @@ export function Layout() {
         : uiV9Enabled
           ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
           : null}
-      {ux1bActive && (
-        <LaTopStatusBarBridge
-          theme={ux1bMode}
-          onToggleTheme={ux1bTheme.setMode}
-          onOpenCommandPalette={() => setCommandOpen(true)}
-          onDisableThemePreview={ux1bTheme.disableTheme}
-          sourceAsOf={null}
-          dataStatus={ux1bDataStatus}
-          stale={false}
-        />
-      )}
-      <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive}>
-        {masterUxEnabled && (
-          <CommandPaletteOverlayBridge
-            open={commandOpen}
-            onOpenChange={setCommandOpen}
-            localStore={uiV9LocalStore}
-            onBeforeOpen={() => setDrawerOpen(false)}
-          />
-        )}
-      </OverlayRootProvider>
+      <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive} />
       {masterUxEnabled && !ux1bActive && (
         <UxCommandPaletteHost
+          open={commandOpen}
+          onOpenChange={setCommandOpen}
+          localStore={uiV9LocalStore}
+          onBeforeOpen={() => setDrawerOpen(false)}
+        />
+      )}
+      {masterUxEnabled && ux1bActive && (
+        <CommandPaletteOverlayBridge
           open={commandOpen}
           onOpenChange={setCommandOpen}
           localStore={uiV9LocalStore}

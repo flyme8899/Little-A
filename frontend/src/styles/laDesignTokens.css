@@ -111,7 +111,7 @@
     --la-crosshair-height: 28px;
   }
 
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) {
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) {
     background-color: var(--la-bg-surface);
     color: var(--la-text-primary);
     font-size: 1rem;
@@ -119,9 +119,9 @@
     min-width: 0;
   }
 
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) *,
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) *::before,
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) *::after {
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) *,
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) *::before,
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) *::after {
     min-width: 0;
     box-sizing: border-box;
   }
@@ -137,9 +137,9 @@
     outline-offset: 2px;
   }
 
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) input,
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) select,
-  :where([data-la-theme]) :where(.la-ux-scope, #la-overlay-root) textarea {
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) input,
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) select,
+  :where(.la-ux-scope[data-la-theme], #la-overlay-root[data-la-theme]) textarea {
     font-size: 1rem;
     min-width: 0;
     background-color: var(--la-bg-inset);
@@ -200,7 +200,7 @@
 
   .la-top-status-bar__button:focus-visible,
   .la-pill:focus-visible,
-  .la-placeholder__retry:focus-visible {
+  .la-state-placeholder__retry:focus-visible {
     outline: 2px solid var(--la-focus-ring);
     outline-offset: 2px;
   }
@@ -424,7 +424,7 @@
   :where([data-la-theme]) .la-focusable:focus-visible,
   :where([data-la-theme]) .la-top-status-bar__button:focus-visible,
   :where([data-la-theme]) .la-pill:focus-visible,
-  :where([data-la-theme]) .la-placeholder__retry:focus-visible {
+  :where([data-la-theme]) .la-state-placeholder__retry:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
   }

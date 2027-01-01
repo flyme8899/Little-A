@@ -18,7 +18,7 @@ export function useOverlayRoot(): OverlayRootContextValue | null {
 export interface OverlayRootProviderProps {
   readonly theme: LaThemeMode
   readonly enabled: boolean
-  readonly children: ReactNode
+  readonly children?: ReactNode
 }
 
 /**

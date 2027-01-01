@@ -46,11 +46,19 @@ export function getRawStorageItem(key: string): string | null {
   }
 }
 
-/** 原始字符串写入（不 JSON.stringify），异常静默忽略。 */
-export function setRawStorageItem(key: string, value: string): void {
+/** 原始字符串写入（不 JSON.stringify），返回写入是否成功，异常静默忽略。 */
+export function trySetRawStorageItem(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value)
-  } catch { /* ignore */ }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 原始字符串写入（不 JSON.stringify），异常静默忽略。 */
+export function setRawStorageItem(key: string, value: string): void {
+  trySetRawStorageItem(key, value)
 }
 
 /** 清空原始存储（主要供测试隔离使用），异常静默忽略。 */
