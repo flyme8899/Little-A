@@ -429,8 +429,27 @@ export function Layout() {
   // 自选分组 — 仅当用户开启「显示在侧边栏」时拉取
   const groupsInNav = prefs?.watchlist_groups_in_nav ?? false
   const location = useLocation()
-  const brand = resolveAppBrand()
-  // 与 main@4f0dd8ea 基线同源：brand 每次渲染稳定，仅标题字段变化时重设 document.title。
+  const rawBrand = resolveAppBrand()
+  const brand = useMemo(
+    () => ({
+      name: rawBrand.name,
+      zhName: rawBrand.zhName,
+      tagline: rawBrand.tagline,
+      pageTitle: rawBrand.pageTitle,
+      shortTitle: rawBrand.shortTitle,
+      ariaLabel: rawBrand.ariaLabel,
+      isCustom: rawBrand.isCustom,
+    }),
+    [
+      rawBrand.name,
+      rawBrand.zhName,
+      rawBrand.tagline,
+      rawBrand.pageTitle,
+      rawBrand.shortTitle,
+      rawBrand.ariaLabel,
+      rawBrand.isCustom,
+    ],
+  )
   useEffect(() => {
     document.title = formatDocumentTitle(location.pathname, brand)
   }, [location.pathname, brand])
@@ -1330,4 +1349,3 @@ export function Layout() {
     </UiV9LocalStoreContext.Provider>
   )
 }
-
