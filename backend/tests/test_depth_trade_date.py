@@ -9,6 +9,7 @@ backend/tests/test_depth_trade_date.py 与 backend/app/services/depth_service.py
 from __future__ import annotations
 
 import math
+import os
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -360,3 +361,114 @@ def test_m_alert_contract_unchanged_for_valid_books(tmp_path, monkeypatch):
     opened = svc.get_sealed_map(DAY, False)[UP]
     assert opened["state"] == SEALED_STATE_OPENED and opened["vol"] is None
     assert not math.isnan(opened["age"])
+
+
+def test_partition_cache_version_includes_dev_ino_ctime_ns(tmp_path, monkeypatch):
+    """显式断言缓存指纹为 (st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size)。"""
+    path = _file(tmp_path)
+    path.parent.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": [UP], "sealed_up": [True], "bid1_vol": [10.0], "fetched_at": [STAMP.timestamp()],
+    }).write_parquet(path)
+    monkeypatch.setattr("app.services.depth_service.cn_now", lambda: STAMP)
+
+    captured: list[tuple[int, ...]] = []
+    real_reader = depth_module._read_checked_partition
+
+    def _spy(p, day, version):
+        captured.append(version)
+        return real_reader(p, day, version)
+
+    monkeypatch.setattr(depth_module, "_read_checked_partition", _spy)
+    svc = _service(tmp_path)
+    assert svc.get_sealed_map(DAY, False)[UP]["sealed"] is True
+    st = path.stat()
+    assert captured and captured[-1] == (
+        st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size,
+    )
+
+
+def test_partition_same_size_and_forced_mtime_rapid_replace_35x(tmp_path, monkeypatch):
+    """同字节尺寸且强制同一 mtime_ns 快速 os.replace 35 轮仍全部重读到新内容。"""
+    monkeypatch.setattr("app.services.depth_service.cn_now", lambda: STAMP)
+    path = _file(tmp_path)
+    path.parent.mkdir(parents=True)
+    svc = _service(tmp_path)
+    fixed_mtime = int(STAMP.timestamp() * 1_000_000_000)
+
+    for i in range(35):
+        stamp = STAMP.timestamp() if i % 2 == 0 else LAST.timestamp()
+        replacement = path.with_suffix(".new")
+        pl.DataFrame({
+            "symbol": [UP], "sealed_up": [True], "bid1_vol": [10.0], "fetched_at": [stamp],
+        }).write_parquet(replacement)
+        os.utime(replacement, ns=(fixed_mtime, fixed_mtime))
+        size = replacement.stat().st_size
+        os.replace(replacement, path)
+        st = path.stat()
+        assert st.st_size == size and st.st_mtime_ns == fixed_mtime
+
+        expected_valid = i % 2 == 0
+        assert svc.is_sealed_ready(DAY) is expected_valid, f"round {i}"
+        got = svc.get_sealed_map(DAY, False)
+        assert (UP in got) is expected_valid, f"round {i}: {got}"
+
+
+def test_explicit_none_timestamp_with_valid_datetime_confirmed(tmp_path, monkeypatch):
+    """timestamp 显式为 None 但 datetime 为当日有效时钟: 不得误丢，端到端 confirmed。"""
+    monkeypatch.setattr("app.services.depth_service.time.time", lambda: STAMP.timestamp())
+    monkeypatch.setattr("app.services.depth_service.cn_now", lambda: STAMP)
+    book = {
+        "ask_volumes": [0], "bid_volumes": [80],
+        "timestamp": None, "datetime": STAMP.isoformat(),
+    }
+
+    # 1) _fetch_and_seal 端到端（含落盘）
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "_call_depth_batch", lambda syms: {UP: book})
+    assert svc._fetch_and_seal(persist=True, mode=SEALED_MODE_REALTIME) == 1
+    info = svc.get_sealed_map(DAY, False)[UP]
+    assert info["state"] == SEALED_STATE_CONFIRMED and info["sealed"] is True and info["vol"] == 80
+    assert pl.read_parquet(_file(tmp_path)).height == 1
+
+    # 2) _seal_locked 直调（Grok P3 所指分支），persist=True / False 均保留
+    for persist_flag in (True, False):
+        svc2 = _service(tmp_path / f"direct_{persist_flag}")
+        assert svc2._seal_locked(
+            {UP: dict(book)}, [UP], [], DAY, persist=persist_flag, mode=SEALED_MODE_REALTIME,
+        ) == 1
+        assert svc2.get_sealed_map(DAY, False)[UP]["state"] == SEALED_STATE_CONFIRMED
+
+
+def test_bad_timestamp_string_with_valid_datetime_still_rejected(tmp_path, monkeypatch):
+    """timestamp 为非法非 None 字符串时不享受 datetime 回退，负例仍拒收。"""
+    monkeypatch.setattr("app.services.depth_service.time.time", lambda: STAMP.timestamp())
+    monkeypatch.setattr("app.services.depth_service.cn_now", lambda: STAMP)
+    book = {
+        "ask_volumes": [0], "bid_volumes": [80],
+        "timestamp": "bad", "datetime": STAMP.isoformat(),
+    }
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "_call_depth_batch", lambda syms: {UP: book})
+    assert svc._fetch_and_seal(persist=True, mode=SEALED_MODE_REALTIME) == 0
+    assert svc.get_sealed_map(DAY, False) == {}
+
+    svc2 = _service(tmp_path)
+    assert svc2._seal_locked(
+        {UP: dict(book)}, [UP], [], DAY, persist=False, mode=SEALED_MODE_REALTIME,
+    ) == 0
+    assert svc2.get_sealed_map(DAY, False) == {}
+
+
+def test_restore_from_parquet_copies_inner_dicts_from_lru_cache(tmp_path, monkeypatch):
+    path = _file(tmp_path)
+    path.parent.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": [UP], "sealed_up": [True], "bid1_vol": [80.0], "fetched_at": [STAMP.timestamp()],
+    }).write_parquet(path)
+    monkeypatch.setattr("app.services.depth_service.cn_now", lambda: STAMP)
+    svc = _service(tmp_path)
+    svc._restore_from_parquet(DAY)
+    svc._sealed_cache[UP]["bid1_vol"] = 999
+    fresh = svc._persisted_cache(DAY)
+    assert fresh[UP]["bid1_vol"] == 80.0

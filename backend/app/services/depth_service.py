@@ -138,7 +138,7 @@ def _book_time(book: Any, day: date | None, received: float) -> float | None:
 def _read_checked_partition(
     path: Path, day: date, version: tuple[int, ...]
 ) -> dict[str, dict]:
-    """读取并按北京时间交易日过滤分区行; version 由文件 mtime_ns/size 组成，替换文件自动失效。"""
+    """读取并按北京时间交易日过滤分区行; version 由 dev/ino/mtime_ns/ctime_ns/size 组成，替换文件自动失效。"""
     cache: dict[str, dict] = {}
     for row in pl.read_parquet(path, glob=False).to_dicts():
         sym = row.get("symbol")
@@ -243,7 +243,8 @@ class DepthService:
         except OSError:
             return {}
         try:
-            version = (st.st_mtime_ns, st.st_size)
+            # 含 st_ino/st_ctime_ns: 同 tick 内 os.replace 同尺寸文件也能使 lru_cache 失效
+            version = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
             return _read_checked_partition(path, d, version)
         except Exception as e:  # noqa: BLE001
             logger.warning("depth5 parquet 读取失败: %s", e)
@@ -255,7 +256,7 @@ class DepthService:
         if not cache:
             return
         with self._lock:
-            self._sealed_cache = dict(cache)
+            self._sealed_cache = {k: dict(v) for k, v in cache.items()}
             self._sealed_ready = True
             self._sealed_date = d
             self._persisted_date = d
@@ -422,8 +423,8 @@ class DepthService:
             # depth 返回的 timestamp(毫秒 epoch); 越界/NaN/超大 int 一律安全置 None
             depth_ts = _finite_positive(d.get("timestamp"))
             source_ts = _safe_epoch_seconds(depth_ts / 1000.0) if depth_ts is not None else None
-            if source_ts is None and book_t is not None and "timestamp" not in d:
-                source_ts = _safe_epoch_seconds(book_t)  # 仅 datetime 时钟的有效来源证据
+            if source_ts is None and book_t is not None and d.get("timestamp") is None:
+                source_ts = _safe_epoch_seconds(book_t)  # 无有效 timestamp(含 None) 时用有效 datetime 证据
             has_time_key = "timestamp" in d or "datetime" in d
             if persist and book_t is None:
                 # 落盘前二次把关: 跨日/非法/无时钟跨日 enriched 盘口绝不写盘
