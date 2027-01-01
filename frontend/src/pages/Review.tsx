@@ -1131,10 +1131,11 @@ function _DtTh({ label, sortKey, sort, onSort, className }: {
   )
 }
 
-function DtStockTable({ items, tab, onOpenStock }: {
+function DtStockTable({ items, tab, onOpenStock, renderDecision }: {
   items: DragonTigerStockItem[]
   tab: _DtTabKey
   onOpenStock: (s: string) => void
+  renderDecision?: (item: DragonTigerStockItem) => ReactNode
 }) {
   const isOrg = tab === 'org'
   const [sort, setSort] = useState<{ key: _DtSortKey; desc: boolean }>({ key: isOrg ? 'org_net_value' : 'net_value', desc: true })
@@ -1168,14 +1169,8 @@ function DtStockTable({ items, tab, onOpenStock }: {
       {sorted.map((i, idx) => {
         const barPct = Math.max(2, Math.min(100, (Math.abs(i.net_value ?? 0) / maxAbs) * 100))
         const positive = (i.net_value ?? 0) >= 0
-        return (
-          <button
-            key={`${i.thscode}-${i.range_days ?? 1}`}
-            type="button"
-            onClick={() => onOpenStock(i.thscode)}
-            className="flex w-full items-center gap-2 border-t border-border/30 px-2.5 py-2 text-left text-[11px] transition-colors hover:bg-accent/[0.05]"
-            title={`查看 ${i.name ?? i.thscode} 详情`}
-          >
+        const inner = (
+          <>
             <span className={cn('w-5 shrink-0 text-center font-mono text-[9px] tabular-nums', idx < 3 ? 'text-amber-400/90' : 'text-muted/50')}>
               {idx + 1}
             </span>
@@ -1238,7 +1233,33 @@ function DtStockTable({ items, tab, onOpenStock }: {
                 {i.range_days === 3 ? '3日' : '当日'}
               </span>
             </span>
-          </button>
+          </>
+        )
+        if (!renderDecision) {
+          return (
+            <button
+              key={`${i.thscode}-${i.range_days ?? 1}`}
+              type="button"
+              onClick={() => onOpenStock(i.thscode)}
+              className="flex w-full items-center gap-2 border-t border-border/30 px-2.5 py-2 text-left text-[11px] transition-colors hover:bg-accent/[0.05]"
+              title={`查看 ${i.name ?? i.thscode} 详情`}
+            >
+              {inner}
+            </button>
+          )
+        }
+        return (
+          <div key={`${i.thscode}-${i.range_days ?? 1}`} className="flex items-center gap-1 border-t border-border/30 bg-surface/40 pr-2 transition-colors hover:bg-accent/[0.05]">
+            <button
+              type="button"
+              onClick={() => onOpenStock(i.thscode)}
+              className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left text-[11px]"
+              title={`查看 ${i.name ?? i.thscode} 详情`}
+            >
+              {inner}
+            </button>
+            {renderDecision(i)}
+          </div>
         )
       })}
     </div>
@@ -1381,7 +1402,7 @@ function DragonTigerCard({ date, onOpenStock, decisionAsOf = null, decisionHisto
           onClick={e => openDecisionDrawer({
             symbol,
             name: entryTextOrNull(item.name),
-            asOf: entryAsOfOrNull(decisionAsOf),
+            asOf: entryAsOfOrNull(d.trade_date) ?? entryAsOfOrNull(decisionAsOf),
             decisionCutoff: null,
             sourceSnapshotHash: null,
             barDataHash: null,
@@ -1389,8 +1410,7 @@ function DragonTigerCard({ date, onOpenStock, decisionAsOf = null, decisionHisto
             shareAsofMode: 'display_compat',
             evidenceRefs: [],
             sourceLabel: '盘后复盘',
-            isHistoricalView: decisionHistorical,
-            
+            isHistoricalView: decisionHistorical || isFallback,
           }, e.currentTarget)}
           className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-[10px] text-accent hover:bg-accent/20"
         >
@@ -1480,6 +1500,7 @@ function DragonTigerCard({ date, onOpenStock, decisionAsOf = null, decisionHisto
                   items={_dtSorted(tab === 'org' ? orgItems : allItems, tab === 'org' ? 'org_net_value' : 'net_value')}
                   tab={tab}
                   onOpenStock={onOpenStock}
+                  renderDecision={renderDecision}
                 />
               )}
             </div>

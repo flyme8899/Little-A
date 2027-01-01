@@ -31,7 +31,7 @@ import { buildEvidenceDrawerSearch, parseEvidenceDrawerParams, stripEvidenceDraw
 import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import type { DecisionDrawerOpenInput } from '@/components/ux/decisionDrawer/contract'
 import { todayCstDate } from '@/components/ux/decisionDrawer/contract'
-import { buildMonitorEntryEvidenceRefs, entryAsOfFromEpochMs, entryTextOrNull } from '@/components/ux/decisionDrawer/entryAdapters'
+import { buildMonitorEntryEvidenceRefs, entryAsOfFromEpochMs, entryTextOrNull, normalizeAshareSymbolCode } from '@/components/ux/decisionDrawer/entryAdapters'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -602,16 +602,20 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
   const [pendingDecision, setPendingDecision] = useState<{ input: DecisionDrawerOpenInput; el: HTMLButtonElement } | null>(null)
 
   useEffect(() => {
+    if (!decisionDrawerEnabled) {
+      if (pendingDecision !== null) setPendingDecision(null)
+      return
+    }
     if (evidenceDrawerOpen || !pendingDecision) return
     const p = pendingDecision
     setPendingDecision(null)
     openDecisionDrawer(p.input, p.el)
-  }, [evidenceDrawerOpen, pendingDecision, openDecisionDrawer])
+  }, [decisionDrawerEnabled, evidenceDrawerOpen, pendingDecision, openDecisionDrawer])
 
   const handleOpenDecisionDrawer = (ev: AlertEvent, el: HTMLButtonElement) => {
-    if (!decisionDrawerEnabled) return
-    const symbol = entryTextOrNull(ev.symbol)
-    if (!symbol || (ev.source === 'sector' && ev.sector_kind !== undefined)) return
+    if (!decisionDrawerEnabled || ev.source === 'sector') return
+    const symbol = normalizeAshareSymbolCode(ev.symbol)
+    if (!symbol) return
     const asOf = entryAsOfFromEpochMs(ev.ts)
     const input: DecisionDrawerOpenInput = {
       symbol,
@@ -717,6 +721,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
             const sev = SEVERITY_CONFIG[ev.severity ?? 'info'] ?? SEVERITY_CONFIG.info
             const SevIcon = sev.icon
             const isNew = ev.ts > enterTs
+            const decisionSymbol = decisionDrawerEnabled && ev.source !== 'sector' ? normalizeAshareSymbolCode(ev.symbol) : null
             return (
               <motion.div
                 key={alertRowKey(ev)}
@@ -977,7 +982,7 @@ export function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, 
                   <span className="text-[10px] text-muted/60 font-mono">
                     {new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                   </span>
-                  {decisionDrawerEnabled && entryTextOrNull(ev.symbol) && !(ev.source === 'sector' && ev.sector_kind !== undefined) && (
+                  {decisionSymbol && (
                     <button
                       type="button"
                       data-testid={`ux2-monitor-drawer-${alertRowKey(ev)}`}

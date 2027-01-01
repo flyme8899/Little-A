@@ -3,7 +3,7 @@ import { todayCstDate } from './contract'
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
-/** 非空字符串原样返回；空串/纯空白/非字符串一律严格 null。 */
+/** 非空字符串去首尾空白后返回；空串/纯空白/非字符串一律严格 null。 */
 export function entryTextOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
@@ -16,14 +16,33 @@ export function entryAsOfOrNull(value: unknown): string | null {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s ? s : null
 }
 
-/** 从后端时间字段（YYYY-MM-DD ... 或带时区 ISO）提取日历日期，失败严格 null。 */
+const NO_TZ_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/
+const TZ_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/
+
+/**
+ * 严格三路提取日期：① 纯 YYYY-MM-DD；② 无时区本地日期时间（不跨日转换）；③ 带显式时区转 CST 日期。
+ * 日历回环与时分秒/时区偏移边界全验，其余垃圾串一律 null。
+ */
 export function entryDateFromTimestamp(value: unknown): string | null {
   const s = entryTextOrNull(value)
   if (!s) return null
-  const direct = entryAsOfOrNull(s.slice(0, 10))
-  if (direct) return direct
-  const ms = Date.parse(s)
-  return Number.isFinite(ms) ? todayCstDate(new Date(ms)) : null
+  if (ISO_DATE_RE.test(s)) return entryAsOfOrNull(s)
+  const local = NO_TZ_DATETIME_RE.exec(s)
+  if (local) {
+    if (Number(local[2]) > 23 || Number(local[3]) > 59 || Number(local[4] ?? 0) > 59) return null
+    return entryAsOfOrNull(local[1])
+  }
+  const withTz = TZ_DATETIME_RE.exec(s)
+  if (withTz) {
+    if (Number(withTz[2]) > 23 || Number(withTz[3]) > 59 || Number(withTz[4] ?? 0) > 59) return null
+    const tz = withTz[5] ?? 'Z'
+    const tzH = tz === 'Z' ? 0 : Number(tz.slice(1, 3))
+    const tzM = tz === 'Z' ? 0 : Number(tz.slice(4, 6))
+    if (tzH > 23 || tzM > 59 || !entryAsOfOrNull(withTz[1])) return null
+    const ms = Date.parse(s)
+    return Number.isFinite(ms) ? todayCstDate(new Date(ms)) : null
+  }
+  return null
 }
 
 export function entryAsOfFromEpochMs(ts: unknown): string | null {
@@ -37,6 +56,7 @@ export function normalizeAshareSymbolCode(value: unknown): string | null {
   const m = /^(?:(SH|SZ|BJ)\.?)?(\d{6})(?:\.(SH|SZ|BJ))?$/.exec(s)
   if (!m) return null
   const [, prefixEx, digits, suffixEx] = m
+  if (prefixEx && suffixEx) return null
   const sh = /^(60|68|51|56|58)/.test(digits)
   const sz = /^(00|30|15)/.test(digits)
   const bj = /^(43|83|87|88|92)/.test(digits)
@@ -119,7 +139,14 @@ export function buildNewsEntryEvidenceRefs(source: unknown, symbol: string, titl
         if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue
         const r = rec as Record<string, unknown>
         const rid = nonEmptyId(r.uid) ?? nonEmptyId(r.id)
-        if (rid !== null) refs.push({ uid: rid, symbol })
+        if (rid === null) continue
+        const recSymbol = extractNewsEntrySymbol(r) ?? symbol
+        const refAsOf = entryAsOfOrNull(r.as_of) ?? entryDateFromTimestamp(r.as_of) ?? entryDateFromTimestamp(r.pub_time)
+        refs.push({
+          uid: rid,
+          symbol: recSymbol,
+          ...(refAsOf !== null ? { as_of: refAsOf } : {}),
+        })
       }
       if (refs.length > 0) return refs
     }
@@ -142,12 +169,14 @@ export function buildMonitorEntryEvidenceRefs(ev: unknown, symbol: string, title
 export function buildEtfDrawerInput(
   item: { symbol: string; name?: string | null; kline_trade_date?: string | null },
   respMeta?: { kline_as_of_trade_date?: string | null; as_of_trade_date?: string | null } | null,
-): DecisionDrawerOpenInput {
+): DecisionDrawerOpenInput | null {
+  const symbol = normalizeAshareSymbolCode(item.symbol) ?? entryTextOrNull(item.symbol)
+  if (symbol === null) return null
   const asOf = entryAsOfOrNull(item.kline_trade_date)
     ?? entryAsOfOrNull(respMeta?.kline_as_of_trade_date)
     ?? entryAsOfOrNull(respMeta?.as_of_trade_date)
   return {
-    symbol: item.symbol,
+    symbol,
     name: entryTextOrNull(item.name),
     asOf,
     decisionCutoff: null,
@@ -166,6 +195,7 @@ export function buildNewsDrawerInput(item: Record<string, unknown>, sourceLabel 
   const asOf = entryAsOfOrNull(item.as_of)
     ?? entryDateFromTimestamp(item.pub_time)
     ?? entryDateFromTimestamp(item.last_pub_time)
+    ?? entryDateFromTimestamp(item.first_pub_time)
   const title = item.title ?? item.normalized_title ?? item.content
   return {
     symbol,

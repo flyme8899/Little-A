@@ -289,7 +289,8 @@ function ArticleCell({ item, period, className = '' }: { item: EtfRankingItem; p
 
 function EtfDecisionButton({ item, fallbackAsOf, pending, mobile }: { item: EtfRankingItem; fallbackAsOf: string | null; pending: boolean; mobile?: boolean }): ReactNode {
   const { enabled, openDrawer } = useDecisionDrawer()
-  if (!enabled) return null
+  const input = buildEtfDrawerInput(item, { kline_as_of_trade_date: fallbackAsOf })
+  if (!enabled || !input) return null
   const title = pending ? 'ETF 数据正在加载或刷新，请稍候' : '打开个股决策抽屉'
   return (
     <button
@@ -299,7 +300,7 @@ function EtfDecisionButton({ item, fallbackAsOf, pending, mobile }: { item: EtfR
       aria-label={`打开 ${item.symbol} 决策抽屉`}
       disabled={pending}
       title={title}
-      onClick={e => openDrawer(buildEtfDrawerInput(item, { kline_as_of_trade_date: fallbackAsOf }), e.currentTarget)}
+      onClick={e => openDrawer(input, e.currentTarget)}
     >
       决策
     </button>

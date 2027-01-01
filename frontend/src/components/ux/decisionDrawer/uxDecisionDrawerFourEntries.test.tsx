@@ -14,7 +14,7 @@ import { EvidenceCardDrawerHost } from '@/components/evidence/EvidenceCardDrawer
 import { DecisionDrawerProvider, useDecisionDrawer, type DecisionDrawerContextValue } from './DecisionDrawerContext'
 import { todayCstDate } from './contract'
 import type { DrawerDataLoader } from './drawerDataSource'
-import { entryAsOfOrNull, normalizeAshareSymbolCode } from './entryAdapters'
+import { buildEtfDrawerInput, buildNewsEntryEvidenceRefs, entryAsOfOrNull, entryDateFromTimestamp, normalizeAshareSymbolCode } from './entryAdapters'
 
 const h = vi.hoisted(() => ({
   overviewMarket: vi.fn(),
@@ -219,11 +219,11 @@ function makeCluster(clusterId: string, symbol: string | null, freshness: string
   }
 }
 
-function setupNewsMocks(clusters: ReturnType<typeof makeCluster>[]) {
+function setupNewsMocks(clusters: readonly unknown[]) {
   vi.spyOn(newsHubV2Api, 'health').mockResolvedValue(NEWS_HEALTH)
   vi.spyOn(newsHubV2Api, 'clusters').mockResolvedValue({
     status: 'ok', enabled: true, pub_time: null, fetched_at_cst: null, last_success_at: null,
-    freshness_status: 'live', clusters: clusters as unknown as ClustersResponse['clusters'],
+    freshness_status: 'live', clusters: clusters as ClustersResponse['clusters'],
   } satisfies ClustersResponse)
   vi.spyOn(newsHubV2Api, 'flash').mockResolvedValue({
     status: 'ok', enabled: true, pub_time: null, fetched_at_cst: null, last_success_at: null,
@@ -243,15 +243,15 @@ function setupReviewBase() {
       { id: 'r-today', as_of: today, content: '归档复盘乙正文', emotion_label: '中性', created_at: `${today}T16:00:00+08:00` },
     ],
   })
-  h.dragonTiger.mockResolvedValue({
-    state: 'ok', trade_date: '2024-01-15',
-    all: { trade_date: '2024-01-15', stock_items: [
+  h.dragonTiger.mockImplementation(async (date?: string) => ({
+    state: 'ok', trade_date: date ?? today,
+    all: { trade_date: date ?? today, stock_items: [
       { thscode: '600519.SH', ticker: '600519', name: '贵州茅台', net_value: 2e8, change: 0.02 },
       { thscode: '000001.SZ', ticker: '000001', name: '平安银行', net_value: -1e8, change: -0.01 },
     ] },
-    org: { trade_date: '2024-01-15', stock_items: [] },
+    org: { trade_date: date ?? today, stock_items: [] },
     hot_money: { hot_money_items: [] },
-  })
+  }))
 }
 
 beforeEach(() => {
@@ -269,6 +269,7 @@ beforeEach(() => {
   storageSetItemSpy = vi.spyOn(Storage.prototype, 'setItem')
   defaultLoader.mockClear()
   Element.prototype.scrollIntoView = vi.fn()
+  window.scrollTo = vi.fn()
   h.overviewMarket.mockReset()
   h.reviewReportsList.mockReset()
   h.dragonTiger.mockReset()
@@ -306,6 +307,30 @@ describe('纯适配 helper 契约', () => {
     expect(normalizeAshareSymbolCode('123456')).toBeNull()
     expect(normalizeAshareSymbolCode('999999')).toBeNull()
     expect(normalizeAshareSymbolCode('600519.SZ')).toBeNull()
+    expect(normalizeAshareSymbolCode('SZ600519.SH')).toBeNull()
+    expect(normalizeAshareSymbolCode('SH600519.SH')).toBeNull()
+    expect(normalizeAshareSymbolCode('SH600519.SZ')).toBeNull()
+    expect(normalizeAshareSymbolCode('SH600519')).toBe('600519.SH')
+  })
+
+  it('带时区/无时区时间戳严格三路日期解析，垃圾串与越界时间一律 null', () => {
+    expect(entryDateFromTimestamp('2026-12-31T20:00:00Z')).toBe('2027-01-01')
+    expect(entryDateFromTimestamp('2026-12-31T23:30:00+08:00')).toBe('2026-12-31')
+    expect(entryDateFromTimestamp('2026-12-31T99:99:99Z')).toBeNull()
+    expect(entryDateFromTimestamp('2026-12-31garbage')).toBeNull()
+    expect(entryDateFromTimestamp('2026-12-31')).toBe('2026-12-31')
+    expect(entryDateFromTimestamp('2026-12-31 09:30:05')).toBe('2026-12-31')
+    expect(entryDateFromTimestamp('2026-02-30T10:00:00')).toBeNull()
+    expect(entryDateFromTimestamp('2026-12-31T24:00:00')).toBeNull()
+    expect(entryDateFromTimestamp('')).toBeNull()
+    expect(entryDateFromTimestamp('   ')).toBeNull()
+  })
+
+  it('ETF 代码归一为带后缀标准代码，空码输入返回 null 不构造输入', () => {
+    expect(buildEtfDrawerInput({ symbol: '510300', name: '沪深300ETF', kline_trade_date: '2026-12-26' })?.symbol).toBe('510300.SH')
+    expect(buildEtfDrawerInput({ symbol: '510300.SH', name: '沪深300ETF', kline_trade_date: '2026-12-26' })?.symbol).toBe('510300.SH')
+    expect(buildEtfDrawerInput({ symbol: '', name: '空码', kline_trade_date: null })).toBeNull()
+    expect(buildEtfDrawerInput({ symbol: '   ', name: '纯空白码', kline_trade_date: null })).toBeNull()
   })
 })
 
@@ -379,7 +404,7 @@ describe('入口 1：ETF 中心（桌面 + 移动 + 日期空串归一 + 状态�
 
     expect(byTestId('ux2-decision-drawer')).toBeTruthy()
     const s1 = sessionJson()
-    expect(s1.inputSymbol).toBe('510300')
+    expect(s1.inputSymbol).toBe('510300.SH')
     expect(s1.inputAsOf).toBe('2026-12-26')
     expect(s1.envelopeAsOf).toBe('2026-12-26')
     expect(s1.decisionCutoff).toBeNull()
@@ -418,7 +443,6 @@ describe('入口 1：ETF 中心（桌面 + 移动 + 日期空串归一 + 状态�
     vi.spyOn(etfCenterApi, 'ranking').mockResolvedValue({
       ...ETF_RANK_BASE, kline_as_of_trade_date: '2026-12-26', items: [makeEtfItem('510300', '沪深300ETF', '2026-12-26')],
     })
-    renderTree(<EtfCenterPage localStore={makeMemStore({ 'tf-ui-v9-etf-center': '1' }).api} />, '/etf', true, undefined)
     // 用真实 defaultDrawerDataLoader（不注入 mock loader）
     act(() => {
       root.render(
@@ -531,6 +555,46 @@ describe('入口 2：金十资讯工作台 v2（代码门控 + freshness 映射 
   })
 })
 
+describe('入口 2b：NewsHubV2 跨标的 member_records 防伪造归属', () => {
+  it('member_records 混含多标的与跨日记录时，当前标的 fact_ids 精确只有同标的同上下文引用', async () => {
+    const pub = `${todayCstDate()} 10:00:00`
+    const cluster = {
+      cluster_id: 'c-mixed',
+      pub_time: pub,
+      first_pub_time: pub,
+      last_pub_time: pub,
+      symbol: '600519.SH',
+      freshness_status: 'delayed',
+      member_count: 3, sources: ['jin10'], source: 'jin10',
+      member_records: [
+        { uid: 'r-same', symbol: '600519.SH', record_key: 'rk1', source: 'jin10', normalized_title: '茅台本标记录', pub_time: pub },
+        { uid: 'r-other', symbol: '000001.SZ', record_key: 'rk2', source: 'jin10', normalized_title: '平安异标记录', pub_time: pub },
+        { uid: 'r-other-date', symbol: '600519.SH', record_key: 'rk3', source: 'jin10', normalized_title: '异日同标记录', as_of: '2020-01-02' },
+      ],
+    }
+    // 纯适配层原样保留真实 symbol 与 as_of（不冒贴外层 symbol）
+    const rawRefs = buildNewsEntryEvidenceRefs(cluster, '600519.SH') as Array<Record<string, unknown>>
+    expect(rawRefs.map(r => r.symbol)).toEqual(['600519.SH', '000001.SZ', '600519.SH'])
+    expect(rawRefs[2].as_of).toBe('2020-01-02')
+
+    setupNewsMocks([cluster])
+    renderTree(<NewsHubV2Page localStore={makeMemStore({ 'tf-ui-v9-news-hub-v2': '1' }).api} />, '/news-hub-v2', true)
+    await flush(12)
+    const btn = host.querySelector<HTMLButtonElement>('button[data-news-symbol="600519.SH"]')!
+    expect(btn).toBeTruthy()
+    click(btn)
+    await flush(4)
+    expect(byTestId('drawer-fact-ids-detail').getAttribute('data-fact-ids')).toBe('r-same')
+    expect(byTestId('drawer-fact-ids-detail').getAttribute('data-evidence-status')).toBe('available')
+    expect(byTestId('risk-strip-row-facts').getAttribute('data-fact-ids')).toBe('r-same')
+    expect(byTestId('drawer-evidence-list').textContent).toContain('r-same')
+    expect(byTestId('drawer-evidence-list').textContent).not.toContain('r-other')
+    pressEscape()
+    await flush(2)
+    assertNoCrossWallRequests()
+  })
+})
+
 describe('入口 3：盯盘监控（规则触发记录 + 与 PR #328 证据抽屉互斥）', () => {
   const ts = Date.now()
   const alertRow = {
@@ -614,6 +678,23 @@ describe('入口 3：盯盘监控（规则触发记录 + 与 PR #328 证据抽�
     expect(document.querySelectorAll('[role="dialog"]').length).toBe(0)
     expect(document.activeElement).toBe(decisionBtn)
     assertNoCrossWallRequests()
+  })
+})
+
+describe('入口 3b：Monitor 板块与非 A 股/ETF 代码门控', () => {
+  it('source=sector（缺 sector_kind）与非法代码均不渲染决策按钮，合法代码归一后渲染', async () => {
+    const rows = [
+      { uid: 's1', ts: Date.now(), source: 'sector', type: 'sector_x', symbol: 'BK0447', message: '板块' },
+      { uid: 's2', ts: Date.now(), source: 'signal', type: 't', symbol: 'BK0447', message: '非股码' },
+      { uid: 's3', ts: Date.now(), source: 'signal', type: 't', symbol: 'MARKET', message: '市场标签' },
+      { uid: 'ok1', ts: Date.now(), source: 'signal', type: 't', symbol: '000001.SZ', message: '有效' },
+    ]
+    h.alertsList.mockResolvedValue({ total: rows.length, alerts: rows })
+    renderTree(<Monitor />, '/monitor', true)
+    await flush(10)
+    const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).filter(b => b.textContent?.trim() === '决策')
+    expect(btns).toHaveLength(1)
+    expect(byTestId('ux2-monitor-drawer-ok1').getAttribute('aria-label')).toContain('000001.SZ')
   })
 })
 
@@ -733,5 +814,59 @@ describe('入口 4：盘后复盘（历史日期/历史报告视图三步纯只�
     pressEscape()
     await flush(2)
     expect(document.activeElement).toBe(btn)
+  })
+})
+
+describe('入口 4b：Review 龙虎榜 fallback_prev 回退日只读与展开态入口', () => {
+  it('state=fallback_prev 时强制 asOf=d.trade_date 与 isHistoricalView=true 纯只读；展开 DtStockTable 后行级仍有决策按钮', async () => {
+    setupReviewBase()
+    const today = todayCstDate()
+    h.dragonTiger.mockResolvedValue({
+      state: 'fallback_prev', requested_date: today, trade_date: '2024-01-12',
+      all: { trade_date: '2024-01-12', stock_items: [
+        { thscode: '600519.SH', ticker: '600519', name: '贵州茅台', net_value: 3e8, change: 0.01 },
+        { thscode: '000001.SZ', ticker: '000001', name: '平安银行', net_value: 2e8, change: 0.02 },
+      ] },
+      org: { trade_date: '2024-01-12', stock_items: [] },
+      hot_money: { hot_money_items: [] },
+    })
+    renderTree(<Review />, '/review', true)
+    await flush(10)
+
+    // 展开三榜明细：DtStockTable 行也带决策按钮
+    const expandBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.includes('查看三榜明细'))!
+    expect(expandBtn).toBeTruthy()
+    click(expandBtn)
+    await flush(6)
+
+    const rowBtns = host.querySelectorAll('[data-testid="ux2-review-drawer-600519.SH"]')
+    expect(rowBtns).toHaveLength(1)
+    expect(byTestId('ux2-review-drawer-000001.SZ')).toBeTruthy()
+
+    const btn = rowBtns[0] as HTMLButtonElement
+    act(() => { btn.focus(); btn.click() })
+    await flush(4)
+    const s = sessionJson()
+    expect(s.inputSymbol).toBe('600519.SH')
+    expect(s.envelopeAsOf).toBe('2024-01-12')
+    expect(s.inputAsOf).toBe('2024-01-12')
+    expect(s.isHistoricalView).toBe(true)
+    expect(s.sourceLabel).toBe('盘后复盘')
+    expect(byTestId('steps-readonly-mode')).toBeTruthy()
+    expect(maybeByTestId('steps-interactive-mode')).toBeNull()
+    expect(h.reviewReportSave).not.toHaveBeenCalled()
+    pressEscape()
+    await flush(2)
+    assertNoCrossWallRequests()
+  })
+
+  it('OFF 态展开 DtStockTable 也 0 决策按钮、0 额外 DOM 包装', async () => {
+    setupReviewBase()
+    renderTree(<Review />, '/review', false)
+    await flush(10)
+    const expandBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.includes('查看三榜明细'))!
+    click(expandBtn)
+    await flush(6)
+    expect(Array.from(document.querySelectorAll('button')).filter(b => b.textContent?.trim() === '决策')).toHaveLength(0)
   })
 })
