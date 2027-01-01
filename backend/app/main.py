@@ -34,6 +34,7 @@ from app.api import (
     intraday,
     kline,
     limit_board,
+    local_briefing,
     lots,
     market_recap,
     mining,
@@ -920,6 +921,7 @@ app.include_router(lots.router)
 app.include_router(alerts.router)
 app.include_router(events.router)
 app.include_router(event_attribution.router)
+app.include_router(local_briefing.router)
 app.include_router(rps.router)
 app.include_router(sector_rotation.router)
 
