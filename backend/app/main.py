@@ -34,6 +34,7 @@ from app.api import (
     intraday,
     kline,
     limit_board,
+    local_briefing,
     lots,
     market_recap,
     mining,
@@ -770,6 +771,15 @@ app.add_middleware(
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
+    # PR-UX3A 最前置纯内存 OFF 门：local-briefing OFF 时统一 404（0 读盘、0 鉴权，含已配置密码未登录/公网请求）
+    if (
+        (path == "/api/local-briefing" or path.startswith("/api/local-briefing/"))
+        and not (
+            type(getattr(settings, "local_briefing_bridge_enabled", False)) is bool
+            and settings.local_briefing_bridge_enabled is True
+        )
+    ):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
     # 仅 /api/ 走认证; 静态资源(前端页面/assets)放行, 由前端处理跳转
     if not path.startswith("/api/"):
         return await call_next(request)
@@ -920,6 +930,7 @@ app.include_router(lots.router)
 app.include_router(alerts.router)
 app.include_router(events.router)
 app.include_router(event_attribution.router)
+app.include_router(local_briefing.router)
 app.include_router(rps.router)
 app.include_router(sector_rotation.router)
 

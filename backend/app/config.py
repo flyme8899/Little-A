@@ -232,6 +232,8 @@ class Settings(BaseSettings):
     event_attribution_v1_enabled: bool = False
     event_attribution_db_path: str = ""
     event_attribution_anchors_path: str = ""
+    local_briefing_bridge_enabled: bool = False
+    local_briefing_root: str = ""
     jin10_mcp_enabled: bool = False
     jin10_api_key: str = ""
     jin10_mcp_url: str = "https://mcp.jin10.com/mcp"
