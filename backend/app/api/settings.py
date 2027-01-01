@@ -893,7 +893,7 @@ def update_daily_batch_compress(req: DailyBatchCompressPrefs) -> dict:
     return {"daily_batch_compress": preferences.get_daily_batch_compress()}
 
 
-@router.put("/preferences/mining-schedule")
+@router.put("/preferences/mining-schedule", deprecated=True, description="已废弃：唯一长期写入口为 PATCH /api/backtest/mining/config（同写 preferences.set_mining_schedule）。")
 def update_mining_schedule(req: MiningSchedulePrefs) -> dict:
     """一次更新周度自动 mining 配置。"""
     from app.services import preferences
