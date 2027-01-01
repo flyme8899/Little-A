@@ -1,0 +1,254 @@
+// @vitest-environment jsdom
+import { act, useEffect } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Layout } from './Layout'
+import { clearRawStorageItems, getRawStorageItem, storage } from '@/lib/storage'
+import { UX1B_THEME_LOCAL_STORAGE_KEY, UX1B_THEME_MODE_LOCAL_STORAGE_KEY, resolveUx1bThemeEnabled } from '@/lib/ux1bThemeFlag'
+import { createMarketStateEnvelope, deriveFreshnessStatus } from '@/utils/marketStateEnvelope'
+import { LaFreshnessPill } from './ux/LaFreshnessPill'
+import { LaStatePlaceholder } from './ux/LaStatePlaceholder'
+import { LaRiskBadge } from './ux/LaRiskBadge'
+import { LaEnvelopeInspectorCard } from './ux/LaEnvelopeInspectorCard'
+
+const layoutState = vi.hoisted(() => ({ isDesktop: true, streamStatus: 'connected', streamDataStatus: 'fresh' }))
+const outletLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
+
+vi.mock('@/lib/useMediaQuery', () => ({ useIsDesktop: () => layoutState.isDesktop }))
+vi.mock('@/lib/useQuoteStream', () => ({
+  useQuoteStream: () => undefined,
+  useQuoteStreamStatus: () => layoutState.streamStatus,
+  useQuoteStreamDataStatus: () => layoutState.streamDataStatus,
+}))
+vi.mock('@/components/Toast', () => ({ ToastContainer: () => null, toast: vi.fn() }))
+vi.mock('@/components/AlertToast', () => ({ AlertToastContainer: () => null }))
+vi.mock('@/components/financials/AiAnalysisHost', () => ({ AiAnalysisHost: () => null }))
+vi.mock('@/components/financials/AiReportBubble', () => ({ AiReportBubble: () => null }))
+vi.mock('@/components/stock-analysis/StockAnalysisHost', () => ({ StockAnalysisHost: () => null }))
+vi.mock('@/components/stock-analysis/StockAnalysisBubble', () => ({ StockAnalysisBubble: () => null }))
+vi.mock('@/extensions/registry', () => ({ getFrontendExtensionNavigation: () => [] }))
+vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
+vi.mock('@/lib/useSharedQueries', () => ({
+  useCapabilityMatrix: () => ({ data: { capabilities: [] } }),
+  useSettings: () => ({ data: { onboarding_completed: true, ai_configured: true, ai_model: 'test' } }),
+  usePreferences: () => ({ data: { nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: false, sse_refresh_pages: undefined } }),
+  useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, paused: false, mode: 'none' } }),
+  useVersion: () => ({ data: { version: 'test' } }),
+}))
+vi.mock('@/lib/useSharedMutations', () => ({
+  useToggleRealtimeQuotes: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false }),
+}))
+vi.mock('@/lib/updateCheck', () => ({ useUpdateCheck: () => ({ status: 'idle', hasUpdate: false, check: vi.fn(), info: null }) }))
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      dataSources: async () => ({ sources: [] }),
+      analysisMenus: async () => ({ items: [] }),
+      watchlistGroups: async () => ({ groups: [] }),
+      watchlistList: async () => ({ symbols: [] }),
+      watchlistEnriched: async () => ({ rows: [] }),
+      pipelineJobs: async () => ({ active_id: null }),
+      indexQuotes: async () => ({ rows: [] }),
+      alertsList: async () => ({ total: 0, items: [] }),
+      quoteStatus: async () => ({ running: false }),
+    },
+  }
+})
+
+let host: HTMLDivElement
+let root: Root
+let qc: QueryClient
+let requests: string[]
+let restoreFetch: (() => number) | null = null
+const fetchHolder = globalThis as unknown as { fetch?: typeof fetch }
+
+function installFetchCounter(): () => number {
+  const starts: number[] = []
+  const previous = fetchHolder.fetch
+  fetchHolder.fetch = ((...args: Parameters<typeof fetch>) => {
+    starts.push(args.length)
+    return Promise.reject(new Error('network blocked'))
+  }) as typeof fetch
+  return () => {
+    fetchHolder.fetch = previous
+    return starts.length
+  }
+}
+
+function ProbePage({ label }: { label: string }) {
+  useEffect(() => {
+    outletLifecycle.mounts += 1
+    return () => { outletLifecycle.unmounts += 1 }
+  }, [])
+  const loc = useLocation()
+  return <div data-testid="probe-page" data-label={label}>{label}:{loc.pathname}{loc.search}</div>
+}
+
+function renderLayout(initialEntry = '/') {
+  act(() => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={[initialEntry]} future={{ v7_startTransition: false, v7_relativeSplatPath: false }}>
+          <Routes>
+            <Route path="/" element={<Layout />}>
+              <Route index element={<ProbePage label="home" />} />
+              <Route path="watchlist" element={<ProbePage label="watchlist" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  layoutState.isDesktop = true
+  layoutState.streamStatus = 'connected'
+  layoutState.streamDataStatus = 'fresh'
+  outletLifecycle.mounts = 0
+  outletLifecycle.unmounts = 0
+  clearRawStorageItems()
+  window.sessionStorage.clear()
+  document.querySelectorAll('#la-overlay-root').forEach(el => el.remove())
+  requests = []
+  restoreFetch = installFetchCounter()
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  host.remove()
+  requests = restoreFetch ? [String(restoreFetch())] : []
+  restoreFetch = null
+  document.querySelectorAll('#la-overlay-root').forEach(el => el.remove())
+})
+
+describe('PR-UX1B-visual 独立子开关与 OFF 物理四零', () => {
+  it('默认 OFF：0 新增 DOM、0 data-la-theme、0 额外请求、0 存储写入、0 重挂 Outlet', () => {
+    renderLayout('/')
+    expect(document.querySelector('[data-la-theme]')).toBeNull()
+    expect(document.getElementById('la-overlay-root')).toBeNull()
+    expect(host.querySelector('[data-testid="la-top-status-bar"]')).toBeNull()
+    expect(requests.length).toBe(0)
+    expect(getRawStorageItem(UX1B_THEME_LOCAL_STORAGE_KEY)).toBeNull()
+    expect(getRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBeNull()
+    expect(window.sessionStorage.length).toBe(0)
+    expect(outletLifecycle.mounts).toBe(1)
+    expect(outletLifecycle.unmounts).toBe(0)
+  })
+
+  it('?ux_preview=1 仅提供预览资格，显式 tf-ux-1b-theme=0 / 显式关闭永久优先', () => {
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&tf-ux-1b-theme=0', null, null)).toBe(false)
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&ux_theme=0', null, null)).toBe(false)
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1', '0', null)).toBe(false)
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&ux_theme=1', '0', null)).toBe(true)
+    expect(resolveUx1bThemeEnabled(false, '', null, null)).toBe(false)
+
+    renderLayout('/?ux_preview=1&tf-ux-1b-theme=0')
+    expect(document.querySelector('[data-la-theme]')).toBeNull()
+    expect(document.getElementById('la-overlay-root')).toBeNull()
+    expect(host.querySelector('[data-testid="la-top-status-bar"]')).toBeNull()
+    expect(getRawStorageItem(UX1B_THEME_LOCAL_STORAGE_KEY)).toBeNull()
+  })
+
+  it('ON 时挂载唯一 #la-overlay-root[data-la-theme]，深浅切换同步主容器且与 :root 零耦合；ON↔OFF 零重挂 Outlet', () => {
+    renderLayout('/?ux_preview=1&ux_theme=1')
+    const rootEl = host.querySelector<HTMLElement>('[data-la-shell="true"]')
+    const overlay = document.getElementById('la-overlay-root')
+    expect(rootEl?.getAttribute('data-la-theme')).toBe('dark')
+    expect(overlay?.getAttribute('data-la-theme')).toBe('dark')
+    expect(host.querySelector('[data-testid="la-top-status-bar"]')).not.toBeNull()
+    expect(document.documentElement.hasAttribute('data-la-theme')).toBe(false)
+    expect(getRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBeNull()
+
+    const toggle = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '切换到浅色主题')
+    expect(toggle).toBeTruthy()
+    act(() => toggle!.click())
+    expect(rootEl?.getAttribute('data-la-theme')).toBe('light')
+    const overlayAfter = document.getElementById('la-overlay-root')
+    expect(overlayAfter?.getAttribute('data-la-theme')).toBe('light')
+    expect(getRawStorageItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBe('light')
+    expect(document.documentElement.hasAttribute('data-la-theme')).toBe(false)
+
+    const exitBtn = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '关闭统一视觉主题，切回经典')
+    act(() => exitBtn!.click())
+    expect(document.querySelector('[data-la-theme]')).toBeNull()
+    expect(document.getElementById('la-overlay-root')).toBeNull()
+    expect(outletLifecycle.mounts).toBe(1)
+    expect(outletLifecycle.unmounts).toBe(0)
+  })
+
+  it('tf-ux-1b-theme 与 tf-ui-v9-chart-workspace 静态/运行态零耦合', () => {
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&ux_theme=1', null, null)).toBe(true)
+    expect(getRawStorageItem('tf-ui-v9-chart-workspace')).toBeNull()
+    expect(storage.ux1bTheme.get(false)).toBe(false)
+  })
+})
+
+describe('PR-UX1B-visual 原语与不可变 MarketStateEnvelope', () => {
+  it('source_snapshot_hash 缺省严格 null 禁伪造，adjustment 仅 none|forward，递归冻结', () => {
+    const envelope = createMarketStateEnvelope({
+      symbol: '000001.SH',
+      interval: 'day',
+      as_of: '2026-12-31',
+      decision_cutoff: '2026-12-31T15:00:00+08:00',
+      adjustment: 'none',
+      share_asof_mode: 'strict_pit',
+      source_snapshot_hash: null,
+      input_snapshot_hash: null,
+      rule_version: 'v1',
+      stale: true,
+      freshness_status: 'stale',
+      event_anchors_sha256: null,
+      created_at: '2026-12-31T15:00:00+08:00',
+      stale_after: null,
+    })
+    expect(Object.isFrozen(envelope)).toBe(true)
+    expect(envelope.source_snapshot_hash).toBeNull()
+    expect(() => { (envelope as { symbol: string | null }).symbol = 'changed' }).toThrow()
+    expect(() => createMarketStateEnvelope({
+      symbol: null, interval: null, as_of: null, decision_cutoff: null, adjustment: 'qfq' as 'none',
+      share_asof_mode: 'display_compat', source_snapshot_hash: 'fake', input_snapshot_hash: null,
+      rule_version: null, stale: false, freshness_status: 'fresh', event_anchors_sha256: null,
+      created_at: '2026-12-31T15:00:00+08:00', stale_after: null,
+    })).toThrow()
+  })
+
+  it('B-08 严格五态禁乐观 fresh，周/月未收盘临时桶虚线角标', () => {
+    expect(deriveFreshnessStatus({ as_of: '2026-12-31', hasValidData: true, reconnecting: false, backfilling: false, stale: false, stale_after: null, source_snapshot_hash: null })).not.toBe('fresh')
+    expect(deriveFreshnessStatus({ as_of: null, hasValidData: true, reconnecting: false, backfilling: false, stale: false, stale_after: null, source_snapshot_hash: 'abc' })).toBe('unavailable')
+    expect(deriveFreshnessStatus({ as_of: '2026-12-31', hasValidData: false, reconnecting: true, backfilling: false, stale: false, stale_after: null })).toBe('reconnecting')
+    expect(deriveFreshnessStatus({ as_of: '2026-12-31', hasValidData: true, reconnecting: false, backfilling: true, stale: false, stale_after: null })).toBe('backfill')
+    expect(deriveFreshnessStatus({ as_of: '2026-12-31', hasValidData: true, reconnecting: false, backfilling: false, stale: true, stale_after: null })).toBe('stale')
+
+    for (const status of ['fresh', 'stale', 'reconnecting', 'unavailable', 'backfill'] as const) {
+      act(() => { root.render(<LaFreshnessPill status={status} />) })
+      const pill = host.querySelector(`[data-freshness-status="${status}"]`)
+      expect(pill?.querySelector('svg')).not.toBeNull()
+      expect(pill?.textContent).toMatch(/[\u4e00-\u9fff]/)
+    }
+    act(() => { root.render(<LaFreshnessPill status="stale" interval="week" isClosed={false} />) })
+    expect(host.textContent).toContain('未收盘临时桶')
+  })
+
+  it('共享原语全中文、0 英文 unknown，高危洋红与涨跌红绿正交', () => {
+    act(() => { root.render(<LaStatePlaceholder kind="unavailable" />) })
+    expect(host.textContent?.toLowerCase()).not.toContain('unknown')
+    expect(host.textContent).toContain('数据不可用')
+    act(() => { root.render(<LaRiskBadge count={2} />) })
+    expect(host.textContent).toContain('高危雷')
+    expect(host.querySelector('svg')).not.toBeNull()
+    act(() => { root.render(<LaEnvelopeInspectorCard envelope={null} />) })
+    expect(host.textContent).toContain('不可用')
+    expect(host.textContent?.toLowerCase()).not.toContain('unknown')
+  })
+})

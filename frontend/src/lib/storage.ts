@@ -220,4 +220,9 @@ export const storage = {
 
   /** 可选用户自定义品牌覆盖（仅只读消费，默认不主动落盘） */
   customBrand: kv<unknown>('tf-custom-brand'),
+
+  /** Wave UX-1B 独立主题子开关（默认严格 false；显式关闭永久优先） */
+  ux1bTheme: kv<boolean>('tf-ux-1b-theme'),
+  /** Wave UX-1B 深浅主题偏好（仅 ux1bTheme 激活后写入，默认 dark） */
+  ux1bThemeMode: kv<'dark' | 'light'>('tf-ux-1b-theme-mode'),
 } as const

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { CornerDownLeft, Search, X } from 'lucide-react'
 import { useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
@@ -34,13 +35,21 @@ export interface UxCommandPaletteHostProps {
   localStore: KVStoreLike | null
   /** 打开面板前回调（用于先关闭移动抽屉，保证 Escape 层级清晰）。 */
   onBeforeOpen?: () => void
+  /** Wave UX-1B 浮层宿主；ON 时命令面板 Portal 挂载入 #la-overlay-root 防串主题。 */
+  overlayContainer?: HTMLElement | null
 }
 
 /**
  * 受控全局命令面板 Host。
  * 仅在 master UX = ON 时由 Layout 挂载：OFF 时 0 挂载、0 全局键盘监听。
  */
-export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeOpen }: UxCommandPaletteHostProps) {
+export function UxCommandPaletteHost({
+  open,
+  onOpenChange,
+  localStore,
+  onBeforeOpen,
+  overlayContainer = null,
+}: UxCommandPaletteHostProps) {
   const navigate = useNavigate()
   const etfFlag = useEtfCenterFlag(localStore)
   const newsFlag = useNewsHubV2Flag(localStore)
@@ -156,7 +165,7 @@ export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeO
 
   if (!open) return null
 
-  return (
+  const palette = (
     <div
       data-testid="ux-command-backdrop"
       className="ux0-safe-bottom overscroll-contain fixed inset-0 z-[95] flex items-start justify-center bg-black/55 px-3 pt-[10dvh] max-md:items-stretch max-md:p-0"
@@ -255,4 +264,6 @@ export function UxCommandPaletteHost({ open, onOpenChange, localStore, onBeforeO
       </div>
     </div>
   )
+
+  return overlayContainer ? createPortal(palette, overlayContainer) : palette
 }
