@@ -101,13 +101,12 @@ def _access_gate(request: Request) -> None:
             return
         raise HTTPException(status_code=401, detail="unauthorized")
 
-    # 未启用认证：仅允许真实直连回环，且严禁任何代理转发头绕过
+    # 未启用认证：复用既有严格直连回环校验（真实 peer 回环 + 拒代理头 + 唯一纯回环 Host 防 DNS 重绑定）
     for raw_name in request.headers:
         lowered = raw_name.lower()
         if lowered in _PROXY_HEADERS or lowered.startswith("x-forwarded-"):
             raise HTTPException(status_code=404, detail="Not Found")
-    peer = request.client.host if request.client else None
-    if not bridge.is_loopback_peer(peer):
+    if not auth_api.is_direct_loopback(request):
         raise HTTPException(status_code=404, detail="Not Found")
 
 

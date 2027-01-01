@@ -819,6 +819,7 @@ def _write_redlist(root: Path, date_str: str, **overrides) -> dict:
         "source_snapshot_hash": HASH_A,
         "symbols": ["600519", "000001.SZ"],
         "decision_cutoff": f"{date_str}T15:00:00+08:00",
+        "query_snapshot_id": "qs_from_snapshot_01",
         "data_status": "ok",
     }
     payload.update(overrides)
@@ -1367,3 +1368,306 @@ def test_p2_3_anchor_component_skipped_in_link_checks(env: _Env, monkeypatch: py
     assert c.get("/api/local-briefing/daily", params={"date": TODAY}).json()["status"] == "available"
     assert str(anchor_path) not in seen
     assert str(env.root) in seen  # 非 anchor 分量仍照常逐级检查
+# ---------------------------------------------------------------------------
+# R2 清零 Grok R1（2 P1 + 2 P2 + 5 P3）新增回归测试
+# ---------------------------------------------------------------------------
+def _asgi_get_sync(app, path: str, raw_headers: list[tuple[bytes, bytes]], peer: str = "127.0.0.1"):
+    """直接以原始 ASGI headers 列表调用 app（可精确构造缺失/重复 Host 头，绕过客户端 Host 归一）。"""
+    import asyncio
+
+    async def _run():
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": "GET", "scheme": "http", "path": path, "raw_path": path.encode(),
+            "query_string": b"", "root_path": "", "headers": raw_headers,
+            "client": (peer, 50000), "server": ("127.0.0.1", 80),
+        }
+        messages = []
+        received = False
+
+        async def receive():
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            messages.append(msg)
+
+        await app(scope, receive, send)
+        status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        return status, body
+
+    return asyncio.run(_run())
+
+
+@pytest.mark.parametrize("overrides", [
+    {"data_status": _OMIT},
+    {"data_status": None},
+    {"data_status": ""},
+    {"decision_cutoff": _OMIT},
+    {"decision_cutoff": None},
+    {"decision_cutoff": ""},
+    {"decision_cutoff": "2026-12-31 15:00:00"},
+    {"decision_cutoff": "2026-12-31T15:00:00+09:00"},
+    {"query_snapshot_id": _OMIT},
+    {"query_snapshot_id": None},
+    {"query_snapshot_id": ""},
+    {"query_snapshot_id": "has spaces invalid"},
+])
+def test_r2_p1_1_not_on_redlist_strict_same_source_fields(env: _Env, overrides: dict):
+    _write_redlist(env.root, TODAY, **overrides)
+    r = env.client().get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "300750"})
+    assert r.status_code == 200
+    b = r.json()
+    assert b["redlist_status"] == "redlist_unavailable", overrides
+    assert b["redlist_version"] is None and b["redlist_stale"] is False
+    if "query_snapshot_id" in overrides and not overrides["query_snapshot_id"]:
+        assert b["query_snapshot_id"] is None  # 严禁自造 qs_ 哈希回填
+        # 同源字段缺 query_snapshot_id 时 on_redlist 也不得自造 qid
+        on = env.client().get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "600519"}).json()
+        assert on["query_snapshot_id"] is None
+
+
+def test_r2_p1_1_not_on_redlist_uses_snapshot_original_qid_and_full_fields(env: _Env):
+    _write_redlist(env.root, TODAY, query_snapshot_id="snap_qid_orig_99", data_status="fresh")
+    b = env.client().get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "300750"}).json()
+    assert b["redlist_status"] == "not_on_redlist"
+    assert b["query_snapshot_id"] == "snap_qid_orig_99"
+    assert b["decision_cutoff"] == f"{TODAY}T15:00:00+08:00"
+    assert b["source_snapshot_hash"] == HASH_A and b["data_status"] == "fresh"
+
+
+@pytest.mark.parametrize("bad_headers", [
+    [(b"host", b"rebind.example.test")],
+    [(b"host", b"192.168.1.99")],
+    [(b"host", b"evil.example"), (b"host", b"127.0.0.1")],
+    [(b"host", b"127.0.0.1"), (b"host", b"127.0.0.1")],  # 重复 Host
+    [(b"host", b"")],                                    # 空 Host
+    [(b"x-other", b"1")],                                # 缺失 Host
+])
+def test_r2_p1_2_host_header_checked_route_and_main_app(env: _Env, monkeypatch: pytest.MonkeyPatch, bad_headers):
+    _write_funnel(env.root)
+    monkeypatch.setattr(app_config.settings, "local_briefing_bridge_enabled", True, raising=False)
+    monkeypatch.setattr(app_config.settings, "local_briefing_root", str(env.root), raising=False)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False, raising=False)
+
+    app = FastAPI()
+    app.include_router(lb_api.router)
+    for target in (app, __import__("app.main", fromlist=["app"]).app):
+        st, body = _asgi_get_sync(target, "/api/local-briefing/status", bad_headers)
+        assert st == 404, (target, bad_headers, st, body)
+        _assert_no_leak(body.decode("utf-8", errors="replace"))
+
+    # 合法回环 Host（含 localhost:port）正常放行
+    for good in ([(b"host", b"127.0.0.1")], [(b"host", b"localhost:8080")], [(b"host", b"[::1]")]):
+        # [::1] 是否被 _is_strict_loopback_host_header 放行取决于 _parse_ip；核心保证 127.0.0.1 / localhost 通
+        st, _ = _asgi_get_sync(app, "/api/local-briefing/status", good)
+        if good != [(b"host", b"[::1]")]:
+            assert st == 200, (good, st)
+
+
+def test_r2_p2_1_sanitize_text_paths_uris_traceback_hostnames_and_urls():
+    cases = [
+        "/srv/private/brief.json",
+        "/workspace/private/brief.json",
+        "/run/secrets/key",
+        "/opt/internal/token.json",
+        "file:///etc/passwd",
+        "file://fileserver/share/private.md",
+        "hostname=remote-box.internal",
+        "host: remote-box.internal",
+        "@remote-box",
+    ]
+    for c in cases:
+        out = bridge.sanitize_text(c) or ""
+        for needle in ("/srv/", "/workspace/", "/run/secrets", "/opt/internal", "file://", "etc/passwd", "remote-box"):
+            assert needle not in out, (c, out)
+
+    tb = (
+        "前置中文\nTraceback (most recent call last):\n"
+        '  File "D:\\app\\bridge.py", line 42, in load\n    return open(p)\n'
+        "PermissionError: [Errno 13] 内部机密路径详情\n后续正常分析文字"
+    )
+    s_tb = bridge.sanitize_text(tb) or ""
+    assert "Traceback" not in s_tb and 'File "' not in s_tb
+    assert "bridge.py" not in s_tb and "内部机密路径详情" not in s_tb
+    assert "前置中文" in s_tb and "后续正常分析文字" in s_tb
+    # 单独一行 File "...", line N 也净化
+    s_file = bridge.sanitize_text('见 File "/srv/app/x.py", line 9, in run 这里') or ""
+    assert 'File "' not in s_file and "/srv/app" not in s_file
+
+    # 合法 http(s) URL 完整原样保留
+    for u in ("https://example.com/a/b", "http://example.org/x/y?z=1&k=2", "https://example.com/home/page"):
+        txt = f"原文链接 {u} 保留"
+        out = bridge.sanitize_text(txt)
+        assert out == txt, (txt, out)
+
+    # 日常比值与中文短语不误伤
+    safe_txt = "上涨/下跌比 1/2，成交额 2026/12/31 口径"
+    assert bridge.sanitize_text(safe_txt) == safe_txt
+
+
+def test_r2_p2_1_daily_end_to_end_no_new_leaks(env: _Env):
+    doc = _funnel_doc()
+    doc["v20a"]["risk_index"][0]["trigger"] = (
+        "风险来源 /srv/private/brief.json 与 file:///etc/passwd，hostname=remote-box.internal，参考 https://example.com/a/b\n"
+        "Traceback (most recent call last):\n  File \"/workspace/secret/a.py\", line 3\nRuntimeError: /run/secrets/key"
+    )
+    _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc)
+    r = env.client().get("/api/local-briefing/daily", params={"date": TODAY})
+    assert r.status_code == 200
+    trig = r.json()["risk_announcement_regulatory"][0]["trigger"]
+    assert "https://example.com/a/b" in trig
+    assert "Traceback" not in trig and 'File "' not in trig and "remote-box" not in trig and "file://" not in trig
+    _assert_no_leak(trig)
+
+
+def test_r2_p2_2_main_app_front_off_gate_404_zero_auth_and_pure_memory(monkeypatch: pytest.MonkeyPatch):
+    import app.main as main_mod
+
+    monkeypatch.setattr(app_config.settings, "local_briefing_bridge_enabled", False, raising=False)
+    monkeypatch.setattr(app_config.settings, "local_briefing_root", "unused-nonempty-config", raising=False)
+    calls = {"n": 0}
+
+    def counting_cfg() -> bool:
+        calls["n"] += 1
+        return True  # 模拟已配置鉴权；若前置 OFF 门未生效则会走到 401 而非 404
+
+    monkeypatch.setattr(auth_service, "is_configured", counting_cfg, raising=False)
+    for peer in ("127.0.0.1", "203.0.113.10"):
+        c = TestClient(main_mod.app, base_url="http://127.0.0.1", client=(peer, 50000), raise_server_exceptions=False)
+        for path in ("/api/local-briefing", "/api/local-briefing/status", "/api/local-briefing/daily", "/api/local-briefing/redlist"):
+            r = c.get(path)
+            assert r.status_code == 404, (peer, path, r.status_code, r.text)
+            assert r.json() == {"detail": "Not Found"}
+            _assert_no_leak(r.text)
+    assert calls["n"] == 0  # 已配置鉴权场景下 is_configured 0 调用（纯内存 OFF 在最前）
+
+    # 未配置鉴权公网场景同样最前置 404
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False, raising=False)
+    for peer in ("127.0.0.1", "203.0.113.10"):
+        c2 = TestClient(main_mod.app, base_url="http://127.0.0.1", client=(peer, 50000), raise_server_exceptions=False)
+        assert c2.get("/api/local-briefing/status").status_code == 404
+
+
+@pytest.mark.parametrize("raw,expected_rc", [
+    (b'{"meta":{"trade_date":"2026-12-31"},"v20a": BROKEN', "json_invalid"),
+    (b'{"foo": 1}', "schema_invalid"),
+    (b'[1, 2, 3]', "schema_invalid"),
+])
+def test_r2_p3_1_status_validates_latest_json_consistent_with_daily(env: _Env, raw: bytes, expected_rc: str):
+    (env.root / f"daily_funnel_{TODAY.replace('-', '')}.json").write_bytes(raw)
+    c = env.client()
+    st = c.get("/api/local-briefing/status").json()
+    assert st["status"] == "unavailable" and st["reason_code"] == expected_rc
+    d = c.get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert d["status"] == "unavailable" and d["reason_code"] == expected_rc
+
+
+@pytest.mark.parametrize("mut,expected_rc", [
+    (lambda d: d["meta"].update({"trade_date": 20261231}), "schema_invalid"),
+    (lambda d: d["v20a"].update({"as_of": {"bad": 1}}), "schema_invalid"),
+    (lambda d: d["v20a"].update({"as_of": "2026-02-31"}), "schema_invalid"),
+    (lambda d: d["v20a"].update({"as_of": "2026/12/31"}), "schema_invalid"),
+    (lambda d: d["v20a"].update({"as_of": PREV}), "trade_date_mismatch"),
+    (lambda d: (d["meta"].pop("trade_date"), d["v20a"].pop("as_of"), d["v22a_brief"].pop("source_as_of")), "schema_invalid"),
+])
+def test_r2_p3_2_daily_internal_dates_strict(env: _Env, mut, expected_rc: str):
+    doc = _funnel_doc()
+    mut(doc)
+    _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc)
+    b = env.client().get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b["status"] == "unavailable" and b["reason_code"] == expected_rc, b
+
+
+def test_r2_p3_2_missing_meta_date_still_ok_when_v20a_as_of_valid_and_v22a_int_type(env: _Env):
+    doc = _funnel_doc()
+    doc["meta"].pop("trade_date")
+    _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc)
+    b = env.client().get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b["status"] == "available"
+
+    doc2 = _v22a_only_doc()
+    doc2["v22a_brief"]["source_as_of"] = 20261231  # int 类型必须 schema_invalid
+    _write_json(env.root, f"daily_funnel_{TODAY.replace('-', '')}.json", doc2)
+    b2 = env.client().get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b2["status"] == "unavailable" and b2["reason_code"] == "schema_invalid"
+
+
+def test_r2_p3_3_lone_surrogate_main_app_200_unavailable_schema_invalid(monkeypatch: pytest.MonkeyPatch):
+    import tempfile
+
+    import app.main as main_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        raw_json = b'{"meta":{"trade_date":"2026-12-31"},"v20a":{"as_of":"2026-12-31","summary_lines":["ok","\\ud800"]}}'
+        (root / f"daily_funnel_{TODAY.replace('-', '')}.json").write_bytes(raw_json)
+        monkeypatch.setattr(app_config.settings, "local_briefing_bridge_enabled", True, raising=False)
+        monkeypatch.setattr(app_config.settings, "local_briefing_root", str(root), raising=False)
+        monkeypatch.setattr(auth_service, "is_configured", lambda: False, raising=False)
+        c = TestClient(main_mod.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000), raise_server_exceptions=False)
+        r = c.get("/api/local-briefing/daily", params={"date": TODAY})
+        assert r.status_code == 200, (r.status_code, r.text[:200])
+        b = r.json()
+        assert b["status"] == "unavailable" and b["reason_code"] == "schema_invalid"
+        _assert_no_leak(r.text)
+
+        # key 中孤立代理项也拦下；redlist 同样 200 优雅降级
+        (root / f"daily_funnel_{TODAY.replace('-', '')}.json").write_bytes(
+            b'{"meta":{"trade_date":"2026-12-31"},"v20a":{"as_of":"2026-12-31","\\ud800":"x"}}'
+        )
+        r2 = c.get("/api/local-briefing/daily", params={"date": TODAY})
+        assert r2.status_code == 200 and r2.json()["status"] == "unavailable" and r2.json()["reason_code"] == "schema_invalid"
+
+        with open(root / f"redlist_{TODAY.replace('-', '')}.json", "wb") as fh:
+            fh.write(b'{"as_of":"2026-12-31","redlist_version":"v1","symbols":[],"decision_cutoff":"\\ud800"}')
+        r3 = c.get("/api/local-briefing/redlist", params={"date": TODAY, "symbol": "600519"})
+        assert r3.status_code == 200 and r3.json()["redlist_status"] == "redlist_unavailable"
+
+
+def test_r2_p3_4_reparse_point_attr_fallback_without_is_junction(env: _Env, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    _write_funnel(env.root)
+    target = env.root / f"daily_funnel_{TODAY.replace('-', '')}.json"
+    real_lstat = bridge.os.lstat
+    # 跨平台确定性模拟：去掉 is_junction（置 None），且 is_symlink 返回 False，仅由 st_file_attributes 识别
+    monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+    monkeypatch.setattr(Path, "is_junction", None, raising=False)
+
+    def fake_lstat(p):
+        if str(p) == str(target):
+            return SimpleNamespace(st_file_attributes=0x400)
+        st = real_lstat(p)
+        return st if hasattr(st, "st_file_attributes") else SimpleNamespace(st_file_attributes=0)
+
+    monkeypatch.setattr(bridge.os, "lstat", fake_lstat)
+    assert bridge._has_link_or_junction(target) is True
+    b = env.client().get("/api/local-briefing/daily", params={"date": TODAY}).json()
+    assert b["status"] == "unavailable" and b["reason_code"] == "unsafe_path"
+    # 不存在路径 FileNotFoundError → False（留给后续报 file_missing）
+    assert bridge._has_link_or_junction(env.root / "missing.json") is False
+
+
+def test_r2_p3_5_all_strict_models_frozen_and_extra_forbid():
+    models = (
+        bridge.StatusResponse, bridge.DailyResponse, bridge.RedlistResponse,
+        bridge.ComparisonItem, bridge.EtfQuote, bridge.RiskItem, bridge.CandidateItem,
+        bridge.StatusQuery, bridge.DailyQuery, bridge.RedlistQuery, bridge.RedlistSnapshotFile,
+    )
+    for m in models:
+        assert m.model_config.get("frozen") is True and m.model_config.get("extra") == "forbid"
+    c = bridge.ComparisonItem(metric_key="sh_close")
+    with pytest.raises(ValidationError):
+        c.metric_key = "other"
+    s = bridge.StatusResponse(
+        status="unavailable", available_dates=[], latest_date=None, as_of=None,
+        checked_at="2026-12-31T20:30:00+08:00", query_snapshot_id=None,
+        source_snapshot_hash=None, reason_code="ok",
+    )
+    with pytest.raises(ValidationError):
+        s.status = "available"

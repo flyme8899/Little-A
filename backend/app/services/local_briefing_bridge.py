@@ -78,11 +78,15 @@ _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 _DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:(?:\\|/(?!/))[^\s,，。;；\"'<>|?*]*")
 _UNC_PATH_RE = re.compile(r"\\\\[^\s\\/]+(?:\\[^\s,，。;；\"'<>|?*]*)*")
-_POSIX_ABS_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/(?:Users|users|home|etc|var|tmp|usr|opt|mnt|root|proc|data|private|Volumes)"
-    r"/[^\s,，。;；\"'<>|?*]*",
-    re.IGNORECASE,
+_POSIX_ABS_RE = re.compile(r"(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+_URL_PROTECT_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_FILE_URI_RE = re.compile(r"file://[^\s,，。;；\"'<>|?*]+", re.IGNORECASE)
+_TRACE_BLOCK_RE = re.compile(
+    r"Traceback \(most recent call last\):(?:[^\r\n]*(?:\r?\n|$))?(?:[ \t]+[^\r\n]*(?:\r?\n|$))*(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b[^\r\n]*(?:\r?\n|$))?",
 )
+_FILE_FRAME_RE = re.compile(r'File "[^"]*", line [0-9]+(?:, in [^\r\n,]+)?')
+_HOST_KV_RE = re.compile(r"(?:hostname\s*[:=]\s*|\bhost\s*:\s*)[^\s,，。;；\"'<>]+", re.IGNORECASE)
+_HOST_AT_RE = re.compile(r"@[A-Za-z0-9][A-Za-z0-9_.-]{2,}")
 _WIN_BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _LOCAL_HOSTNAMES: tuple[str, ...] = tuple(
@@ -112,7 +116,7 @@ class BridgeError(Exception):
 # 严格 Pydantic 模型（统一 extra="forbid"）
 # ---------------------------------------------------------------------------
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class StatusQuery(_StrictModel):
@@ -213,7 +217,7 @@ class RedlistSnapshotFile(_StrictModel):
     symbols: list[str]
     decision_cutoff: str | None = None
     query_snapshot_id: str | None = None
-    data_status: str = "ok"
+    data_status: str | None = None
 
 
 class RedlistResponse(_StrictModel):
@@ -322,19 +326,45 @@ def sanitize_text(value: Any, extra_roots: tuple[str, ...] = (), max_len: int = 
         return None
     if not isinstance(value, str):
         return None
-    text = value
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BridgeError(REASON_SCHEMA_INVALID) from None
+
+    # 先占位保护合法 http(s) URL（占位符仅含 ASCII 字母数字，不触发任何路径/主机正则）
+    urls: list[str] = []
+
+    def _save_url(match: re.Match[str]) -> str:
+        idx = len(urls)
+        urls.append(match.group(0))
+        token = f"QXZPHK{idx}QXZEND"
+        salt = 0
+        while token in value:
+            salt += 1
+            token = f"QXZPHK{idx}QXZEND{salt}QXZ"
+        return token
+
+    text = _URL_PROTECT_RE.sub(_save_url, value)
     for r in extra_roots:
         if isinstance(r, str) and len(r) >= 4:
             text = re.sub(re.escape(r), "[redacted_root]", text, flags=re.IGNORECASE)
             fwd = r.replace("\\", "/")
             if len(fwd) >= 4:
                 text = re.sub(re.escape(fwd), "[redacted_root]", text, flags=re.IGNORECASE)
+    text = _FILE_URI_RE.sub("[redacted_path]", text)
     text = _DRIVE_PATH_RE.sub("[redacted_path]", text)
     text = _UNC_PATH_RE.sub("[redacted_path]", text)
     text = _POSIX_ABS_RE.sub("[redacted_path]", text)
+    text = _TRACE_BLOCK_RE.sub("[redacted_traceback]", text)
+    text = _FILE_FRAME_RE.sub("[redacted_frame]", text)
+    text = _HOST_KV_RE.sub("[redacted_host]", text)
+    text = _HOST_AT_RE.sub("[redacted_host]", text)
     for h in _LOCAL_HOSTNAMES:
         text = re.sub(re.escape(h), "[redacted_host]", text, flags=re.IGNORECASE)
     text = _WIN_BAD_CHARS_RE.sub("", text)
+    for idx, u in enumerate(urls):
+        token_prefix = f"QXZPHK{idx}QXZEND"
+        text = re.sub(re.escape(token_prefix) + r"(?:[0-9]+QXZ)?", lambda _m, _u=u: _u, text, count=1)
     return text[:max_len]
 
 
@@ -367,6 +397,13 @@ def _has_link_or_junction(p: Path) -> bool:
         is_junc = getattr(p, "is_junction", None)
         if callable(is_junc) and is_junc():
             return True
+        # Windows / Python 3.11 兜底：lstat 文件属性含重解析点标记即视为链接/junction
+        st = os.lstat(p)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+            return True
+    except FileNotFoundError:
+        return False
     except OSError:
         raise BridgeError(REASON_UNSAFE_PATH) from None
     return False
@@ -493,17 +530,28 @@ def load_bounded_json(raw: bytes) -> Any:
     except (ValueError, RecursionError):
         raise BridgeError(REASON_JSON_INVALID) from None
 
+    def _assert_utf8_clean(stext: str) -> None:
+        try:
+            stext.encode("utf-8")
+        except UnicodeEncodeError:
+            raise BridgeError(REASON_SCHEMA_INVALID) from None
+
     stack: list[tuple[Any, int]] = [(data, 1)]
     while stack:
         node, depth = stack.pop()
-        if isinstance(node, list):
+        if isinstance(node, str):
+            _assert_utf8_clean(node)
+        elif isinstance(node, list):
             if depth > MAX_JSON_DEPTH or len(node) > MAX_ARRAY_LEN:
                 raise BridgeError(REASON_LIMIT_EXCEEDED)
-            stack.extend((item, depth + 1) for item in node if isinstance(item, (list, dict)))
+            stack.extend((item, depth + 1) for item in node)
         elif isinstance(node, dict):
             if depth > MAX_JSON_DEPTH:
                 raise BridgeError(REASON_LIMIT_EXCEEDED)
-            stack.extend((v, depth + 1) for v in node.values() if isinstance(v, (list, dict)))
+            for k, v in node.items():
+                if isinstance(k, str):
+                    _assert_utf8_clean(k)
+                stack.append((v, depth + 1))
     return data
 
 
@@ -557,6 +605,9 @@ def list_available_dates(root_str: str) -> tuple[list[str], str | None]:
     file_sha: str | None = None
     if ordered:
         raw, _ = read_regular_file_bytes(root_str, f"daily_funnel_{ordered[0].replace('-', '')}.json")
+        doc = load_bounded_json(raw)
+        if not isinstance(doc, dict) or not (isinstance(doc.get("v20a"), dict) or isinstance(doc.get("v22a_brief"), dict)):
+            raise BridgeError(REASON_SCHEMA_INVALID)
         file_sha = hashlib.sha256(raw).hexdigest()
     return ordered, file_sha
 
@@ -753,9 +804,6 @@ def _project_daily_v22a_brief(
     extra_roots: tuple[str, ...],
 ) -> tuple[list[str], int | None, list[ComparisonItem], list[RiskItem], list[RiskItem], list[CandidateItem]]:
     """纯 Pro-Lite v2.2-A（无 v20a 键）公开块白名单投影；严禁读取 watchlist_checkup 或私有字段。"""
-    if "source_as_of" in b and b.get("source_as_of") != target_str:
-        raise BridgeError(REASON_TRADE_DATE_MISMATCH)
-
     tldr = b.get("tldr_5_lines")
     if tldr is not None and not isinstance(tldr, list):
         raise BridgeError(REASON_SCHEMA_INVALID)
@@ -925,6 +973,35 @@ def _unavailable_daily(checked_at: str, reason_code: str, target_date: str | Non
     )
 
 
+def _check_internal_dates(
+    doc: dict[str, Any],
+    v20: dict[str, Any] | None,
+    b: dict[str, Any] | None,
+    target_str: str,
+) -> None:
+    """meta.trade_date / v20a.as_of / v22a_brief.source_as_of 存在非 None 即严格校验，至少 1 个合法。"""
+    pairs: list[tuple[bool, Any]] = []
+    meta = doc.get("meta")
+    if isinstance(meta, dict):
+        pairs.append(("trade_date" in meta, meta.get("trade_date")))
+    if isinstance(v20, dict):
+        pairs.append(("as_of" in v20, v20.get("as_of")))
+    if isinstance(b, dict):
+        pairs.append(("source_as_of" in b, b.get("source_as_of")))
+    valid_count = 0
+    for present, val in pairs:
+        if not present or val is None:
+            continue
+        if not isinstance(val, str) or len(val) < 10 or not _DATE_RE.fullmatch(val[:10]):
+            raise BridgeError(REASON_SCHEMA_INVALID)
+        parse_strict_date(val[:10])
+        if val[:10] != target_str:
+            raise BridgeError(REASON_TRADE_DATE_MISMATCH)
+        valid_count += 1
+    if valid_count == 0:
+        raise BridgeError(REASON_SCHEMA_INVALID)
+
+
 def get_daily(root_str: str, raw_date: str | None, now: datetime | None = None) -> DailyResponse:
     checked_at = checked_at_now(now)
     target_str: str | None = None
@@ -942,15 +1019,7 @@ def get_daily(root_str: str, raw_date: str | None, now: datetime | None = None) 
         if not has_v20 and not has_b:
             raise BridgeError(REASON_SCHEMA_INVALID)
 
-        meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
-        meta_td = meta.get("trade_date")
-        v20_as_of = v20.get("as_of") if has_v20 else None
-        for cand in (meta_td, v20_as_of):
-            if (
-                isinstance(cand, str) and len(cand) >= 10
-                and _DATE_RE.fullmatch(cand[:10]) and cand[:10] != target_str
-            ):
-                raise BridgeError(REASON_TRADE_DATE_MISMATCH)
+        _check_internal_dates(doc, v20 if has_v20 else None, b if has_b else None, target_str)
 
         extra_roots = (root_str, str(real_root), str(Path(os.path.abspath(root_str))))
         if has_v20:
@@ -1129,14 +1198,18 @@ def _get_redlist_inner(
         member_set.add(ns)
 
     sha = valid_source_hash(snap.source_snapshot_hash)
-    qid = snap.query_snapshot_id if isinstance(snap.query_snapshot_id, str) and _SAFE_TOKEN_RE.fullmatch(snap.query_snapshot_id) else None
-    if qid is None:
-        qid = f"qs_{hashlib.sha256(raw).hexdigest()[:32]}"
+    # query_snapshot_id 仅接受快照原始非空合法值，缺失/非法严禁自造 qs_... 替代
+    qid = (
+        snap.query_snapshot_id
+        if isinstance(snap.query_snapshot_id, str) and _SAFE_TOKEN_RE.fullmatch(snap.query_snapshot_id)
+        else None
+    )
 
     today_sh = (now or datetime.now(SH_TZ)).astimezone(SH_TZ).date().isoformat()
     is_cross_day = snap_date_str != today_sh
     dc = _opt_str(snap.decision_cutoff, (), 64)
-    data_status = _opt_str(snap.data_status, (), 32) or "ok"
+    raw_ds = snap.data_status
+    data_status = _opt_str(raw_ds, (), 32) or "unavailable"
 
     # 跨日快照强制 redlist_stale=True + cross_day_expired（0 例外）：
     # - 榜内标的：保留 on_redlist 事实 + stale 标记 + redlist_version；
@@ -1187,8 +1260,16 @@ def _get_redlist_inner(
             source_snapshot_hash=sha,
         )
 
-    # not_on_redlist 必须同时具备完整同源字段与正常数据状态，且红榜源哈希非空合法
-    if sha is not None and qid and checked_at and data_status in ("ok", "fresh", "ready"):
+    # not_on_redlist 五项同源硬条件全部来自快照原始合法字段（任一缺失/非法一律 unavailable）：
+    # ① 非跨日（上方 is_cross_day 分支已分流）② 合法 64-hex source_snapshot_hash
+    # ③ 原始 data_status 非空且在 (ok, fresh, ready) ④ 原始 decision_cutoff 严格 +08:00 ISO8601 ⑤ 原始 query_snapshot_id 合法
+    if (
+        sha is not None
+        and raw_ds in ("ok", "fresh", "ready")
+        and _valid_iso_plus8(snap.decision_cutoff)
+        and qid is not None
+        and checked_at
+    ):
         return RedlistResponse(
             redlist_status="not_on_redlist",
             redlist_version=None,
