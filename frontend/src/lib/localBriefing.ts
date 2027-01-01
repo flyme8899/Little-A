@@ -278,11 +278,15 @@ function nonEmptyText(v: unknown): string | null {
   return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
 }
 
-/** 合法同源哈希：64 位十六进制 SHA-256（去首尾空白后格式合法）。 */
+/** 合法同源哈希：原始串严格 64 位十六进制 SHA-256（含首尾空白一律判格式非法拒收，逐字节 ===）。 */
 export function validSourceSnapshotHash(v: unknown): string | null {
   if (typeof v !== 'string') return null
-  const t = v.trim()
-  return /^[0-9a-fA-F]{64}$/.test(t) ? t : null
+  return /^[0-9a-fA-F]{64}$/.test(v) ? v : null
+}
+
+/** 严格 ISO8601 时间戳且时区固定 +08:00（与后端 PR-UX3A `_valid_iso_plus8` 对齐；拒 Z / 无时区 / 垃圾串）。 */
+export function isValidIsoPlus8(value: unknown): value is string {
+  return isValidCheckedAt(value) && /\+08:00$/.test(value)
 }
 
 const VALID_DATA_STATUSES = new Set(['ok', 'fresh', 'ready'])
@@ -324,10 +328,10 @@ export function evaluateUx3RedlistSameSourceGate(
   if (!dAsOf || !rAsOf || dAsOf !== rAsOf) {
     reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 as_of 非空一致性不满足`)
   }
-  const dCutoff = nonEmptyText(d.decision_cutoff)
-  const rCutoff = raw ? nonEmptyText(raw.decision_cutoff) : null
+  const dCutoff = isValidIsoPlus8(d.decision_cutoff) ? d.decision_cutoff : null
+  const rCutoff = raw && isValidIsoPlus8(raw.decision_cutoff) ? raw.decision_cutoff : null
   if (!dCutoff || !rCutoff || dCutoff !== rCutoff) {
-    reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 decision_cutoff 缺失或不一致`)
+    reasons.push(`${UX3_SAME_SOURCE_FAIL_TEXT}：两边 decision_cutoff 缺失、非严格 +08:00 ISO8601 或不一致`)
   }
   const dStatus = nonEmptyText(d.data_status)
   const rStatus = raw ? nonEmptyText(raw.data_status) : null
@@ -406,7 +410,8 @@ export function adaptUx3RedlistForDrawer(
       symbol: nonEmptyText(r.symbol),
       as_of: nonEmptyText(r.as_of),
       source_snapshot_hash: validSourceSnapshotHash(r.source_snapshot_hash),
-      bar_data_hash: drawer?.bar_data_hash ?? null,
+      // 红榜源真实 bar_data_hash 固定 null（后端 PR-UX3A 契约），绝不从 drawer 抄写 K 线哈希。
+      bar_data_hash: null,
     }),
     gate,
   }

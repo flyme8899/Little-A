@@ -14,6 +14,7 @@ import {
   isStrictIsoDate,
   resolveUx3MarketPeriod,
   UX3_SAME_SOURCE_FAIL_TEXT,
+  validSourceSnapshotHash,
   type Ux3DrawerRedlistContext,
 } from './localBriefing'
 import { request } from '@/lib/api/core'
@@ -167,6 +168,11 @@ describe('§3.2 强同源红榜闸门全矩阵（0 例外）', () => {
     ['格式非法短哈希', goodDrawer({ source_snapshot_hash: 'abc123' }), goodRedlist({ source_snapshot_hash: 'abc123' })],
     ['不等哈希', goodDrawer({ source_snapshot_hash: HASH_A }), goodRedlist({ source_snapshot_hash: HASH_B })],
     ['大小写字节不等', goodDrawer({ source_snapshot_hash: 'A'.repeat(64) }), goodRedlist({ source_snapshot_hash: HASH_A })],
+    ['抽屉侧哈希带前导空白（双边同空白也拒）', goodDrawer({ source_snapshot_hash: ` ${HASH_A}` }), goodRedlist({ source_snapshot_hash: ` ${HASH_A}` })],
+    ['红榜侧哈希带尾随空白', goodDrawer(), goodRedlist({ source_snapshot_hash: `${HASH_A} ` })],
+    ['decision_cutoff 垃圾串双边相同', goodDrawer({ decision_cutoff: 'not-a-timestamp' }), goodRedlist({ decision_cutoff: 'not-a-timestamp' })],
+    ['decision_cutoff 为 Z 时区双边相同', goodDrawer({ decision_cutoff: '2027-01-04T15:00:00Z' }), goodRedlist({ decision_cutoff: '2027-01-04T15:00:00Z' })],
+    ['decision_cutoff 为 +00:00 时区双边相同', goodDrawer({ decision_cutoff: '2027-01-04T15:00:00+00:00' }), goodRedlist({ decision_cutoff: '2027-01-04T15:00:00+00:00' })],
     ['bar_data_hash 冒充替代抽屉侧', goodDrawer({ source_snapshot_hash: null, bar_data_hash: HASH_A }), goodRedlist()],
     ['bar_data_hash 冒充替代红榜侧', goodDrawer(), goodRedlist({ source_snapshot_hash: null, bar_data_hash: HASH_A })],
     ['as_of 不等', goodDrawer(), goodRedlist({ as_of: '2027-01-01' })],
@@ -202,6 +208,20 @@ describe('§3.2 强同源红榜闸门全矩阵（0 例外）', () => {
     const gate = evaluateUx3RedlistSameSourceGate(goodDrawer({ data_status: 'unavailable' }), r)
     expect(gate.allowed).toBe(false)
     expect(gate.code).toBe('redlist_unavailable')
+  })
+
+  it('validSourceSnapshotHash 严格原始 64-hex 拒首尾空白', () => {
+    expect(validSourceSnapshotHash(` ${HASH_A}`)).toBeNull()
+    expect(validSourceSnapshotHash(`${HASH_A}\n`)).toBeNull()
+    expect(validSourceSnapshotHash(HASH_A)).toBe(HASH_A)
+  })
+
+  it('adaptUx3RedlistForDrawer 绝不把 drawer.bar_data_hash 抄写进 RedlistState.bar_data_hash', () => {
+    const adapted = adaptUx3RedlistForDrawer(goodDrawer({ bar_data_hash: HASH_B }), goodRedlist())
+    expect(adapted.state.bar_data_hash).toBeNull()
+    expect(evaluateRedlistGate(adapted.state, {
+      symbol: '600519.SH', as_of: '2027-01-04', source_snapshot_hash: HASH_A, bar_data_hash: HASH_B,
+    }).executable).toBe(false)
   })
 
   it('buildDrawerRedlistContextFromInput 不编造 decision_cutoff / data_status', () => {

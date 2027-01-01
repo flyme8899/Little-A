@@ -389,6 +389,106 @@ describe('B-07 交互式盘后复盘卡片页', () => {
     expect(byId('briefing-markdown-original').textContent).toBe('暂无')
   })
 
+  function setInputValue(input: HTMLInputElement, value: string) {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+    act(() => {
+      setter.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
+  it('切日期新请求挂起时首帧与在途期 0 旧日期摘要/对照/候选残留（防串日点击）', async () => {
+    mockDefaultBridge()
+    renderReviewPanel()
+    await flush(8)
+    expect(byId('briefing-summary-0').textContent).toContain('速览2027-01-04-1')
+    expect(docById('briefing-candidate-open-600519.SH')).not.toBeNull()
+
+    // 切到挂起的新日期：请求永不返回
+    const baseImpl = requestMock.getMockImplementation()!
+    requestMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/local-briefing/daily')) return new Promise(() => {})
+      return baseImpl(url, init)
+    })
+    click(byId('briefing-date-btn-2026-12-31'))
+    // 立即在同步帧检查（不 flush 任何 resolve）：首帧即 0 旧数据
+    expect(byId('briefing-summary-0').textContent).not.toContain('速览2027-01-04-1')
+    expect(byId('briefing-summary-0').textContent).toContain('暂无')
+    expect(docById('briefing-candidate-open-600519.SH')).toBeNull()
+    await flush(3)
+    expect(byId('briefing-summary-0').textContent).not.toContain('速览2027-01-04-1')
+    expect(docById('briefing-candidate-open-300750.SZ')).toBeNull()
+  })
+
+  it('日期输入清空立即回最新复盘；非法日历日 2026-02-31 不发请求；NaN 显示「暂无」不拼单位', async () => {
+    mockDefaultBridge()
+    renderReviewPanel()
+    await flush(8)
+    click(byId('briefing-date-btn-2026-12-25'))
+    await flush(8)
+    expect(byId('briefing-active-date').textContent).toBe('2026-12-25')
+
+    const countDailyCalls = () => requestMock.mock.calls.filter(c => String(c[0]).startsWith('/api/local-briefing/daily')).length
+    // 先清空输入回到最新
+    const input = byId('briefing-date-input') as HTMLInputElement
+    setInputValue(input, '')
+    await flush(8)
+    expect(input.value).toBe('')
+    expect(byId('briefing-active-date').textContent).toBe('2027-01-04')
+    expect(requestMock.mock.calls.some(c => String(c[0]) === '/api/local-briefing/daily')).toBe(true)
+
+    // 非法日历日 2026-02-31：临时切 text 绕过 HTMLInputElement[type=date] 原生净化，直测 handleDateInput 防御逻辑
+    input.type = 'text'
+    const before = countDailyCalls()
+    setInputValue(input, '2026-02-31')
+    await flush(8)
+    expect(countDailyCalls()).toBe(before)
+    expect(input.value).toBe('2026-02-31')
+    // 恢复合法日期后正常发请求
+    setInputValue(input, '2026-12-25')
+    await flush(8)
+    expect(countDailyCalls()).toBe(before + 1)
+
+    // NaN / Infinity 防御：显示「暂无」而非「暂无%」
+    resetRoot()
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/local-briefing/status')) return makeStatus()
+      if (url.startsWith('/api/local-briefing/daily')) {
+        const d = makeDaily()
+        d.previous_day_comparison = [{ ...d.previous_day_comparison[0], current_value: NaN, previous_value: Number.NaN, delta: Infinity, unit: '%' }]
+        return d
+      }
+      return {}
+    })
+    renderReviewPanel()
+    await flush(8)
+    const row0 = byId('briefing-comp-row-0')
+    expect(byId('briefing-prev-val-0').textContent).toBe('暂无')
+    const tds = row0.querySelectorAll('td')
+    expect(tds[1].textContent).toBe('暂无')
+    expect(tds[3].textContent).toBe('暂无')
+    expect(row0.textContent).not.toContain('暂无%')
+    expect(row0.textContent).not.toContain('NaN')
+  })
+
+  it('抽屉开关 OFF（drawer.enabled=false）时复盘面板全部「决策」按钮禁用并带中文 title', async () => {
+    mockDefaultBridge()
+    act(() => {
+      root.render(
+        <Ux3DecisionDrawerProvider enabled={false} ux3Enabled={true} dataLoader={loader} now={NOW}>
+          <ReviewBriefingPanel now={NOW} />
+        </Ux3DecisionDrawerProvider>,
+      )
+    })
+    await flush(8)
+    for (const id of ['briefing-candidate-open-600519.SH', 'briefing-risk-open-600519.SH', 'briefing-risk-open-000001.SZ']) {
+      const btn = byId(id) as HTMLButtonElement
+      expect(btn.disabled).toBe(true)
+      expect(btn.title).toBe('决策抽屉开关未开启（默认 OFF）')
+    }
+    expect(docById('ux2-decision-drawer')).toBeNull()
+  })
+
   it('A1 / A2 / Pro-Lite v2.2-B 静态未点亮占位 0 按钮 0 额外请求', async () => {
     mockDefaultBridge()
     renderReviewPanel()
@@ -412,7 +512,7 @@ function OpenHarness({ inputs }: { inputs: DecisionDrawerOpenInput[] }) {
           key={inp.symbol}
           type="button"
           data-testid={`open-${inp.symbol}`}
-          onClick={e => drawer.openDrawer(inp, e.currentTarget)}
+          onClick={e => drawer.openDrawer({ ...inp }, e.currentTarget)}
         >
           open {inp.symbol}
         </button>
@@ -486,6 +586,45 @@ describe('B-04 决策抽屉单向红榜源接线与防切票串红榜', () => {
     expect(requestMock.mock.calls.filter(c => String(c[0]).includes('/api/local-briefing')).length).toBe(0)
     expect(byId('step3-section').getAttribute('data-redlist-status')).toBe('redlist_unavailable')
     expect((byId('step3-paper-check-btn') as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('同票重开第 2 次在请求未返回前首帧必须 redlist_unavailable，绝不复用第 1 次快照', async () => {
+    const resolvers: Array<(v: unknown) => void> = []
+    requestMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/local-briefing/redlist')) {
+        return new Promise(resolve => { resolvers.push(resolve) })
+      }
+      return Promise.resolve({ enabled: false, status: 'disabled' })
+    })
+
+    act(() => {
+      root.render(
+        <Ux3DecisionDrawerProvider enabled={true} ux3Enabled={true} dataLoader={loader} now={NOW}>
+          <OpenHarness inputs={[positiveInput]} />
+        </Ux3DecisionDrawerProvider>,
+      )
+    })
+
+    // 第 1 次打开：等红榜返回后步 3 可执行（entry 缓存了第 1 会话快照）
+    click(byId('open-600519.SH'))
+    await flush(4)
+    expect(resolvers.length).toBe(1)
+    act(() => { resolvers[0](defaultRedlist('600519.SH')) })
+    await flush(8)
+    expect(byId('step3-section').getAttribute('data-redlist-status')).toBe('on_redlist')
+    expect((byId('step3-paper-check-btn') as HTMLButtonElement).disabled).toBe(false)
+
+    // 第 2 次同票重开（第 2 个红榜请求尚未返回）：首帧立即不可用，绝不复用第 1 次结果
+    click(byId('open-600519.SH'))
+    expect(resolvers.length).toBe(2)
+    expect(byId('step3-section').getAttribute('data-redlist-status')).toBe('redlist_unavailable')
+    expect((byId('step3-paper-check-btn') as HTMLButtonElement).disabled).toBe(true)
+
+    // 第 2 次请求返回后才恢复可执行
+    act(() => { resolvers[1](defaultRedlist('600519.SH')) })
+    await flush(8)
+    expect(byId('step3-section').getAttribute('data-redlist-status')).toBe('on_redlist')
+    expect((byId('step3-paper-check-btn') as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('切票晚到红榜响应（A 慢 B 快）不串到 B 会话', async () => {

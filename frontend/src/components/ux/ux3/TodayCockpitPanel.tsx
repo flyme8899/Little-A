@@ -38,11 +38,13 @@ function RiskRow({
   item,
   layerLabel,
   tone,
+  drawerEnabled,
   onOpen,
 }: {
   item: LocalBriefingRiskItem
   layerLabel: string
   tone: 'risk' | 'warn'
+  drawerEnabled: boolean
   onOpen: (symbol: string, name: string | null, triggerEl: HTMLElement) => void
 }) {
   const sym = normalizeAshareSymbolCode(item.symbol)
@@ -64,6 +66,8 @@ function RiskRow({
             type="button"
             className="ux3-btn"
             data-testid={`cockpit-risk-open-${sym}`}
+            disabled={!drawerEnabled}
+            title={!drawerEnabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
             onClick={e => onOpen(sym, item.name, e.currentTarget)}
           >
             决策
@@ -223,6 +227,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
                   item={item}
                   layerLabel="公告监管"
                   tone="risk"
+                  drawerEnabled={drawer.enabled}
                   onOpen={(sym, name, el) => openSymbol(sym, name, el)}
                 />
               ))}
@@ -239,6 +244,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
                   item={item}
                   layerLabel="盘面异动"
                   tone="warn"
+                  drawerEnabled={drawer.enabled}
                   onOpen={(sym, name, el) => openSymbol(sym, name, el)}
                 />
               ))}
@@ -301,6 +307,8 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
                         className="ux3-btn"
                         style={{ marginTop: 6 }}
                         data-testid={`cockpit-candidate-open-${sym}`}
+                        disabled={!drawer.enabled}
+                        title={!drawer.enabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
                         onClick={e => openSymbol(sym, c.name, e.currentTarget, c.evidence_refs)}
                       >
                         决策

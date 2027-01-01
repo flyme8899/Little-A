@@ -6,6 +6,7 @@ import { copyText } from '@/lib/clipboard'
 import {
   formatNullableMetric,
   LOCAL_BRIEFING_DEGRADED_TEXT,
+  isStrictIsoDate,
   toShanghaiClockParts,
   type LocalBriefingDailyResponse,
   type LocalBriefingRiskItem,
@@ -67,7 +68,13 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
 
   const handleDateInput = (value: string) => {
     setDateInput(value)
-    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) setSelectedDate(value)
+    if (value === '') {
+      // 清空输入立即回到最新复盘，绝不被受控 value 弹回原日期
+      setSelectedDate(null)
+      return
+    }
+    // 非空须为真实公历 YYYY-MM-DD（拒绝 2026-02-31 之类非法日期发出 422 请求）
+    if (isStrictIsoDate(value)) setSelectedDate(value)
   }
 
   const openSymbol = (symbol: string, name: string | null, triggerEl: HTMLElement, evidenceRefs?: readonly unknown[]) => {
@@ -183,8 +190,8 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
                 compItems.slice(0, 12).map((item, idx) => (
                   <tr key={`${item.metric_key ?? 'm'}-${idx}`} data-testid={`briefing-comp-row-${idx}`}>
                     <td>{textOrNone(item.metric_key)}</td>
-                    <td className="ux3-td-num">{item.current_value === null || item.current_value === undefined ? '暂无' : `${formatNullableMetric(item.current_value, 2)}${item.unit ?? ''}`}</td>
-                    <td className="ux3-td-num" data-testid={`briefing-prev-val-${idx}`}>{item.previous_value === null || item.previous_value === undefined ? '暂无' : `${formatNullableMetric(item.previous_value, 2)}${item.unit ?? ''}`}</td>
+                    <td className="ux3-td-num">{formatNullableMetric(item.current_value, 2, item.unit ?? '')}</td>
+                    <td className="ux3-td-num" data-testid={`briefing-prev-val-${idx}`}>{formatNullableMetric(item.previous_value, 2, item.unit ?? '')}</td>
                     <td className="ux3-td-num">{item.delta === null || item.delta === undefined ? '暂无' : formatNullableMetric(item.delta, 2)}</td>
                     <td className="ux3-td-num">{item.gap_days === null || item.gap_days === undefined ? '暂无' : String(item.gap_days)}</td>
                     <td>{item.missing_reason ? textOrNone(item.missing_reason) : textOrNone(item.comparison_status)}</td>
@@ -230,7 +237,14 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
                   <p className="ux3-summary-row" style={{ margin: 0 }} data-testid="briefing-risk-trigger"><span>{item.trigger}</span></p>
                   {sym && (
                     <div className="ux3-item-head" style={{ marginTop: 6, marginBottom: 0 }}>
-                      <button type="button" className="ux3-btn" data-testid={`briefing-risk-open-${sym}`} onClick={e => openSymbol(sym, item.name, e.currentTarget)}>
+                      <button
+                        type="button"
+                        className="ux3-btn"
+                        data-testid={`briefing-risk-open-${sym}`}
+                        disabled={!drawer.enabled}
+                        title={!drawer.enabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
+                        onClick={e => openSymbol(sym, item.name, e.currentTarget)}
+                      >
                         决策
                       </button>
                     </div>
@@ -272,6 +286,8 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
                       type="button"
                       className="ux3-btn"
                       data-testid={`briefing-candidate-open-${sym}`}
+                      disabled={!drawer.enabled}
+                      title={!drawer.enabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
                       onClick={e => openSymbol(sym, c.name, e.currentTarget, c.evidence_refs)}
                     >
                       决策

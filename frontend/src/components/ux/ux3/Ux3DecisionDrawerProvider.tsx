@@ -22,21 +22,21 @@ export const Ux3LastRedlistContext = createContext<Ux3SessionRedlistFact | null>
 interface SessionRedlistEntry {
   readonly sessionSeq: number
   readonly symbol: string
+  /** 精确会话输入对象引用：每次 openDrawer 新会话即新引用，同票重开首帧绝不误命中上一会话。 */
+  readonly inputRef: DecisionDrawerOpenInput
   readonly snapshot: unknown | null
   readonly fact: Ux3SessionRedlistFact
 }
 
 interface InnerLoaderProps {
-  readonly activeSessionSeqRef: { current: number | null }
   readonly onResult: (entry: SessionRedlistEntry | null) => void
 }
 
-/** 在 DecisionDrawerProvider 内部只读追踪当前会话并拉取红榜快照（0 DOM 输出）。 */
-function Ux3SessionRedlistLoader({ activeSessionSeqRef, onResult }: InnerLoaderProps) {
+/** 在 DecisionDrawerProvider 内部只读追踪当前会话并拉取红榜快照（0 DOM 输出、0 渲染期改 ref）。 */
+function Ux3SessionRedlistLoader({ onResult }: InnerLoaderProps) {
   const drawer = useDecisionDrawer()
   const seqRef = useRef(0)
   const session = drawer.isOpen ? drawer.session : null
-  activeSessionSeqRef.current = session ? session.seq : null
 
   useEffect(() => {
     const currentSeq = ++seqRef.current
@@ -60,6 +60,7 @@ function Ux3SessionRedlistLoader({ activeSessionSeqRef, onResult }: InnerLoaderP
         onResult({
           sessionSeq,
           symbol,
+          inputRef: inputSnapshot,
           snapshot: data,
           fact: { symbol, redlistStatus: gate.allowed ? data.redlist_status : null, sameSourceVerified: gate.allowed },
         })
@@ -69,6 +70,7 @@ function Ux3SessionRedlistLoader({ activeSessionSeqRef, onResult }: InnerLoaderP
         onResult({
           sessionSeq,
           symbol,
+          inputRef: inputSnapshot,
           snapshot: null,
           fact: { symbol, redlistStatus: null, sameSourceVerified: false },
         })
@@ -101,7 +103,6 @@ export function Ux3DecisionDrawerProvider({
   now,
 }: Ux3DecisionDrawerProviderProps) {
   const [entry, setEntry] = useState<SessionRedlistEntry | null>(null)
-  const activeSessionSeqRef = useRef<number | null>(null)
 
   const handleResult = useCallback((next: SessionRedlistEntry | null) => {
     setEntry(prev => {
@@ -114,13 +115,7 @@ export function Ux3DecisionDrawerProvider({
   }, [])
 
   const redlistState = useCallback((input: DecisionDrawerOpenInput): RedlistState => {
-    const symbol = normalizeAshareSymbolCode(input.symbol)
-    const matched = entry
-      && activeSessionSeqRef.current !== null
-      && entry.sessionSeq === activeSessionSeqRef.current
-      && entry.symbol === symbol
-      ? entry.snapshot
-      : null
+    const matched = entry && entry.inputRef === input ? entry.snapshot : null
     const drawerCtx = buildDrawerRedlistContextFromInput(input)
     return adaptUx3RedlistForDrawer(drawerCtx, matched).state
   }, [entry])
@@ -136,7 +131,7 @@ export function Ux3DecisionDrawerProvider({
         now={now}
       >
         {ux3Enabled && enabled && (
-          <Ux3SessionRedlistLoader activeSessionSeqRef={activeSessionSeqRef} onResult={handleResult} />
+          <Ux3SessionRedlistLoader onResult={handleResult} />
         )}
         {children}
       </DecisionDrawerProvider>

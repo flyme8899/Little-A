@@ -316,6 +316,25 @@ describe('B-06 今日交易驾驶舱面板', () => {
     }
   })
 
+  it('决策抽屉开关 OFF（drawer.enabled=false）时驾驶舱全部「决策」按钮禁用并带中文 title', async () => {
+    mockRoutes()
+    act(() => {
+      root.render(
+        <Ux3DecisionDrawerProvider enabled={false} ux3Enabled={true} dataLoader={loader} now={NOW}>
+          <TodayCockpitPanel now={NOW} />
+        </Ux3DecisionDrawerProvider>,
+      )
+    })
+    await flush(8)
+    for (const id of ['cockpit-risk-open-600519.SH', 'cockpit-risk-open-000001.SZ', 'cockpit-candidate-open-600519.SH']) {
+      const btn = docById(id) as HTMLButtonElement
+      expect(btn).not.toBeNull()
+      expect(btn.disabled).toBe(true)
+      expect(btn.title).toBe('决策抽屉开关未开启（默认 OFF）')
+    }
+    expect(docById('ux2-decision-drawer')).toBeNull()
+  })
+
   it('点击精选直呼 UX-2 抽屉：双 null 哈希阻断步 3 并显式提示，关闭后 scrollTop 守恒且焦点归还触发按钮', async () => {
     mockRoutes({
       // 抽屉侧拿 daily.source_snapshot_hash=HASH_A；红榜侧返回 null → 非同源必阻断

@@ -25,6 +25,8 @@ export function useLocalBriefingDaily(selectedDate: string | null): LocalBriefin
   const [daily, setDaily] = useState<LocalBriefingDailyResponse | null>(null)
   const [dailyErrorKind, setDailyErrorKind] = useState<LocalBriefingErrorKind | null>(null)
   const [dailyReasonCode, setDailyReasonCode] = useState<string | null>(null)
+  /** 当前 daily 对应的请求日期（undefined 表示尚无已落地结果；切日首帧起即可与 selectedDate 比对拦截旧数据）。 */
+  const [loadedDate, setLoadedDate] = useState<string | null | undefined>(undefined)
   const [loading, setLoading] = useState(true)
   const seqRef = useRef(0)
 
@@ -48,10 +50,14 @@ export function useLocalBriefingDaily(selectedDate: string | null): LocalBriefin
     const currentSeq = ++seqRef.current
     const controller = new AbortController()
     setLoading(true)
+    setDaily(null)
+    setDailyErrorKind(null)
+    setDailyReasonCode(null)
     fetchLocalBriefingDaily(selectedDate, controller.signal)
       .then(data => {
         if (controller.signal.aborted || seqRef.current !== currentSeq) return
         setLoading(false)
+        setLoadedDate(selectedDate)
         if (data && data.status === 'available') {
           setDaily(data)
           setDailyErrorKind(null)
@@ -66,6 +72,7 @@ export function useLocalBriefingDaily(selectedDate: string | null): LocalBriefin
         if (controller.signal.aborted || seqRef.current !== currentSeq) return
         if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') return
         setLoading(false)
+        setLoadedDate(selectedDate)
         setDaily(null)
         setDailyErrorKind(classifyLocalBriefingError(err))
         setDailyReasonCode(null)
@@ -73,6 +80,7 @@ export function useLocalBriefingDaily(selectedDate: string | null): LocalBriefin
     return () => controller.abort()
   }, [selectedDate])
 
-  const available = daily !== null && daily.status === 'available' && dailyErrorKind === null
+  const isDateMatch = loadedDate === selectedDate
+  const available = daily !== null && daily.status === 'available' && dailyErrorKind === null && isDateMatch
   return { statusData, statusErrorKind, daily: available ? daily : null, dailyErrorKind, dailyReasonCode, loading, available }
 }
