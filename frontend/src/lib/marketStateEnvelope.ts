@@ -62,7 +62,10 @@ function isIsoDate(value: unknown): value is string {
 }
 
 function isIso8601(value: unknown): value is string {
-  return typeof value === 'string' && ISO8601_RE.test(value) && !Number.isNaN(Date.parse(value))
+  return typeof value === 'string'
+    && ISO8601_RE.test(value)
+    && !Number.isNaN(Date.parse(value))
+    && isIsoDate(value.slice(0, 10))
 }
 
 function isFreshnessStatus(value: unknown): value is FreshnessStatus {

@@ -225,7 +225,7 @@ export function useUx1bThemeFlag(localStore: KVStoreLike | null): Ux1bThemeFlagS
             ? false
             : getStoreItem(localStore, UX_MASTER_LOCAL_STORAGE_KEY) === '1'
       const enabled = resolveUx1bThemeEnabled(masterEnabled, search, localPref, sessionPref)
-      const mode = enabled ? resolveUx1bThemeMode(modeRaw ?? modeSessionRaw) : UX1B_THEME_DEFAULT_MODE
+      const mode = enabled ? resolveUx1bThemeMode(modeSessionRaw ?? modeRaw) : UX1B_THEME_DEFAULT_MODE
       if (
         cached
         && cached.version === state.version

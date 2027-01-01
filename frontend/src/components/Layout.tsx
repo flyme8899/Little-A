@@ -430,6 +430,7 @@ export function Layout() {
   const groupsInNav = prefs?.watchlist_groups_in_nav ?? false
   const location = useLocation()
   const brand = resolveAppBrand()
+  // 与 main@4f0dd8ea 基线同源：brand 每次渲染稳定，仅标题字段变化时重设 document.title。
   useEffect(() => {
     document.title = formatDocumentTitle(location.pathname, brand)
   }, [location.pathname, brand])

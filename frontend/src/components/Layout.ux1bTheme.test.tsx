@@ -16,6 +16,24 @@ import { LaRiskBadge } from './ux/LaRiskBadge'
 import { LaEnvelopeInspectorCard } from './ux/LaEnvelopeInspectorCard'
 import { LaCrosshairBar } from './ux/LaCrosshairBar'
 import { LaTopStatusBar } from './ux/LaTopStatusBar'
+import { useUx1bThemeFlag } from '@/lib/ux1bThemeFlag'
+import type { KVStoreLike } from '@/lib/uiV9Flags'
+
+function Ux1bThemeProbe({ store }: { store: KVStoreLike }) {
+  const theme = useUx1bThemeFlag(store)
+  return (
+    <div data-la-theme={theme.mode}>
+      <span data-testid="probe-mode">{theme.mode}</span>
+      <button
+        type="button"
+        aria-label={theme.mode === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+        onClick={() => theme.setMode(theme.mode === 'dark' ? 'light' : 'dark')}
+      >
+        切换
+      </button>
+    </div>
+  )
+}
 
 const layoutState = vi.hoisted(() => ({ isDesktop: true, streamStatus: 'connected', streamDataStatus: 'fresh' }))
 const outletLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
@@ -254,6 +272,61 @@ describe('PR-UX1B-visual 原语与不可变 MarketStateEnvelope', () => {
     act(() => { root.render(<LaEnvelopeInspectorCard envelope={null} />) })
     expect(host.textContent).toContain('不可用')
     expect(host.textContent?.toLowerCase()).not.toContain('unknown')
+  })
+})
+
+describe('PR-UX1B-visual R2 清零反例', () => {
+  it('深浅模式 sessionStorage 回退优先于 localStorage 旧值，恢复可写后清理 session 残留', () => {
+    const localMap = new Map<string, string>([[UX1B_THEME_MODE_LOCAL_STORAGE_KEY, 'dark']])
+    let writable = false
+    const flakyStore = {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (!writable) throw new Error('localStorage disabled')
+        localMap.set(k, v)
+      },
+    }
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={['/?ux_preview=1&ux_theme=1']}>
+          <Ux1bThemeProbe store={flakyStore} />
+        </MemoryRouter>,
+      )
+    })
+    expect(host.querySelector('[data-la-theme="dark"]')).not.toBeNull()
+    act(() => {
+      const btn = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '切换到浅色主题')
+      btn!.click()
+    })
+    expect(window.sessionStorage.getItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBe('light')
+    expect(host.querySelector('[data-la-theme="light"]')).not.toBeNull()
+    writable = true
+    act(() => {
+      const btn = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '切换到深色主题')
+      btn!.click()
+    })
+    expect(localMap.get(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBe('dark')
+    expect(window.sessionStorage.getItem(UX1B_THEME_MODE_LOCAL_STORAGE_KEY)).toBeNull()
+    expect(host.querySelector('[data-la-theme="dark"]')).not.toBeNull()
+    act(() => root.unmount())
+  })
+
+  it('isIso8601 拒绝 2026-02-31 静默顺延，覆盖 decision_cutoff / created_at / stale_after', () => {
+    const bad = '2026-02-31T00:00:00Z'
+    const base = {
+      symbol: null, interval: null, as_of: '2026-12-31', decision_cutoff: null,
+      adjustment: 'none' as const, share_asof_mode: 'display_compat' as const,
+      source_snapshot_hash: null, input_snapshot_hash: null, rule_version: null,
+      stale: true, freshness_status: 'stale' as const, event_anchors_sha256: null,
+      created_at: '2026-12-31T15:00:00+08:00', stale_after: null,
+    }
+    expect(() => createMarketStateEnvelope({ ...base, decision_cutoff: bad })).toThrow()
+    expect(() => createMarketStateEnvelope({ ...base, created_at: bad })).toThrow()
+    expect(() => createMarketStateEnvelope({ ...base, stale_after: bad })).toThrow()
+    expect(deriveFreshnessStatus({
+      as_of: '2026-12-31', hasValidData: true, reconnecting: false,
+      backfilling: false, stale: false, stale_after: bad, source_snapshot_hash: 'abc',
+    })).toBe('unavailable')
   })
 })
 
