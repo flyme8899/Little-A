@@ -1642,8 +1642,7 @@ def test_r2_p3_4_reparse_point_attr_fallback_without_is_junction(env: _Env, monk
     def fake_lstat(p):
         if str(p) == str(target):
             return SimpleNamespace(st_file_attributes=0x400)
-        st = real_lstat(p)
-        return st if hasattr(st, "st_file_attributes") else SimpleNamespace(st_file_attributes=0)
+        return real_lstat(p)  # 非目标路径原样返回真实 stat_result（避免破坏依赖 st_mode 的其他调用）
 
     monkeypatch.setattr(bridge.os, "lstat", fake_lstat)
     assert bridge._has_link_or_junction(target) is True
