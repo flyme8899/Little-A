@@ -124,13 +124,14 @@ export function UxSceneNavTree({
   const { pathname, search } = location
   // 仅在 pathname+search 变化时重置手动折叠覆盖，自动露出新命中场景/更多；同路由内完全尊重用户手动折叠。
   const locationKey = `${pathname}${search}`
-  const [foldState, setFoldState] = useState<{
-    loc: string
-    groups: Partial<Record<UxSceneId, boolean>>
-    more: Partial<Record<UxSceneId, boolean>>
-  }>({ loc: locationKey, groups: {}, more: {} })
-  const groupOverrides = foldState.loc === locationKey ? foldState.groups : {}
-  const moreOverrides = foldState.loc === locationKey ? foldState.more : {}
+  const [prevLoc, setPrevLoc] = useState(locationKey)
+  const [groupOverrides, setGroupOverrides] = useState<Partial<Record<UxSceneId, boolean>>>({})
+  const [moreOverrides, setMoreOverrides] = useState<Partial<Record<UxSceneId, boolean>>>({})
+  if (prevLoc !== locationKey) {
+    setPrevLoc(locationKey)
+    setGroupOverrides({})
+    setMoreOverrides({})
+  }
 
   const isDsaActive = pathname === '/dsa'
   const DsaAccessory = dsaAccessory
@@ -176,10 +177,7 @@ export function UxSceneNavTree({
               type="button"
               aria-label={`${scene.label}工作区`}
               aria-expanded={groupOpen}
-              onClick={() => setFoldState(prev => {
-                const base = prev.loc === locationKey ? prev : { loc: locationKey, groups: {}, more: {} }
-                return { ...base, groups: { ...base.groups, [scene.id]: !groupOpen } }
-              })}
+              onClick={() => setGroupOverrides(prev => ({ ...prev, [scene.id]: !groupOpen }))}
               className="ux5-scene-group-btn ux0-item-hover"
             >
               <span className="min-w-0 flex-1 truncate text-left">{scene.label}</span>
@@ -197,10 +195,7 @@ export function UxSceneNavTree({
                       type="button"
                       data-ux-more-for={scene.id}
                       aria-expanded={moreOpen}
-                      onClick={() => setFoldState(prev => {
-                const base = prev.loc === locationKey ? prev : { loc: locationKey, groups: {}, more: {} }
-                return { ...base, more: { ...base.more, [scene.id]: !moreOpen } }
-              })}
+                      onClick={() => setMoreOverrides(prev => ({ ...prev, [scene.id]: !moreOpen }))}
                       className="ux5-scene-more-btn ux0-item-hover"
                     >
                       <span className="truncate">··· 更多 ({moreItems.length})</span>

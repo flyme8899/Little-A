@@ -154,4 +154,12 @@ describe('UX5-1 单一权威 Manifest 与 48/48 数学守恒', () => {
     }
     expect(isUxNavItemActive(byTo('/factors?tab=inspect'), '/factors', '?tab=other')).toBe(false)
   })
+
+  it('R3 防跨路径误判：默认 tab / focus 归一要求目标路径与当前 pathname 一致', () => {
+    expect(isUxNavItemActive({ canonicalTo: '/other?tab=strategy', to: '/other?tab=strategy' }, '/backtest', '')).toBe(false)
+    expect(isUxNavItemActive({ canonicalTo: '/factors?tab=strategy', to: '/factors?tab=strategy' }, '/backtest', '')).toBe(false)
+    expect(isUxNavItemActive({ canonicalTo: '/other?tab=inspect', to: '/other?tab=inspect' }, '/factors', '')).toBe(false)
+    expect(isUxNavItemActive({ canonicalTo: '/other?focus=concept', to: '/other?focus=concept' }, '/sector-analysis', '')).toBe(false)
+    expect(isUxNavItemActive({ canonicalTo: '/sector-analysis?focus=concept', to: '/sector-analysis?focus=concept' }, '/sector-analysis', '')).toBe(true)
+  })
 })

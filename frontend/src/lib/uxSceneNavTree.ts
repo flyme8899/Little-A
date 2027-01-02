@@ -247,16 +247,15 @@ export function isUxNavItemActive(item: Pick<UxSceneNavItem, 'canonicalTo' | 'to
   const to = item.canonicalTo || item.to
   if (isV9ItemTargetActive(to, pathname, search)) return true
   const params = new URLSearchParams(search)
+  const [toPath, q] = to.split('?')
   if ((pathname === '/backtest' || pathname === '/factors') && !params.get('tab')) {
-    const q = to.split('?')[1]
-    if (q) {
+    if (toPath === pathname && q) {
       const defaultTab = pathname === '/backtest' ? 'strategy' : 'inspect'
       return new URLSearchParams(q).get('tab') === defaultTab
     }
   }
   if (pathname === '/sector-analysis') {
-    const q = to.split('?')[1]
-    if (q && !params.get('focus')) {
+    if (toPath === pathname && q && !params.get('focus')) {
       const want = new URLSearchParams(q).get('focus')
       return want === 'concept'
     }

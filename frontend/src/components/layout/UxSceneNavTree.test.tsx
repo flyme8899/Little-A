@@ -267,6 +267,54 @@ describe('PR-UX5-1 R2 行为收口', () => {
     root = createRoot(host)
   })
 
+  it('R3 P3 回归①：路由 A 手动折叠组 → 切 B（不点折叠）→ 回 A，组自动重新展开而非旧态复活', () => {
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={['/watchlist']}>
+          <Link to="/stock-picker" data-testid="goto-b-group">去 B</Link>
+          <Link to="/watchlist" data-testid="goto-a-group">回 A</Link>
+          <UxSceneNavTree tree={tree} />
+        </MemoryRouter>,
+      )
+    })
+    const groupBtn = () => host.querySelector('[data-scene-id="market"] button[aria-label$="工作区"]') as HTMLButtonElement
+    expect(groupBtn().getAttribute('aria-expanded')).toBe('true')
+    act(() => { groupBtn().click() })
+    expect(groupBtn().getAttribute('aria-expanded')).toBe('false')
+
+    act(() => { (host.querySelector('[data-testid="goto-b-group"]') as HTMLElement).click() })
+    expect(host.querySelector('[data-scene-id="discover"]')).not.toBeNull()
+    act(() => { (host.querySelector('[data-testid="goto-a-group"]') as HTMLElement).click() })
+
+    expect(groupBtn().getAttribute('aria-expanded')).toBe('true')
+    expect(host.querySelector('a[data-ux-item-to="/watchlist"]')?.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('R3 P3 回归②：路由 A 手动折叠「更多」→ 切 B（不点折叠）→ 回 A，「更多」自动重新展开且当前项可见高亮', () => {
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={['/backtest?tab=strategy']}>
+          <Link to="/watchlist" data-testid="goto-b-more">去 B</Link>
+          <Link to="/backtest?tab=strategy" data-testid="goto-a-more">回 A</Link>
+          <UxSceneNavTree tree={tree} />
+        </MemoryRouter>,
+      )
+    })
+    const moreBtn = () => host.querySelector('[data-ux-more-for="review"]') as HTMLButtonElement
+    expect(moreBtn().getAttribute('aria-expanded')).toBe('true')
+    act(() => { moreBtn().click() })
+    expect(moreBtn().getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('a[data-ux-item-to="/backtest?tab=strategy"]')).toBeNull()
+
+    act(() => { (host.querySelector('[data-testid="goto-b-more"]') as HTMLElement).click() })
+    act(() => { (host.querySelector('[data-testid="goto-a-more"]') as HTMLElement).click() })
+
+    expect(moreBtn().getAttribute('aria-expanded')).toBe('true')
+    expect(host.querySelector('a[data-ux-item-to="/backtest?tab=strategy"]')?.getAttribute('aria-current')).toBe('page')
+  })
+
   let DsaWorkspaceComponent: React.ComponentType | null = null
 
   beforeAll(async () => {
