@@ -24,7 +24,13 @@ from app.price_limits import (
     parse_listing_date,
     price_limit_pct,
 )
-from app.services import kline_rollup, kline_sync, minute_adjust, trading_day
+from app.services import (
+    kline_intraday_rollup,
+    kline_rollup,
+    kline_sync,
+    minute_adjust,
+    trading_day,
+)
 from app.services.json_safe import json_safe
 from app.services.price_basis import minute_prev_close, minute_reads_are_adjusted, repo_data_dir
 
@@ -848,6 +854,247 @@ def get_kline_rollup(
         )
     except kline_rollup.KlineRollupError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/{symbol}/intraday-rollup")
+def get_kline_intraday_rollup(
+    request: Request,
+    symbol: str,
+    period: Annotated[
+        str,
+        Query(description="分钟聚合周期: 5m | 15m | 30m | 60m"),
+    ] = "5m",
+    adjustment: Annotated[
+        str,
+        Query(
+            description="复权口径: 仅 none; 分钟聚合不支持日级复权因子投影 (forward/raw/qfq 均 422)"
+        ),
+    ] = "none",
+    as_of: Annotated[
+        str | None,
+        Query(
+            description="PIT 截点显式 ISO-8601 时间戳(含时分); 缺省 cn_now(); 日期级固定 422"
+        ),
+    ] = None,
+    days: Annotated[
+        int,
+        Query(ge=1, le=60, description="回溯最近交易日数量"),
+    ] = 10,
+    exclude_provisional: Annotated[
+        bool,
+        Query(description="true 时剔除未收盘临时桶(is_closed=False)"),
+    ] = False,
+):
+    """A 股盘中分钟桶 OHLCV 只读聚合端点 (PR-UX6-2A; 纯后端)。
+
+    - 严格口径: 上游 timestamp_semantics 必须先由源码/元数据证明再显式传入；
+      股票 ``kline_minute`` 已由 ``kline_sync.py:2215-2229`` 与
+      ``minute_gaps.py:38-43`` 等证明为 ``end_labeled`` (bar_end 09:31..11:30 /
+      13:01..15:00)；其余分区无独立证据时为 ``unknown`` 并一律 422，绝不猜测。
+    - 分钟聚合不做日级复权因子投影: 仅 ``adjustment=none``，并要求所涉交易日
+      分钟分区均为 raw 口径（``minute_adjust.minute_basis_is_raw``）；
+      非 raw 或口径冲突一律 422，绝不谎称 none。
+    - 只读: 仅调用 ``repo.get_minute_range``，绝不触发分钟补拉/外部网络/写盘。
+    """
+    try:
+        kline_intraday_rollup.validate_period(period)
+        kline_intraday_rollup.validate_adjustment(adjustment)
+    except kline_intraday_rollup.KlineIntradayRollupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        as_of_effective = kline_intraday_rollup.parse_as_of_effective(
+            as_of if as_of is not None else cn_now()
+        )
+    except kline_intraday_rollup.KlineIntradayRollupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    repo = request.app.state.repo
+    asset_type = repo.resolve_asset_type(symbol)
+    response = {
+        "symbol": symbol,
+        "period": period,
+        "adjustment": adjustment,
+        "timezone": kline_intraday_rollup.TIMEZONE,
+        "schema_version": kline_intraday_rollup.SCHEMA_VERSION,
+        "as_of_effective": as_of_effective.isoformat(),
+        "source": "none",
+        "bars": [],
+        "exclude_provisional": bool(exclude_provisional),
+        "excluded_provisional_bars": 0,
+    }
+
+    # 指数分钟 K 不落本地仓库，固定返回空 bars；绝不触发任何外部同步。
+    if asset_type == "index":
+        response.update(
+            {
+                "timestamp_semantics": None,
+                "bar_data_hash": None,
+                "source_snapshot_hash": None,
+                "has_provisional_bar": False,
+                "provisional_notice": None,
+                "dropped_invalid_rows": 0,
+            }
+        )
+        return response
+
+    end = as_of_effective.date()
+    start = end - timedelta(days=days * 3 + 20)
+    df = repo.get_minute_range([symbol], start, end, asset_type=asset_type)
+    rows = df.to_dicts() if df is not None and not df.is_empty() else []
+    if not rows or "datetime" not in rows[0]:
+        response.update(
+            {
+                "timestamp_semantics": None,
+                "bar_data_hash": None,
+                "source_snapshot_hash": None,
+                "has_provisional_bar": False,
+                "provisional_notice": None,
+                "dropped_invalid_rows": 0,
+            }
+        )
+        return response
+
+    # ── 证明上游实际分区口径 + raw 基准 ──
+    data_dir = repo_data_dir(repo)
+    if not data_dir:
+        raise HTTPException(
+            status_code=422,
+            detail="无法解析本地仓库 data_dir，拒绝在无口径证据时生成分钟聚合桶",
+        )
+    from app.services import minute_coverage, minute_gaps
+
+    # ── PIT + days 窗口先于元数据校验：只校验最终 target_dates 分区 ──
+    # 先按 Asia/Shanghai-aware 解析每行的 datetime，统计不可解析行并物理排除未来时刻；
+    # 再按已证明的逐日口径（declared）从新到旧扫描，选出 days 个有有效 PIT 连续交易分钟的交易日。
+    unparseable_datetime_rows = 0
+    rows_by_day: dict[str, list[tuple[dict, datetime]]] = {}
+    for row in rows:
+        parsed = kline_intraday_rollup._as_cn_datetime(row.get("datetime"))
+        if parsed is None:
+            unparseable_datetime_rows += 1
+            continue
+        if parsed > as_of_effective:
+            continue
+        rows_by_day.setdefault(parsed.date().isoformat(), []).append((row, parsed))
+
+    def _empty_response() -> dict:
+        response.update(
+            {
+                "timestamp_semantics": None,
+                "bar_data_hash": None,
+                "source_snapshot_hash": None,
+                "has_provisional_bar": False,
+                "provisional_notice": None,
+                "dropped_invalid_rows": unparseable_datetime_rows,
+            }
+        )
+        return response
+
+    if not rows_by_day:
+        return _empty_response()
+
+    # 口径声明位于分区 Parquet 的父目录（date=YYYY-MM-DD/），由
+    # kline_sync.py:2221-2229 股票专有写路径落盘；先由实际数据行反推交易日，
+    # 逐日读取声明，缺失/损坏/unknown 一律 fail-closed 422，绝不静默猜测。
+    minute_root = minute_gaps.minute_dir_for_asset(Path(data_dir), asset_type)
+    selected_dates: list[str] = []
+    selected_declared: set[str] = set()
+    selected_rows: list[dict] = []
+    semantics: kline_intraday_rollup.TimestampSemantics | None = None
+    for day_str in sorted(rows_by_day, reverse=True):
+        try:
+            day = datetime.strptime(day_str, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail=f"分钟行 datetime 非法，无法解析交易日: {day_str!r}"
+            ) from None
+        part = minute_root / f"date={day.isoformat()}" / "part.parquet"
+        declared, source, _auction = minute_coverage.read_bar_convention(part)
+        if declared not in ("bar_end", "bar_start") or (
+            source != minute_gaps.CONVENTION_SOURCE_DECLARED
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{symbol} 分钟分区的 timestamp_semantics 未经源码/元数据证明"
+                    f"（交易日 {day_str} 声明 {declared!r}），拒绝猜测并拒绝生成聚合桶"
+                ),
+            )
+        day_sem = "end_labeled" if declared == "bar_end" else "start_labeled"
+        # valid_rows 仅用于判定该日是否含有效 PIT 连续交易段分钟条；
+        # 选中后把该日全部已通过 parsed <= as_of_effective 的原始行交给服务层做唯一权威校验/去重/计数。
+        valid_rows = False
+        for _row, parsed in rows_by_day[day_str]:
+            close_time = (
+                parsed + timedelta(minutes=1) if day_sem == "start_labeled" else parsed
+            )
+            if close_time > as_of_effective:
+                continue
+            if (
+                parsed.second != 0
+                or parsed.microsecond != 0
+                or kline_intraday_rollup._bucket_bounds(
+                    close_time, semantics="end_labeled", step=1
+                )
+                is None
+            ):
+                continue
+            valid_rows = True
+        if not valid_rows:
+            continue
+        selected_dates.append(day_str)
+        selected_declared.add(declared)
+        selected_rows.extend([row for row, _ in rows_by_day[day_str]])
+        if len(selected_dates) == days:
+            break
+
+    if not selected_dates:
+        return _empty_response()
+
+    if len(selected_declared) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{symbol} 选中的多个交易日分钟分区 timestamp_semantics 冲突"
+                f"（声明 {sorted(selected_declared)}），拒绝猜测并拒绝生成聚合桶"
+            ),
+        )
+    declared = next(iter(selected_declared))
+    semantics = "end_labeled" if declared == "bar_end" else "start_labeled"
+
+    # 所涉交易日必须全部为 raw 口径；非 raw / 冲突均 422，不得声称 adjustment=none。
+    non_raw = []
+    for day_str in selected_dates:
+        day = datetime.strptime(day_str, "%Y-%m-%d").date()
+        basis_info = minute_adjust.resolve_day_basis(data_dir, day, minute_root=minute_root)
+        if basis_info["basis"] != "raw" or basis_info.get("conflict"):
+            non_raw.append(day_str)
+    if non_raw or not minute_adjust.minute_basis_is_raw(data_dir, minute_root=minute_root):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "分钟聚合仅支持 adjustment=none 且要求上游分区为原始(raw)口径；"
+                "检测到前复权/口径冲突日期 "
+                f"{non_raw or '全局 .raw_basis 缺失'}，禁止把日级复权因子投影到分钟线或谎称 none"
+            ),
+        )
+
+    try:
+        payload = kline_intraday_rollup.rollup_intraday_minute_bars(
+            selected_rows,
+            symbol=symbol,
+            period=period,
+            adjustment=adjustment,
+            timestamp_semantics=semantics,
+            as_of=as_of_effective,
+            exclude_provisional=exclude_provisional,
+        )
+    except kline_intraday_rollup.KlineIntradayRollupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    payload["dropped_invalid_rows"] += unparseable_datetime_rows
+    payload["source"] = "local" if payload["bars"] else "none"
+    return payload
 
 
 class DailyBatchRequest:
