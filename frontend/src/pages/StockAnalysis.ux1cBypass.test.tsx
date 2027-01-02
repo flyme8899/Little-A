@@ -668,7 +668,11 @@ describe('(g) R2 P2-1：ON 态历史视图停用当前关键价位查询，价�
   ])('$name：0 次关键价位/日 K 请求，价格区仅中性占位 —，绝不混入当前价', async ({ search, state }) => {
     await renderStockAnalysis(`/stock-analysis${search}`)
     expect(host.querySelector(`[data-ux1c-chart-state="${state}"]`)).not.toBeNull()
-    expect(host.querySelector('[data-ux1c-price-state="unavailable"]')).not.toBeNull()
+    const priceRow = host.querySelector('[data-ux1c-price-state="unavailable"]')
+    expect(priceRow).not.toBeNull()
+    // PR-UX4-2：strict_pit / 非法态占位标签由「当前价」改为中性「价格」，绝不误导为当前价
+    expect(priceRow!.textContent).toContain('价格')
+    expect(priceRow!.textContent).not.toContain('当前价')
     expect(host.querySelector('[data-ux1c-price-source="unavailable"]')?.textContent).toBe('—')
     expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toEqual([])
     expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
@@ -725,5 +729,35 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     expect(alert).not.toBeNull()
     expect(alert!.textContent).toBe('日 K 数据加载失败')
     expect(alert!.textContent).not.toContain('Unprocessable')
+  })
+
+  it('PR-UX4-2 非 422 网络错误（TypeError Failed to fetch）回退中文通用提示，绝不透传英文原文', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new TypeError('Failed to fetch')
+      return respondDefault(path)
+    }
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
+    )
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toBe('日 K 数据加载失败')
+    expect(alert!.textContent).not.toContain('Failed to fetch')
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('')
+  })
+
+  it('PR-UX4-2 非 422（500 后端 detail）同样隐藏原文，回退中文通用提示', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/kline/daily')) throw new ApiError('后端 500 原始 detail 不应展示', 500)
+      return respondDefault(path)
+    }
+    await renderStockAnalysis(
+      '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
+    )
+    const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('data-ux1c-error-status')).toBe('500')
+    expect(alert!.textContent).toBe('日 K 数据加载失败')
+    expect(alert!.textContent).not.toContain('后端 500 原始 detail')
   })
 })

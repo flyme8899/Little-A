@@ -294,7 +294,7 @@ const VALID_DATA_STATUSES = new Set(['ok', 'fresh', 'ready'])
 
 /**
  * §3.2 必要且充分强同源闸门（纯函数，唯一判定来源）：
- * 1) 双边 source_snapshot_hash 均非空合法且逐字节相等（===，去空白后）；
+ * 1) 双边 source_snapshot_hash 均非空合法且逐字节原样相等（===，绝不去空白）；
  * 2) 双边 as_of / symbol / decision_cutoff 非空且完全一致，双边数据状态均有效（ok/fresh/ready）且一致；
  * 3) redlist_stale === false 且 redlist_status ∈ {on_redlist, not_on_redlist}；
  * 另：not_on_redlist 缺 query_snapshot_id/checked_at 或 on_redlist 缺 redlist_version 同样阻断。

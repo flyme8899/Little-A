@@ -18,6 +18,7 @@ import {
   type Ux3DrawerRedlistContext,
 } from './localBriefing'
 import { request } from '@/lib/api/core'
+import { announcementLayerTag, filterBriefingRisks } from '@/components/ux/ux3/ReviewBriefingPanel'
 
 vi.mock('@/lib/api/core', async importOriginal => {
   const actual = await importOriginal<typeof import('@/lib/api/core')>()
@@ -259,5 +260,73 @@ describe('§3.2 强同源红榜闸门全矩阵（0 例外）', () => {
     expect(ctx.decision_cutoff).toBeNull()
     expect(ctx.data_status).toBeNull()
     expect(evaluateUx3RedlistSameSourceGate(ctx, goodRedlist()).allowed).toBe(false)
+  })
+})
+
+// ===== PR-UX4-2：Grok 历史 5 项观察清零 · 3 条变异回归单测 =====
+describe('PR-UX4-2 变异回归：抽屉 symbol 严格原样比对 + 高危公告归类', () => {
+  it('抽屉侧 symbol 带首尾空白：即使双边逐字节相同也严格拒绝（绝不去空白后比对）', () => {
+    // 变异体若对 symbol 做 trim 再比对，本条会误放行 → 必须红
+    const gate = evaluateUx3RedlistSameSourceGate(
+      goodDrawer({ symbol: ' 600519.SH ' }),
+      goodRedlist({ symbol: ' 600519.SH ' }),
+    )
+    expect(gate.allowed).toBe(false)
+    expect(gate.code).toBe('source_mismatch_or_missing')
+    expect(gate.reasons.some(reason => reason.includes('symbol'))).toBe(true)
+    const adapted = adaptUx3RedlistForDrawer(
+      goodDrawer({ symbol: ' 600519.SH ' }),
+      goodRedlist({ symbol: ' 600519.SH ' }),
+    )
+    expect(evaluateRedlistGate(adapted.state).executable).toBe(false)
+    // 正对照：无空白同值正常放行（证明夹具非空转）
+    expect(evaluateUx3RedlistSameSourceGate(goodDrawer(), goodRedlist()).allowed).toBe(true)
+  })
+
+  it('severity=critical 归类为高危公告（不是普通公告）', () => {
+    const item = {
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      severity: 'critical',
+      status: 'active',
+      trigger: '业绩预告下修',
+      event_time: null,
+      as_of: '2027-01-04',
+      evidence_ref: null,
+    }
+    expect(announcementLayerTag(item)).toBe('高危公告')
+    const filtered = filterBriefingRisks(
+      { risk_announcement_regulatory: [item], risk_market_anomaly: [] },
+      'announcement_high',
+    )
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.layerTag).toBe('高危公告')
+  })
+
+  it('severity=中文「高危」归类为高危公告（不是普通公告）', () => {
+    const item = {
+      symbol: '000001.SZ',
+      name: '平安银行',
+      severity: ' 高危 ',
+      status: 'active',
+      trigger: '业绩预警下修公告',
+      event_time: null,
+      as_of: '2027-01-04',
+      evidence_ref: null,
+    }
+    expect(announcementLayerTag(item)).toBe('高危公告')
+    const filtered = filterBriefingRisks(
+      { risk_announcement_regulatory: [item], risk_market_anomaly: [] },
+      'announcement_high',
+    )
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.layerTag).toBe('高危公告')
+    // 普通 medium 公告不混入高危筛选
+    const normal = { ...item, severity: 'medium', status: 'active', trigger: '股东减持公告' }
+    expect(announcementLayerTag(normal)).toBe('公告')
+    expect(filterBriefingRisks(
+      { risk_announcement_regulatory: [normal], risk_market_anomaly: [] },
+      'announcement_high',
+    )).toHaveLength(0)
   })
 })

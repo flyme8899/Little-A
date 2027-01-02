@@ -409,6 +409,74 @@
   word-break: break-word;
 }
 
+/* PR-UX4-2：云端 404 / unavailable 诚实折叠提示条（紧凑一行，窄屏自动换行，0 横向溢出） */
+.ux3-cloud-readonly {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--ux3-info-border);
+  background: var(--ux3-info-bg);
+  color: var(--ux3-info-text);
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ux3-cloud-readonly-text {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ux3-cloud-readonly-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ux3-cloud-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ux3-info-border);
+  background: var(--ux3-bg-elevated);
+  color: var(--ux3-info-text);
+  font-size: 14px;
+  line-height: 1.4;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ux3-cloud-link:hover {
+  border-color: var(--ux3-accent);
+}
+
+/* PR-UX4-2：188px（375px @200% zoom）极端窄屏下 Markdown 按钮允许折行，杜绝横向溢出 */
+.ux3-btn-markdown {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: center;
+  line-height: 1.35;
+}
+
 [data-ux3-scope] button:focus-visible,
 [data-ux3-scope] input:focus-visible,
 [data-ux3-scope] [tabindex]:focus-visible {

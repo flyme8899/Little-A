@@ -260,44 +260,115 @@ describe('B-06 今日交易驾驶舱面板', () => {
     expect(codes.length).toBeGreaterThan(0)
   })
 
-  it('404 / unavailable / 断网时诚实中文降级，绝不显示 fresh', async () => {
+  it('PR-UX4-2 R2 404：折叠为紧凑云端只读提示条，零伪造数字、零补零，含三条快捷链接，观察计划区保留', async () => {
     mockRoutes({ daily: new ApiError('Not Found', 404) })
     renderCockpit()
     await flush()
-    expect(docById('ux3-cockpit-degraded')!.textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
-    expect(docById('ux3-today-cockpit')!.textContent).not.toContain('fresh')
+    const banner = docById('ux3-cloud-readonly-banner')
+    expect(banner).not.toBeNull()
+    expect(banner!.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据')
+    expect(banner!.textContent).not.toMatch(/\d/) // 折叠分支绝无任何伪造数字/补零
+    expect(docById('ux3-cockpit-degraded')).toBeNull()
+    expect(docById('ux3-today-cockpit')!.getAttribute('data-ux3-cloud-readonly')).toBe('true')
+    // 本机桥接区块折叠
+    expect(docById('ux3-cockpit-five-lines')).toBeNull()
+    expect(docById('cockpit-risk-ann-count')).toBeNull()
+    expect(docById('ux3-card-temperature')).toBeNull()
+    expect(docById('ux3-card-selection')).toBeNull()
+    // v9FlowApi 观察计划区不随本机桥接折叠
+    expect(docById('ux3-card-watch-plans')).not.toBeNull()
+    expect(docById('ux3-today-cockpit')!.querySelectorAll('.ux3-num')).toHaveLength(0)
 
-    resetRoot()
+    const links = [
+      ['ux3-cloud-link-stock-analysis', '/stock-analysis', '个股分析专业图表'],
+      ['ux3-cloud-link-indices', '/indices', '大盘指数'],
+      ['ux3-cloud-link-stock-picker', '/stock-picker', '选股器'],
+    ] as const
+    for (const [id, href, label] of links) {
+      const link = docById(id) as HTMLAnchorElement | null
+      expect(link).not.toBeNull()
+      expect(link!.getAttribute('href')).toBe(href)
+      expect(link!.textContent).toBe(label)
+    }
+    expect(docById('ux3-today-cockpit')!.textContent).not.toContain('fresh')
+  })
+
+  it('PR-UX4-2 R2 404 + v9Flow 观察计划 ready：云端提示条与计划列表同时渲染（不 early return 藏掉观察计划区）', async () => {
+    mockRoutes({
+      daily: new ApiError('Not Found', 404),
+      v9Health: { enabled: true, status: 'ok' },
+      v9Plans: {
+        enabled: true, status: 'ok',
+        plans: [{ plan_id: 'wp_r2', plan_version: 1, status: 'draft', effective_trade_date: '2027-01-05', source_as_of: '2027-01-04', source_strategy: null, source_snapshot_hash: null, share_asof_mode: null, symbols: [{ symbol: '600519.SH' }] }],
+      },
+    })
+    renderCockpit()
+    await flush()
+    expect(docById('ux3-cloud-readonly-banner')).not.toBeNull()
+    expect(docById('ux3-card-watch-plans')).not.toBeNull()
+    expect(docById('cockpit-watch-plan-list')).not.toBeNull()
+    expect(docById('cockpit-watch-plan-list')!.textContent).toContain('wp_r2')
+    expect(docById('cockpit-watch-plan-list')!.textContent).toContain('600519')
+    expect(docById('ux3-cockpit-five-lines')).toBeNull()
+  })
+
+  it('PR-UX4-2 R2 本机 200 unavailable 不误报云端：保留原诚实降级卡与完整驾驶舱区块（零回归）', async () => {
     mockRoutes({ daily: makeDaily({ status: 'unavailable', reason_code: 'file_missing', summary_lines: [] }) })
     renderCockpit()
     await flush()
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(docById('ux3-today-cockpit')!.getAttribute('data-ux3-cloud-readonly')).toBeNull()
     expect(docById('ux3-cockpit-degraded')!.textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
+    expect(docById('ux3-cockpit-five-lines')).not.toBeNull()
+    expect(docById('cockpit-risk-ann-count')!.textContent).toBe('公告监管层（暂无）')
+    expect(docById('ux3-card-watch-plans')).not.toBeNull()
+  })
 
-    resetRoot()
+  it('PR-UX4-2 断网 / 403 不冒充云端环境：保留原诚实降级卡（零回归）', async () => {
     mockRoutes({ daily: new TypeError('Failed to fetch') })
     renderCockpit()
     await flush()
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
     expect(docById('ux3-cockpit-degraded')!.textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
+
+    resetRoot()
+    mockRoutes({ daily: new ApiError('Forbidden', 403) })
+    renderCockpit()
+    await flush()
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(docById('ux3-cockpit-degraded')).not.toBeNull()
   })
 
-  it('P2-1 不可用态排雷层计数禁补零显（暂无）；真实空数组仍显（0）', async () => {
-    for (const d of [new ApiError('Not Found', 404) as Error, makeDaily({ status: 'unavailable', reason_code: 'file_missing' })]) {
-      resetRoot()
-      mockRoutes({ daily: d })
-      renderCockpit()
-      await flush()
-      expect(docById('ux3-cockpit-degraded')).not.toBeNull()
-      expect(docById('cockpit-risk-ann-count')!.textContent).toBe('公告监管层（暂无）')
-      expect(docById('cockpit-risk-ano-count')!.textContent).toBe('盘面异动层（暂无）')
-      expect(docById('cockpit-risk-ann-count')!.textContent).not.toContain('（0）')
-      expect(docById('cockpit-risk-ano-count')!.textContent).not.toContain('（0）')
-    }
+  it('PR-UX4-2 云端折叠分支零伪造数（不渲染任何计数/占位 0）；正常数据真实空数组仍显（0）', async () => {
+    mockRoutes({ daily: new ApiError('Not Found', 404) })
+    renderCockpit()
+    await flush()
+    expect(docById('ux3-cloud-readonly-banner')).not.toBeNull()
+    const panel = docById('ux3-today-cockpit')!
+    expect(panel.querySelector('[data-testid="cockpit-risk-ann-count"]')).toBeNull()
+    expect(panel.querySelector('[data-testid="cockpit-risk-ano-count"]')).toBeNull()
+    expect(panel.querySelectorAll('.ux3-num')).toHaveLength(0)
+    expect(panel.textContent).not.toContain('（0）')
+    expect(panel.textContent).not.toContain('公告监管层')
     resetRoot()
     mockRoutes({ daily: makeDaily({ risk_announcement_regulatory: [], risk_market_anomaly: [] }) })
     renderCockpit()
     await flush()
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
     expect(docById('cockpit-risk-ann-count')!.textContent).toBe('公告监管层（0）')
     expect(docById('cockpit-risk-ano-count')!.textContent).toBe('盘面异动层（0）')
+  })
+
+  it('PR-UX4-2 正常本机数据零回归：完整驾驶舱卡片保留且不渲染云端提示条', async () => {
+    mockRoutes()
+    renderCockpit()
+    await flush()
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(docById('ux3-cockpit-five-lines')).not.toBeNull()
+    expect(docById('ux3-card-temperature')).not.toBeNull()
+    expect(docById('ux3-card-risk')).not.toBeNull()
+    expect(docById('etf-510300-card')).not.toBeNull()
+    expect(docById('cockpit-summary-line-0')!.textContent).toContain('速览一')
   })
 
   it('观察计划 OFF 优雅降级、ON 显示 draft 且全程 0 POST 写请求', async () => {
