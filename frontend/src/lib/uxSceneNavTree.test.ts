@@ -7,6 +7,7 @@ import {
   buildUxCommandAllowlist,
   buildUxSceneNavTree,
   isSafeAnalysisMenuId,
+  isUxNavItemActive,
 } from './uxSceneNavTree'
 import { filterUxCommands } from '@/components/layout/UxCommandPalette'
 
@@ -133,5 +134,24 @@ describe('UX5-1 单一权威 Manifest 与 48/48 数学守恒', () => {
       if (bad) expect(cmd.some(c => c.to.startsWith('/analysis/') && c.to.includes(encodeURIComponent(bad)))).toBe(false)
     }
     expect(cmd.some(c => c.to.includes('hidden_menu') || c.to.includes('..') || c.to.includes('%'))).toBe(false)
+  })
+
+  it('P3-1：无 tab 的 /backtest、/factors 归一化默认策略回测/因子检验，显式 tab 精确匹配不串台', () => {
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    const byTo = (to: string) => tree.allItems.find(i => i.canonicalTo === to)!
+
+    expect(isUxNavItemActive(byTo('/backtest?tab=strategy'), '/backtest', '')).toBe(true)
+    expect(isUxNavItemActive(byTo('/backtest?tab=robustness'), '/backtest', '')).toBe(false)
+    expect(isUxNavItemActive(byTo('/backtest?tab=robustness'), '/backtest', '?tab=robustness')).toBe(true)
+    expect(isUxNavItemActive(byTo('/backtest?tab=strategy'), '/backtest', '?tab=robustness')).toBe(false)
+    // 显式 ?tab=（空值参数）也视为已指定 tab，不误归一
+    expect(isUxNavItemActive(byTo('/backtest?tab=strategy'), '/backtest', '?foo=1')).toBe(true)
+
+    expect(isUxNavItemActive(byTo('/factors?tab=inspect'), '/factors', '')).toBe(true)
+    const otherFactorItems = tree.allItems.filter(i => i.canonicalTo.startsWith('/factors?') && i.canonicalTo !== '/factors?tab=inspect')
+    for (const other of otherFactorItems) {
+      expect(isUxNavItemActive(other, '/factors', '')).toBe(false)
+    }
+    expect(isUxNavItemActive(byTo('/factors?tab=inspect'), '/factors', '?tab=other')).toBe(false)
   })
 })

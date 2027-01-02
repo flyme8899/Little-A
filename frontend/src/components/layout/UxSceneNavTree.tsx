@@ -1,5 +1,7 @@
-import { useState, type ComponentType, type ReactNode } from 'react'
+import { useCallback, useContext, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
+import { QueryClientContext } from '@tanstack/react-query'
+import { QK } from '@/lib/queryKeys'
 import { ChevronDown, ChevronRight, Bot } from 'lucide-react'
 import {
   UX_DSA_ENTRY,
@@ -65,6 +67,39 @@ function resolveIcon(iconKey: string): ComponentType<BrandIconProps> {
   return ICON_MAP[iconKey] ?? IconDashboard
 }
 
+interface UxDsaStatusCacheValue {
+  reachable?: boolean
+  detail?: string
+}
+
+/** 纯只读订阅 QueryClient 缓存中的 DSA 状态：0 useQuery / 0 fetch / 0 轮询，无缓存时显示中性点。 */
+function UxDsaCacheStatusDot() {
+  const queryClient = useContext(QueryClientContext)
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    if (!queryClient) return () => {}
+    return queryClient.getQueryCache().subscribe(onStoreChange)
+  }, [queryClient])
+  const getSnapshot = useCallback(
+    () => (queryClient ? (queryClient.getQueryData(QK.dsaStatus) as UxDsaStatusCacheValue | undefined) : undefined),
+    [queryClient],
+  )
+  const data = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const reachable = data?.reachable === true
+  const tone = !data ? 'bg-muted/60' : reachable ? 'bg-bear' : 'bg-warning'
+  const label = !data ? 'DSA 服务状态（暂无缓存）' : reachable ? 'DSA 服务已连接（缓存）' : 'DSA 服务未连接（缓存）'
+  return (
+    <span
+      data-testid="ux5-dsa-cache-dot"
+      data-dsa-status={!data ? 'unknown' : reachable ? 'reachable' : 'unreachable'}
+      title={label}
+      aria-label={label}
+      className="inline-flex items-center justify-center"
+    >
+      <span className={cn('block h-1.5 w-1.5 rounded-full', tone)} aria-hidden="true" />
+    </span>
+  )
+}
+
 export interface UxSceneNavTreeProps {
   tree: UxSceneNavTreeData
   collapsed?: boolean
@@ -87,8 +122,15 @@ export function UxSceneNavTree({
 }: UxSceneNavTreeProps) {
   const location = useLocation()
   const { pathname, search } = location
-  const [openGroups, setOpenGroups] = useState<Partial<Record<UxSceneId, boolean>>>({})
-  const [openMore, setOpenMore] = useState<Partial<Record<UxSceneId, boolean>>>({})
+  // 仅在 pathname+search 变化时重置手动折叠覆盖，自动露出新命中场景/更多；同路由内完全尊重用户手动折叠。
+  const locationKey = `${pathname}${search}`
+  const [foldState, setFoldState] = useState<{
+    loc: string
+    groups: Partial<Record<UxSceneId, boolean>>
+    more: Partial<Record<UxSceneId, boolean>>
+  }>({ loc: locationKey, groups: {}, more: {} })
+  const groupOverrides = foldState.loc === locationKey ? foldState.groups : {}
+  const moreOverrides = foldState.loc === locationKey ? foldState.more : {}
 
   const isDsaActive = pathname === '/dsa'
   const DsaAccessory = dsaAccessory
@@ -118,16 +160,15 @@ export function UxSceneNavTree({
   return (
     <div
       data-testid="ux-scene-nav"
-      className="ux5-scene-tree space-y-1.5 text-[12px]"
+      className="ux5-scene-tree space-y-0 text-[12px]"
       data-collapsed={collapsed ? 'true' : 'false'}
     >
       {!collapsed && tree.scenes.map(scene => {
-        const sceneActive = scene.items.some(item => isUxNavItemActive(item, pathname, search))
-        const groupOpen = (openGroups[scene.id] ?? true) || sceneActive
+        const groupOpen = groupOverrides[scene.id] ?? true
         const defaultItems = uxSceneDefaultItems(scene.items, pathname, search)
         const moreItems = uxSceneMoreItems(scene.items)
         const activeMore = moreItems.some(item => isUxNavItemActive(item, pathname, search))
-        const moreOpen = (openMore[scene.id] ?? false) || activeMore
+        const moreOpen = moreOverrides[scene.id] ?? activeMore
 
         return (
           <div key={scene.id} data-scene-id={scene.id} className="ux5-scene-group min-w-0">
@@ -135,7 +176,10 @@ export function UxSceneNavTree({
               type="button"
               aria-label={`${scene.label}工作区`}
               aria-expanded={groupOpen}
-              onClick={() => setOpenGroups(prev => ({ ...prev, [scene.id]: !groupOpen }))}
+              onClick={() => setFoldState(prev => {
+                const base = prev.loc === locationKey ? prev : { loc: locationKey, groups: {}, more: {} }
+                return { ...base, groups: { ...base.groups, [scene.id]: !groupOpen } }
+              })}
               className="ux5-scene-group-btn ux0-item-hover"
             >
               <span className="min-w-0 flex-1 truncate text-left">{scene.label}</span>
@@ -153,7 +197,10 @@ export function UxSceneNavTree({
                       type="button"
                       data-ux-more-for={scene.id}
                       aria-expanded={moreOpen}
-                      onClick={() => setOpenMore(prev => ({ ...prev, [scene.id]: !moreOpen }))}
+                      onClick={() => setFoldState(prev => {
+                const base = prev.loc === locationKey ? prev : { loc: locationKey, groups: {}, more: {} }
+                return { ...base, more: { ...base.more, [scene.id]: !moreOpen } }
+              })}
                       className="ux5-scene-more-btn ux0-item-hover"
                     >
                       <span className="truncate">··· 更多 ({moreItems.length})</span>
@@ -177,11 +224,9 @@ export function UxSceneNavTree({
         >
           <Bot size={16} className="ux5-item-icon" aria-hidden="true" />
           <span className="ux5-item-label">{UX_DSA_ENTRY.label}</span>
-          {DsaAccessory && (
-            <span className="ux5-item-slot">
-              <DsaAccessory />
-            </span>
-          )}
+          <span className="ux5-item-slot">
+            {DsaAccessory ? <DsaAccessory /> : <UxDsaCacheStatusDot />}
+          </span>
         </Link>
       </div>
     </div>

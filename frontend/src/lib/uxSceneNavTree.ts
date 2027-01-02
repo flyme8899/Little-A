@@ -242,13 +242,21 @@ function toNavItem(entry: UxNavManifestEntry): UxSceneNavItem {
   }
 }
 
-/** 统一高亮判定：复用 S1 query 参数精确匹配，兼容 `/sector-analysis` 无 focus 参数时仍点亮「板块分析」。 */
+/** 统一高亮判定：复用 S1 query 参数精确匹配，兼容 `/sector-analysis` 无 focus、`/backtest`/`/factors` 无 tab 默认口径。 */
 export function isUxNavItemActive(item: Pick<UxSceneNavItem, 'canonicalTo' | 'to'>, pathname: string, search: string): boolean {
   const to = item.canonicalTo || item.to
   if (isV9ItemTargetActive(to, pathname, search)) return true
+  const params = new URLSearchParams(search)
+  if ((pathname === '/backtest' || pathname === '/factors') && !params.get('tab')) {
+    const q = to.split('?')[1]
+    if (q) {
+      const defaultTab = pathname === '/backtest' ? 'strategy' : 'inspect'
+      return new URLSearchParams(q).get('tab') === defaultTab
+    }
+  }
   if (pathname === '/sector-analysis') {
     const q = to.split('?')[1]
-    if (q && !new URLSearchParams(search).get('focus')) {
+    if (q && !params.get('focus')) {
       const want = new URLSearchParams(q).get('focus')
       return want === 'concept'
     }

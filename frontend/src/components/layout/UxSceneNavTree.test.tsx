@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildUxCommandAllowlist, buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
+import { QK } from '@/lib/queryKeys'
 import { UxSceneNavTree, type UxSceneNavTreeProps } from './UxSceneNavTree'
+import { activeUxBottomSceneId } from './UxMobileBottomNav'
 
 let host: HTMLDivElement
 let root: Root
@@ -155,4 +158,157 @@ describe('UxSceneNavTree（PR-UX5-1 核心重塑）', () => {
     const monitorLink = host.querySelector('a[data-ux-item-to="/monitor"]') as HTMLAnchorElement
     expect(monitorLink.querySelector('[data-testid="monitor-badge"]')?.textContent).toBe('A')
   })
+})
+
+describe('PR-UX5-1 R2 行为收口', () => {
+  it('P3-4 + P3-1：当前命中场景/更多进入自动展开、同路由手动折叠不被写死，切路由后新命中项再自动展开', () => {
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    const Harness = () => (
+      <MemoryRouter initialEntries={['/financials']}>
+        <div>
+          <Link to="/financials?tab=x" data-testid="nav-same-path-new-search">同 path 新 query</Link>
+          <Link to="/backtest" data-testid="nav-bare-backtest">无参回测</Link>
+          <UxSceneNavTree tree={tree} />
+        </div>
+      </MemoryRouter>
+    )
+    act(() => { root.render(<Harness />) })
+
+    const groupBtn = (id: string) => host.querySelector(`[data-scene-id="${id}"] button[aria-label$="工作区"]`) as HTMLButtonElement
+    const moreBtn = (id: string) => host.querySelector(`[data-ux-more-for="${id}"]`) as HTMLButtonElement | null
+    const linkByTo = (to: string) => host.querySelector(`a[data-ux-item-to="${to}"]`) as HTMLAnchorElement | null
+
+    // 进入 secondary 深链：market 组与「更多」自动展开并高亮
+    expect(groupBtn('market').getAttribute('aria-expanded')).toBe('true')
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('true')
+    expect(linkByTo('/financials')?.getAttribute('aria-current')).toBe('page')
+
+    // 手动折叠「更多」：真实切换 false 并收起，强制重渲染后仍保持折叠
+    act(() => { moreBtn('market')!.click() })
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('false')
+    expect(linkByTo('/financials')).toBeNull()
+    act(() => { root.render(<Harness />) })
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('false')
+
+    // 再点展开，再点整个 market 组折叠：同样不被 sceneActive 锁死
+    act(() => { moreBtn('market')!.click() })
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('true')
+    act(() => { groupBtn('market').click() })
+    expect(groupBtn('market').getAttribute('aria-expanded')).toBe('false')
+    expect(linkByTo('/financials')).toBeNull()
+
+    // 同 path 仅 query 变化（locationKey 变化）也视为新路由：自动恢复展开
+    act(() => { (host.querySelector('[data-testid="nav-same-path-new-search"]') as HTMLElement).click() })
+    expect(groupBtn('market').getAttribute('aria-expanded')).toBe('true')
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('true')
+    expect(linkByTo('/financials')?.getAttribute('aria-current')).toBe('page')
+
+    // 客户端导航到无参 /backtest：market 更多恢复默认收起，review 更多因默认 strategy 命中自动展开
+    act(() => { (host.querySelector('[data-testid="nav-bare-backtest"]') as HTMLElement).click() })
+    expect(moreBtn('market')?.getAttribute('aria-expanded')).toBe('false')
+    expect(groupBtn('review').getAttribute('aria-expanded')).toBe('true')
+    expect(moreBtn('review')?.getAttribute('aria-expanded')).toBe('true')
+    expect(linkByTo('/backtest?tab=strategy')?.getAttribute('aria-current')).toBe('page')
+    expect(linkByTo('/backtest?tab=robustness')?.getAttribute('aria-current')).not.toBe('page')
+
+    // 显式 robustness tab：仅稳健性验证高亮
+    // 通过直接渲染带初始路由的组件验证无参归一与移动 5 槽高亮
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={['/factors']}>
+          <UxSceneNavTree tree={tree} />
+        </MemoryRouter>,
+      )
+    })
+    expect(linkByTo('/factors?tab=inspect')?.getAttribute('aria-current')).toBe('page')
+    expect(activeUxBottomSceneId(tree, '/backtest', '')).toBe('review')
+    expect(activeUxBottomSceneId(tree, '/factors', '')).toBe('review')
+    expect(activeUxBottomSceneId(tree, '/backtest', '?tab=robustness')).toBe('review')
+    expect(activeUxBottomSceneId(tree, '/financials', '')).toBe('market')
+  })
+
+  it('P3-1：/backtest?tab=robustness 精确只高亮稳健性验证，不串高亮策略回测', () => {
+    renderTree('/backtest?tab=robustness', { dsaAccessory: undefined }, { etfCenter: false, newsHubV2: false })
+    const strategyLink = host.querySelector('a[data-ux-item-to="/backtest?tab=strategy"]') as HTMLElement
+    const robustLink = host.querySelector('a[data-ux-item-to="/backtest?tab=robustness"]') as HTMLElement
+    expect(strategyLink.getAttribute('aria-current')).toBeNull()
+    expect(robustLink.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('P2-2：未注入轮询 accessory 时默认渲染只读缓存状态点，随 QueryClient 缓存同步且不发请求', () => {
+    const fetchSpy = vi.fn((..._args: unknown[]) => Promise.resolve(new Response('{}')))
+    vi.stubGlobal('fetch', fetchSpy)
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    act(() => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/']}>
+            <UxSceneNavTree tree={tree} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    const dot = () => host.querySelector('[data-testid="ux5-dsa-cache-dot"]') as HTMLElement
+    expect(dot()).not.toBeNull()
+    expect(dot().getAttribute('data-dsa-status')).toBe('unknown')
+
+    act(() => { qc.setQueryData(QK.dsaStatus, { reachable: true, detail: 'ok' }) })
+    expect(dot().getAttribute('data-dsa-status')).toBe('reachable')
+    expect(dot().querySelector('.bg-bear')).not.toBeNull()
+
+    act(() => { qc.setQueryData(QK.dsaStatus, { reachable: false, detail: 'down' }) })
+    expect(dot().getAttribute('data-dsa-status')).toBe('unreachable')
+    expect(dot().querySelector('.bg-warning')).not.toBeNull()
+
+    const dsaStatusFetches = fetchSpy.mock.calls.filter(c => String(c[0]).includes('/api/dsa/status'))
+    expect(dsaStatusFetches).toHaveLength(0)
+    act(() => { root.unmount() })
+    root = createRoot(host)
+  })
+
+  let DsaWorkspaceComponent: React.ComponentType | null = null
+
+  beforeAll(async () => {
+    const { initializeFrontendExtensions } = await import('@/extensions/bootstrap')
+    const { getFrontendExtensionRoutes, finalizeFrontendExtensions } = await import('@/extensions/registry')
+    const { CORE_ROUTE_PATHS } = await import('@/lib/coreRoutes')
+    await initializeFrontendExtensions()
+    finalizeFrontendExtensions(new Set(CORE_ROUTE_PATHS))
+    DsaWorkspaceComponent = (getFrontendExtensionRoutes().find(r => r.path === '/dsa') as { component: React.ComponentType }).component
+  }, 60_000)
+
+  it('顺补行为测试：DSA 工作区收到非法 ?section=invalid 时回退渲染 dashboard 分区', async () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: false, media: q, onchange: null, addListener: () => {}, removeListener: () => {}, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false }))
+    vi.stubGlobal('EventSource', class { close() {} addEventListener() {} removeEventListener() {} onmessage: null = null })
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify({ detail: 'offline-test' }), { status: 503, headers: { 'Content-Type': 'application/json' } }))))
+    expect(DsaWorkspaceComponent).not.toBeNull()
+    const Workspace = DsaWorkspaceComponent!
+
+    const renderSection = (entry: string) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      act(() => {
+        root.render(
+          <QueryClientProvider client={qc}>
+            <MemoryRouter initialEntries={[entry]}>
+              <Routes>
+                <Route path="dsa" element={<Workspace />} />
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        )
+      })
+      return Array.from(host.querySelectorAll('button[data-dsa-section][aria-current="page"]')).map(b => b.getAttribute('data-dsa-section'))
+    }
+
+    expect(renderSection('/dsa?section=invalid')).toEqual(['dashboard'])
+    expect(host.querySelector('button[data-dsa-section="dashboard"]')).not.toBeNull()
+
+    act(() => { root.unmount() })
+    root = createRoot(host)
+    expect(renderSection('/dsa?section=etf')).toEqual(['etf'])
+    act(() => { root.unmount() })
+    root = createRoot(host)
+  }, 15_000)
 })

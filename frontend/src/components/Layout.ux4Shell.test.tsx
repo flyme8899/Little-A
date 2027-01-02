@@ -11,7 +11,7 @@ import { clearRawStorageItems, getRawStorageItem, setRawStorageItem } from '@/li
 import { useUx4CanonicalContext, useUx4CanonicalSelector } from '@/lib/ux4CanonicalContext'
 import { parseUx4CanonicalFromSearch } from './layout/ux4ShellCanonical'
 
-const layoutState = vi.hoisted(() => ({ isDesktop: true, unreadAlerts: 0, activePipelineId: null as string | null, hasUpdate: false, analysisMenus: [] as { id: string; label: string }[] }))
+const layoutState = vi.hoisted(() => ({ isDesktop: true, unreadAlerts: 0, activePipelineId: null as string | null, hasUpdate: false, analysisMenus: [] as { id: string; label: string }[], matrixCaps: [] as { id: string; label: string; desc: string; field: null; default: string; tf_tier: string; tf_available: boolean; usable: boolean; current: string; current_display: string; effective: string }[] }))
 const outletLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
 
 vi.mock('@/lib/useMediaQuery', () => ({ useIsDesktop: () => layoutState.isDesktop }))
@@ -29,7 +29,7 @@ vi.mock('@/components/stock-analysis/StockAnalysisBubble', () => ({ StockAnalysi
 vi.mock('@/extensions/registry', () => ({ getFrontendExtensionNavigation: () => [] }))
 vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
 vi.mock('@/lib/useSharedQueries', () => ({
-  useCapabilityMatrix: () => ({ data: { capabilities: [] } }),
+  useCapabilityMatrix: () => ({ data: { capabilities: layoutState.matrixCaps } }),
   useSettings: () => ({ data: { onboarding_completed: true, ai_configured: true, ai_model: 'test' } }),
   usePreferences: () => ({ data: { nav_order: [], nav_hidden: [], watchlist_groups_in_nav: false, realtime_quotes_enabled: false } }),
   useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, paused: false, mode: 'none' } }),
@@ -201,6 +201,7 @@ beforeEach(() => {
   layoutState.activePipelineId = null
   layoutState.hasUpdate = false
   layoutState.analysisMenus = []
+  layoutState.matrixCaps = []
   window.innerWidth = 1440
   clearRawStorageItems()
   window.sessionStorage.clear()
@@ -764,7 +765,12 @@ describe('PR-UX5-1 包 A：左轨信息架构、上下 Chrome 瘦身与经典零
       const settingsLink = byTestId('ux5-footer-tools')!.querySelector('a[href="/settings"]') as HTMLAnchorElement
       expect(settingsLink.title).toContain('test')
       expect(settingsLink.title).toContain('v9.9.9')
-      expect(byTestId('ux5-dsa-entry')!.querySelector('[data-testid="injected-dsa-dot"]')).not.toBeNull()
+      // R2 P2-2：预览态绝不挂载 extensionNav 自带 30s 轮询的 accessory，改挂纯只读缓存状态点
+      expect(byTestId('ux5-dsa-entry')!.querySelector('[data-testid="injected-dsa-dot"]')).toBeNull()
+      const cacheDot = byTestId('ux5-dsa-entry')!.querySelector('[data-testid="ux5-dsa-cache-dot"]') as HTMLElement
+      expect(cacheDot).not.toBeNull()
+      act(() => { qc.setQueryData(['dsa-status'], { reachable: true }) })
+      expect(cacheDot.getAttribute('data-dsa-status')).toBe('reachable')
 
       layoutState.activePipelineId = null
       await act(async () => { await qc.invalidateQueries() })
@@ -781,6 +787,8 @@ describe('PR-UX5-1 包 A：左轨信息架构、上下 Chrome 瘦身与经典零
       ['/financials?ux_preview=1', 'a[data-ux-item-to="/financials"][aria-current="page"]'],
       ['/regime?ux_preview=1', 'a[data-ux-item-to="/regime"][aria-current="page"]'],
       ['/hot-events?ux_preview=1', 'a[data-ux-item-to="/hot-events"][aria-current="page"]'],
+      ['/backtest?ux_preview=1', 'a[data-ux-item-to="/backtest?tab=strategy"][aria-current="page"]'],
+      ['/factors?ux_preview=1', 'a[data-ux-item-to="/factors?tab=inspect"][aria-current="page"]'],
       ['/analysis/my_page?ux_preview=1', 'a[data-ux-item-to="/analysis/my_page"][aria-current="page"]'],
       ['/dsa?section=etf&ux_preview=1', '[data-testid="ux5-dsa-entry"][aria-current="page"]'],
       ['/dsa?section=invalid&ux_preview=1', '[data-testid="ux5-dsa-entry"][aria-current="page"]'],
@@ -827,6 +835,86 @@ describe('PR-UX5-1 包 A：左轨信息架构、上下 Chrome 瘦身与经典零
     expect(document.querySelector('div.fixed[class*="-translate-y-1/2"]')).not.toBeNull()
     act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
     expect(document.querySelector('div.fixed[class*="-translate-y-1/2"]')).toBeNull()
+  })
+
+  it('R2 P3-1：无参 /backtest 与 /factors 自动展开对应「更多」并点亮移动 5 槽 review', async () => {
+    renderLayout('/backtest?ux_preview=1')
+    await vi.waitFor(() => expect(document.querySelector('a[data-ux-item-to="/backtest?tab=strategy"][aria-current="page"]')).not.toBeNull())
+    const moreForReview = document.querySelector('[data-ux-more-for="review"]')
+    expect(moreForReview?.getAttribute('aria-expanded')).toBe('true')
+    const reviewSlot = document.querySelector('[data-testid="ux-mobile-bottom-nav"] a[data-slot="review"]')
+    expect(reviewSlot?.getAttribute('data-active')).toBe('true')
+
+    renderLayout('/factors?ux_preview=1', true)
+    await vi.waitFor(() => expect(document.querySelector('a[data-ux-item-to="/factors?tab=inspect"][aria-current="page"]')).not.toBeNull())
+    expect(document.querySelector('[data-testid="ux-mobile-bottom-nav"] a[data-slot="review"]')?.getAttribute('data-active')).toBe('true')
+
+    renderLayout('/backtest?tab=robustness&ux_preview=1', true)
+    await vi.waitFor(() => expect(document.querySelector('a[data-ux-item-to="/backtest?tab=robustness"][aria-current="page"]')).not.toBeNull())
+    expect(document.querySelector('a[data-ux-item-to="/backtest?tab=strategy"]')?.getAttribute('aria-current')).toBeNull()
+  })
+
+  it('R2 P3-5：Cmd+K 命令面板接收 Layout analysisMenus，合法动态项可直达、非法项 0 出现', async () => {
+    layoutState.analysisMenus = [{ id: 'lay_dyn', label: '布局动态分析页' }, { id: 'bad slug', label: '非法布局动态页' }]
+    renderLayout('/?ux_preview=1')
+    await vi.waitFor(() => expect(document.querySelector('a[data-ux-item-to="/analysis/lay_dyn"]')).not.toBeNull())
+    act(() => { (byTestId('ux5-nav-search') as HTMLButtonElement).click() })
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull())
+    const opt = document.querySelector('[data-ux-cmd-to="/analysis/lay_dyn"]') as HTMLButtonElement
+    expect(opt).not.toBeNull()
+    expect(document.querySelectorAll('[data-ux-cmd-to^="/analysis/bad"]')).toHaveLength(0)
+
+    const inputEl = document.querySelector('input[aria-label="搜索页面或功能入口"]') as HTMLInputElement
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+    act(() => { setter.call(inputEl, '非法布局动态页'); inputEl.dispatchEvent(new Event('input', { bubbles: true })) })
+    expect(document.querySelectorAll('[data-ux-cmd-to]').length).toBe(0)
+    act(() => { setter.call(inputEl, '布局动态'); inputEl.dispatchEvent(new Event('input', { bubbles: true })) })
+    const filtered = Array.from(document.querySelectorAll('[data-ux-cmd-to]')).map(e => e.getAttribute('data-ux-cmd-to'))
+    expect(filtered).toEqual(['/analysis/lay_dyn'])
+    act(() => { (document.querySelector('[data-ux-cmd-to="/analysis/lay_dyn"]') as HTMLButtonElement).click() })
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="ux-command-palette"]')).toBeNull())
+  })
+
+  it('R2 P3-2/P3-3 CSS 契约：桌面项与 DSA 行高 28px、移动组按钮与可点项 >=44px、底栏不等宽网格防截断', () => {
+    const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '')
+    const p0 = strip(readFileSync(resolve(process.cwd(), 'src/components/layout/ux0Preview.css'), 'utf8'))
+    const s4 = strip(readFileSync(resolve(process.cwd(), 'src/components/layout/ux4Shell.css'), 'utf8'))
+    const blockOf = (css: string, sel: string) => {
+      const i = css.indexOf(sel)
+      expect(i, `selector ${sel} missing`).toBeGreaterThanOrEqual(0)
+      const a = css.indexOf('{', i)
+      const b = css.indexOf('}', a)
+      return css.slice(a + 1, b)
+    }
+    const p0n = p0.replace(/\s+/g, ' ')
+    const itemBlock = blockOf(p0n, '.ux5-scene-item, .ux5-dsa-entry')
+    const decls = itemBlock.split(';').map(s => s.trim())
+    expect(decls).toContain('height: 28px')
+    expect(decls).toContain('min-height: 28px')
+    const mobileIdx = p0n.indexOf('@media (max-width: 767px)')
+    expect(mobileIdx).toBeGreaterThanOrEqual(0)
+    const mobileCss = p0n.slice(mobileIdx)
+    expect(blockOf(mobileCss, '.ux5-scene-group-btn')).toContain('min-height: 44px')
+    expect(blockOf(mobileCss, '.ux5-scene-item, .ux5-dsa-entry')).toContain('min-height: 44px')
+    expect(blockOf(mobileCss, '.ux5-scene-more-btn')).toContain('min-height: 44px')
+    expect(blockOf(s4, '.la-ux4-shell .ux5-footer-tools')).toContain('grid-template-columns:')
+    expect(blockOf(s4, '.la-ux4-shell .ux5-footer-tools')).not.toMatch(/grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/)
+  })
+
+  it('R2 P2-1：预览态紧凑健康徽标使用紧凑类与短标签，经典 OFF 无 R2 紧凑 DOM 属性', () => {
+    layoutState.matrixCaps = ['realtime', 'daily', 'minute', 'adjust', 'finance'].map(id => ({
+      id, label: id, desc: '', field: null, default: 'x', tf_tier: '', tf_available: true, usable: true, current: 'x', current_display: 'x', effective: 'x',
+    }))
+    renderLayout('/')
+    expect(byTestId('ux5-ds-count')).toBeNull()
+    expect(byTestId('ux5-ai-label')).toBeNull()
+    expect(document.querySelector('.ux5-ds-badge, .ux5-ai-badge')).toBeNull()
+
+    renderLayout('/?ux_preview=1', true)
+    expect(byTestId('ux5-ds-count')?.textContent).toBe('5/5')
+    expect(byTestId('ux5-ai-label')).not.toBeNull()
+    expect(document.querySelector('.ux5-health-row a.ux5-ds-badge')).not.toBeNull()
+    expect(document.querySelector('.ux5-health-row a.ux5-ai-badge')).not.toBeNull()
   })
 
   it('经典 OFF 健康悬浮卡展开时不新增 document keydown 监听', () => {

@@ -165,11 +165,13 @@ function CommandPaletteOverlayBridge({
   onOpenChange,
   localStore,
   onBeforeOpen,
+  analysisMenus,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   localStore: KVStoreLike | null
   onBeforeOpen?: () => void
+  analysisMenus?: Parameters<typeof UxCommandPaletteHost>[0]['analysisMenus']
 }) {
   const overlay = useOverlayRoot()
   return (
@@ -179,6 +181,7 @@ function CommandPaletteOverlayBridge({
       localStore={localStore}
       onBeforeOpen={onBeforeOpen}
       overlayContainer={overlay?.overlayContainer ?? null}
+      analysisMenus={analysisMenus}
     />
   )
 }
@@ -254,7 +257,7 @@ function capSquareCls(c: { id: string; usable: boolean }) {
   return c.usable ? 'bg-accent' : c.id === 'daily' ? 'bg-danger' : 'bg-warning/80'
 }
 
-function DataSourceHealthBadge({ matrix, escapeClose = false }: { matrix: CapabilityMatrix | undefined; escapeClose?: boolean }) {
+function DataSourceHealthBadge({ matrix, escapeClose = false, compact = false }: { matrix: CapabilityMatrix | undefined; escapeClose?: boolean; compact?: boolean }) {
   const caps = matrix?.capabilities ?? []
   const loading = caps.length === 0
   const usableCount = caps.filter(c => c.usable).length
@@ -311,10 +314,10 @@ function DataSourceHealthBadge({ matrix, escapeClose = false }: { matrix: Capabi
         onFocus={openPop}
         onBlur={closePop}
         onKeyDown={e => { if (e.key === 'Escape') setPopPos(null) }}
-        className="group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70"
+        className={cn('group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70', compact && 'ux5-ds-badge')}
       >
         <span className="pointer-events-none absolute inset-y-1.5 left-0 w-[2px] rounded-full bg-accent/50 transition-colors group-hover:bg-accent" />
-        <DatabaseZap className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-accent transition-colors" />
+        <DatabaseZap className={cn('h-3.5 w-3.5 shrink-0 text-muted group-hover:text-accent transition-colors', compact && 'ux5-ds-icon')} />
         {/* 能力方格 (按注册顺序: 实时/日K/分钟/除权/财务), 与悬浮卡逐格同色对应 */}
         <span className="flex items-center gap-1 shrink-0">
           {loading
@@ -326,7 +329,7 @@ function DataSourceHealthBadge({ matrix, escapeClose = false }: { matrix: Capabi
               ))}
         </span>
         {!loading && (
-          <span className={`ml-auto text-[10px] font-mono font-bold leading-none shrink-0 ${countCls}`}>
+          <span data-testid={compact ? 'ux5-ds-count' : undefined} className={`ml-auto text-[10px] font-mono font-bold leading-none shrink-0 ${countCls}`}>
             {usableCount}/{caps.length}
           </span>
         )}
@@ -389,15 +392,24 @@ function DataSourceHealthBadge({ matrix, escapeClose = false }: { matrix: Capabi
   )
 }
 
-function AIConfigBadge({ configured, model }: { configured?: boolean; model?: string }) {
+function AIConfigBadge({ configured, model, compact = false }: { configured?: boolean; model?: string; compact?: boolean }) {
   const descText = configured ? (model || '已接入模型') : '接入策略生成模型'
   return (
     <NavLink
       to="/settings?tab=ai"
-      className="group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70"
+      className={cn('group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70', compact && 'ux5-ai-badge')}
       title={`AI 配置 — ${descText}`}
     >
       <span className="pointer-events-none absolute inset-y-1.5 left-0 w-[2px] rounded-full bg-purple-400/50 transition-colors group-hover:bg-purple-400" />
+      {compact ? (
+        <>
+          <span data-testid="ux5-ai-label" className="ux5-ai-label shrink-0 whitespace-nowrap text-[10px] font-medium leading-none text-secondary group-hover:text-foreground transition-colors">
+            {configured ? 'AI 就绪' : 'AI 未配'}
+          </span>
+          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${configured ? 'bg-bear' : 'bg-warning'}`} />
+        </>
+      ) : (
+        <>
       <Sparkles className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-purple-400 transition-colors" />
       {configured ? (
         <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-secondary group-hover:text-foreground transition-colors">
@@ -410,6 +422,8 @@ function AIConfigBadge({ configured, model }: { configured?: boolean; model?: st
         </>
       )}
       <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${configured ? 'bg-bear' : 'bg-warning'}`} />
+        </>
+      )}
     </NavLink>
   )
 }
@@ -733,7 +747,6 @@ export function Layout() {
     accessory: item.accessory,
   }))
   // UX5-1：通用 props 注入 DSA 可达性装饰组件，UxSceneNavTree 不直接 import 具体扩展实现
-  const dsaNavAccessory = extensionNav.find(item => item.to === '/dsa' || item.to.startsWith('/dsa?'))?.accessory
 
   const allNav: NavItem[] = [...nav, ...analysisNav, ...extensionNav]
   const savedOrder = migrateNavOrder(prefs?.nav_order ?? [])
@@ -921,14 +934,15 @@ export function Layout() {
                 )}
               </div>
               <div data-testid="ux5-health-row" className="ux5-health-row flex items-center gap-1.5">
-                <DataSourceHealthBadge matrix={matrix} escapeClose />
+                <DataSourceHealthBadge matrix={matrix} escapeClose compact />
                 <AIConfigBadge
                   configured={settingsState?.ai_configured ?? settingsState?.has_ai_key}
                   model={settingsState?.ai_model}
+                  compact
                 />
               </div>
             </div>
-            <div className="ux5-nav-search-wrap shrink-0 px-2 pt-1">
+            <div className="ux5-nav-search-wrap shrink-0 px-2 pt-0.5">
               <button
                 type="button"
                 data-testid="ux5-nav-search"
@@ -1007,7 +1021,7 @@ export function Layout() {
         </div>
         )}
 
-        <nav className={previewShellOn ? 'flex-1 min-h-0 overflow-y-auto ux0-scroll-contain ux5-scene-nav px-2 py-1' : 'flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5'}>
+        <nav className={previewShellOn ? 'flex-1 min-h-0 overflow-y-auto ux0-scroll-contain ux5-scene-nav px-2 py-0.5' : 'flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5'}>
           {showUxSceneTree ? (
             <UxSceneNavTree
               tree={uxSceneTree}
@@ -1015,7 +1029,6 @@ export function Layout() {
               onNavigate={() => setDrawerOpen(false)}
               onExitToClassic={exitMasterPreview}
               monitorBadge={active => <MonitorBadge active={active} />}
-              dsaAccessory={dsaNavAccessory}
             />
           ) : uiV9Enabled ? (
             <V9WorkspaceNav
@@ -1535,6 +1548,7 @@ export function Layout() {
           onOpenChange={setCommandOpen}
           localStore={uiV9LocalStore}
           onBeforeOpen={() => setDrawerOpen(false)}
+          analysisMenus={analysisMenus?.items}
         />
       )}
       <AiAnalysisHost />

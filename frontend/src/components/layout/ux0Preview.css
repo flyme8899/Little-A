@@ -59,10 +59,15 @@
 
 .ux5-scene-more-btn {
   height: 20px;
+  min-height: 20px;
   padding: 0 8px 0 28px;
   font-size: 11px;
   color: hsl(var(--fg-secondary));
   font-variant-numeric: tabular-nums;
+}
+
+.ux5-scene-group + .ux5-scene-group {
+  margin-top: 6px;
 }
 
 .ux5-chevron {
@@ -73,7 +78,7 @@
 }
 
 .ux5-scene-group-items {
-  margin-top: 1px;
+  margin-top: 0;
 }
 
 .ux5-scene-item,
@@ -83,8 +88,8 @@
   width: 100%;
   align-items: center;
   gap: 7px;
-  height: 25px;
-  min-height: 25px;
+  height: 28px;
+  min-height: 28px;
   padding: 0 8px;
   border-radius: 6px;
   color: hsl(var(--fg-primary) / 0.86);
@@ -96,14 +101,14 @@
 }
 
 .ux5-dsa-wrap {
-  margin-top: 2px;
-  padding-top: 3px;
+  margin-top: 6px;
+  padding-top: 2px;
   border-top: 1px solid hsl(var(--border) / 0.45);
 }
 
 .ux5-dsa-entry {
-  height: 25px;
-  min-height: 25px;
+  height: 28px;
+  min-height: 28px;
   font-weight: 500;
 }
 
@@ -152,7 +157,7 @@
   }
 }
 
-/* 移动抽屉触控靶 >= 44px（桌面仍保持 25px 高密度一屏零滚动） */
+/* 移动抽屉触控靶 >= 44px（桌面主导航/DSA 为 28px 高密度一屏零滚动） */
 @media (max-width: 767px) {
   .ux5-scene-item,
   .ux5-dsa-entry {
@@ -166,8 +171,8 @@
     font-size: 12px;
   }
   .ux5-scene-group-btn {
-    height: 32px;
-    min-height: 32px;
+    height: 44px;
+    min-height: 44px;
     font-size: 11px;
   }
 }

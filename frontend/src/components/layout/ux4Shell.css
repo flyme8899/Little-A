@@ -333,20 +333,38 @@
 .la-ux4-shell .ux5-health-row {
   height: 26px;
   padding-bottom: 3px;
-}
-.la-ux4-shell .ux5-health-row > div {
-  min-width: 0;
-  flex: 1 1 0%;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  white-space: nowrap;
 }
 .la-ux4-shell .ux5-health-row a {
   height: 20px;
   min-height: 20px;
+  max-width: 100%;
   padding: 0 6px;
   gap: 4px;
   border-radius: 999px;
   background-color: hsl(var(--muted) / 0.45);
   font-size: 10px;
   line-height: 20px;
+  white-space: nowrap;
+}
+.la-ux4-shell .ux5-health-row a.ux5-ds-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.la-ux4-shell .ux5-health-row a.ux5-ai-badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+.la-ux4-shell .ux5-health-row .ux5-ds-icon {
+  display: none;
+}
+.la-ux4-shell .ux5-health-row .ux5-ai-label {
+  display: inline-block;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 14px;
 }
 .la-ux4-shell .ux5-health-row a > span.absolute {
   display: none;
@@ -362,12 +380,12 @@
   color: hsl(var(--fg-secondary));
 }
 .la-ux4-shell .ux5-nav-search-wrap {
-  padding-bottom: 4px;
+  padding-bottom: 2px;
 }
 .la-ux4-shell .ux5-nav-search {
   display: flex;
   width: 100%;
-  height: 28px;
+  height: 26px;
   min-width: 0;
   align-items: center;
   gap: 6px;
@@ -377,7 +395,7 @@
   padding: 0 8px;
   color: hsl(var(--fg-secondary));
   font-size: 11px;
-  line-height: 28px;
+  line-height: 26px;
   text-decoration: none;
 }
 .la-ux4-shell .ux5-search-icon {
@@ -410,16 +428,16 @@
 }
 .la-ux4-shell .ux5-quote-bar {
   height: auto;
-  min-height: 33px;
+  min-height: 29px;
 }
 .la-ux4-shell .ux5-quote-row {
-  height: 32px;
+  height: 28px;
   font-size: 11px;
 }
 .la-ux4-shell .ux5-quote-expand {
-  height: 26px;
+  height: 24px;
   font-size: 11px;
-  line-height: 26px;
+  line-height: 24px;
 }
 .la-ux4-shell .ux5-quote-switch {
   min-width: 28px;
@@ -450,7 +468,7 @@
 }
 .la-ux4-shell .ux5-footer-tools {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.85fr);
   align-items: center;
   height: 35px;
   padding: 3px 4px;
@@ -464,9 +482,9 @@
   min-width: 0;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   border-radius: 5px;
-  padding: 0 4px;
+  padding: 0 3px;
   color: hsl(var(--fg-secondary));
   font-size: 11px;
   line-height: 1;
