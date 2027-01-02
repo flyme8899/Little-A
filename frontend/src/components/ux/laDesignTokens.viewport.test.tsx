@@ -70,4 +70,33 @@ describe('PR-UX1B-visual 双视口等效 DOM 与计算样式（jsdom 代理）',
     expect(document.querySelector('[data-la-theme]')).toBeNull()
     expect(document.getElementById('la-overlay-root')).toBeNull()
   })
+
+  it('PR-UX4-3 桥接作用域：provider enabled=false 也 0 浮层 DOM；ON 时主壳与 #la-overlay-root 主题严格一致', () => {
+    act(() => {
+      root.render(
+        <OverlayRootProvider theme="dark" enabled={false}>
+          <div className="bg-base text-foreground">经典关闭态</div>
+        </OverlayRootProvider>,
+      )
+    })
+    expect(document.getElementById('la-overlay-root')).toBeNull()
+    expect(document.querySelector('[data-la-theme]')).toBeNull()
+
+    for (const mode of ['dark', 'light'] as const) {
+      act(() => {
+        root.render(
+          <div data-la-theme={mode} data-la-shell="true" className="la-ux-scope bg-base text-foreground">
+            <OverlayRootProvider theme={mode} enabled={true}>
+              <span data-testid="bridge-probe">桥接探针</span>
+            </OverlayRootProvider>
+          </div>,
+        )
+      })
+      const shell = document.querySelector('[data-la-shell="true"]')
+      const overlay = document.getElementById('la-overlay-root')
+      expect(shell?.getAttribute('data-la-theme')).toBe(mode)
+      expect(overlay?.getAttribute('data-la-theme')).toBe(mode)
+      expect(overlay?.closest('[data-la-theme]')).toBe(overlay)
+    }
+  })
 })

@@ -1,4 +1,4 @@
-@layer la-ux-tokens, la-ux-primitives;
+@layer la-ux-tokens, la-ux-primitives, la-ux-bridge;
 
 /*
  * 《小A看盘》统一视觉设计系统作用域令牌（v1.1-merged / v1 52/52 WCAG 2.2 AA）。

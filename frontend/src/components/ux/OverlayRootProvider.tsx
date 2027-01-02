@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { LaThemeMode } from '@/lib/ux1bThemeFlag'
+import '@/styles/laThemeBridge.css'
 
 export const LA_OVERLAY_ROOT_ID = 'la-overlay-root'
 
@@ -30,11 +31,15 @@ export interface OverlayRootProviderProps {
 export function OverlayRootProvider({ theme, enabled, children }: OverlayRootProviderProps) {
   const [container, setContainer] = useState<HTMLElement | null>(null)
   const containerRef = useRef<HTMLElement | null>(null)
+  const themeRef = useRef<LaThemeMode>(theme)
+  themeRef.current = theme
 
   useEffect(() => {
     if (!enabled) return
     const host = document.createElement('div')
     host.id = LA_OVERLAY_ROOT_ID
+    // 创建即写入主题属性，杜绝宿主入 DOM 后首帧无 [data-la-theme] 的无作用域窗口
+    host.setAttribute('data-la-theme', themeRef.current)
     document.body.appendChild(host)
     containerRef.current = host
     setContainer(host)

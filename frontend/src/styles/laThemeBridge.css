@@ -1,0 +1,134 @@
+/**
+ * Wave UX-4 PR-UX4-3 纯作用域换皮桥接层（默认 OFF，严格零污染）。
+ *
+ * - 全部规则只落在 @layer la-ux-bridge 的 [data-la-theme] 作用域内；
+ * - 仅把旧页 Tailwind 语义令牌读取的 7 个 HSL 中性通道变量（base/surface/elevated/border/fg-*）
+ *   桥接到 laDesignTokens 深色与浅色令牌，不改任何涨跌、风险、告警、新鲜度语义色；
+ * - 图表绘制容器与其中绘制子节点完全不在本文件选择器内，尺寸/定位/交互/滤镜零触碰；
+ * - 由于 Tailwind 工具类不带 layer 而本层位于低优先级 la-ux-bridge，带类名的语义色行/徽章
+ *   自然压过桥接斑马纹与 hover 背景，只有无显式背景的中性表格才呈现斑马纹。
+ */
+/* 幂等层顺序声明置于最前：即使本文件先于 laDesignTokens.css 打包，bridge 仍排在最后 */
+@layer la-ux-tokens, la-ux-primitives, la-ux-bridge;
+
+@layer la-ux-bridge {
+  :where([data-la-theme="dark"]) {
+    /* #0B0E14 / #11161F / #161D29：与 laDesignTokens 深色令牌逐位一致的 HSL 通道 */
+    --base: 220.0 29.0% 6.1%;
+    --surface: 218.6 29.2% 9.4%;
+    --elevated: 217.9 30.2% 12.4%;
+    /* 中性细边框 #273142：由 subtle 边框在 surface 上合成的实体色，兼容 /60 /40 透明度修饰 */
+    --border: 217.8 25.7% 20.6%;
+    --fg-primary: 207.7 35.1% 92.7%;
+    --fg-secondary: 211.2 15.2% 67.6%;
+    --fg-muted: 213.3 12.3% 57.1%;
+  }
+
+  :where([data-la-theme="light"]) {
+    /* #F4F6F9 / #FFFFFF；elevated 取浅色 hover 面 #EEF2F7 保证白卡上的抬升与悬浮可辨 */
+    --base: 216.0 29.4% 96.7%;
+    --surface: 0.0 0.0% 100.0%;
+    --elevated: 213.3 36.0% 95.1%;
+    /* 中性边框 #CBD5E1（slate-300） */
+    --border: 212.7 26.8% 83.9%;
+    --fg-primary: 222.2 47.4% 11.2%;
+    --fg-secondary: 215.3 19.3% 34.5%;
+    --fg-muted: 216.0 14.2% 41.6%;
+  }
+
+  :where([data-la-theme]) {
+    accent-color: var(--la-accent-bg);
+    caret-color: var(--la-accent-text);
+    scrollbar-color: hsl(var(--border) / 0.85) transparent;
+  }
+
+  /* 浮层宿主（位于 body 末端、不在主壳子树内，自身带 data-la-theme）层级与文字基准同步 */
+  :where([data-la-theme]):where(#la-overlay-root) {
+    color: var(--la-text-primary);
+    background-color: transparent;
+  }
+
+  /* 表单控件：深浅色文字/底色/边框可读，排除勾选类原生控件避免破坏系统外观 */
+  :where([data-la-theme]) :where(input, select, textarea):not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], .tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    background-color: var(--la-bg-inset);
+    color: var(--la-text-primary);
+    border-color: var(--la-border-strong);
+    font-size: max(1rem, 16px);
+    caret-color: var(--la-accent-text);
+  }
+
+  :where([data-la-theme]) :where(input[type="checkbox"], input[type="radio"]):not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    accent-color: var(--la-accent-bg);
+  }
+
+  /* 移动端强制 >=16px，防 iOS 聚焦自动放大（压过 text-xs 等工具类） */
+  @media (max-width: 767px) {
+    :where([data-la-theme]) :where(input, select, textarea):not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], .tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+      font-size: max(1rem, 16px) !important;
+    }
+  }
+
+  /* 表格：表头层级、无显式行背景时的中性斑马纹与悬浮行；语义色行由工具类保留；图表内部 table/tr 物理豁免 */
+  :where([data-la-theme]) table:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    color: var(--la-text-primary);
+    border-color: var(--la-border-subtle);
+  }
+
+  :where([data-la-theme]) table:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) thead th:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    background-color: var(--la-bg-elevated);
+    color: var(--la-text-secondary);
+    border-bottom-color: var(--la-border-strong);
+  }
+
+  :where([data-la-theme]) table:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) tbody td:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    border-bottom-color: var(--la-border-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  :where([data-la-theme]) table:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) tbody tr:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *):nth-child(even) {
+    background-color: var(--la-bg-inset);
+  }
+
+  @media (hover: hover) {
+    :where([data-la-theme]) table:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) tbody tr:not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *):hover {
+      background-color: var(--la-bg-hover);
+    }
+  }
+
+  /* 数字等宽（既有 .tabular/.num 与 la-num 对齐） */
+  :where([data-la-theme]) :where(.tabular, .num, .la-num):not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 独立键盘焦点环：压过 outline-none，保证 Tab 遍历始终可见 */
+  :where([data-la-theme]) :where(a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *):focus-visible {
+    outline: 2px solid var(--la-focus-ring) !important;
+    outline-offset: 2px !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :where([data-la-theme]) {
+      scroll-behavior: auto !important;
+    }
+
+    :where([data-la-theme]) :where(a, button, input, select, textarea, tbody tr, .transition-colors, .transition-all, .transition-opacity, .transition-transform, .transition-shadow, .animate-breath):not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      transition-delay: 0ms !important;
+    }
+  }
+
+  @media (forced-colors: active) {
+    :where([data-la-theme]) :where(input, select, textarea, table, thead th, tbody td):not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], .tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *) {
+      background-color: Canvas;
+      color: CanvasText;
+      border-color: ButtonText;
+    }
+
+    :where([data-la-theme]) :where(a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *):focus-visible {
+      outline: 2px solid Highlight !important;
+      outline-offset: 2px !important;
+    }
+  }
+}
