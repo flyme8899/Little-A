@@ -58,8 +58,8 @@ describe('UX-3 开关纯解析：默认 OFF、显式 0 永久优先、预览不�
     expect(resolveUx3CockpitEnabled('?ux_cockpit=1&ux_cockpit=0', '1', '1')).toBe(false)
   })
 
-  it('ux_preview / tf-ux-1b-theme / tf-ux-2-decision-drawer 绝不隐式开启本开关', () => {
-    expect(resolveUx3CockpitEnabled('?ux_preview=1', null, null)).toBe(false)
+  it('UX-4 规则 1：?ux_preview=1 种子派生开启但显式 OFF 优先；其它子开关参数不隐式开启本开关', () => {
+    expect(resolveUx3CockpitEnabled('?ux_preview=1', null, null)).toBe(true)
     expect(resolveUx3CockpitEnabled('?ux_preview=1', '0', '0')).toBe(false)
     expect(resolveUx3CockpitEnabled('?ux_preview=1&ux_drawer=1', '0', null)).toBe(false)
     // session > local
@@ -89,17 +89,28 @@ describe('UX-3 开关 hook：跨标签同步、0 OFF 写入与存储异常回退
     return out
   }
 
-  it('默认 OFF 与 ?ux_preview=1 / 显式 0 下 0 存储写入', () => {
+  it('默认 OFF 0 存储写入；?ux_preview=1 派生 ON 但不写 localStorage；显式 0 下 0 本地写入', () => {
     const storageSet = vi.spyOn(Storage.prototype, 'setItem')
     const { store, setSpy } = memoryStore({ 'tf-ux-1b-theme': 'dark', 'tf-ux-2-decision-drawer': '1' })
-    const a = renderFlag(store, '/?ux_preview=1')
-    expect(a.enabled).toBe(false)
+    const offProbe = renderFlag(store, '/')
+    expect(offProbe.enabled).toBe(false)
+    expect(storageSet).not.toHaveBeenCalled()
+
     act(() => { root.unmount() })
     root = createRoot(host)
+    window.sessionStorage.clear()
+    const a = renderFlag(store, '/?ux_preview=1')
+    expect(a.enabled).toBe(true)
+    expect(setSpy).not.toHaveBeenCalled()
+
+    act(() => { root.unmount() })
+    root = createRoot(host)
+    window.sessionStorage.clear()
+    storageSet.mockClear()
     const b = renderFlag(store, '/?ux_cockpit=0')
     expect(b.enabled).toBe(false)
     expect(setSpy).not.toHaveBeenCalled()
-    expect(storageSet).not.toHaveBeenCalled()
+    storageSet.mockRestore()
   })
 
   it('setEnabled 写 local 成功清 session 残留并同步跨标签；URL 参数在 setEnabled 后剥离', () => {

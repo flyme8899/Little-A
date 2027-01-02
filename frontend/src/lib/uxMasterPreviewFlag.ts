@@ -1,3 +1,10 @@
+/**
+ * Wave UX-0 独立 master UX 体验预览总控开关薄适配层（PR-UX4-1 收敛至 ux4PreviewStore 单一 Store）。
+ *
+ * - 保留全部对外导出签名；master 开关状态与订阅统一委托 `ux4PreviewStore`；
+ * - 6 大 V9 子能力（s1Nav / evidenceCard / etfCenter / paperGuard / newsHubV2 / v9Flow）保持既有
+ *   只读派生串联语义：绝不写入子开关自身存储，用户对子开关显式关闭优先于 master 派生。
+ */
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -27,40 +34,33 @@ import {
   V9_FLOW_SESSION_PREVIEW_KEY,
   readV9FlowUrlParam,
 } from './v9FlowFlag'
+import {
+  UX4_MASTER_LOCAL_STORAGE_KEY,
+  UX4_MASTER_SESSION_PREVIEW_KEY,
+  UX4_MASTER_URL_PARAM,
+  getUx4PreviewStore,
+  readUx4MasterUrlParam,
+  resolveUx4MasterEnabled,
+  stripUx4MasterParam,
+  useUx4PreviewStore,
+  useUx4StoreSelector,
+} from './ux4PreviewStore'
 
-/**
- * Wave UX-0 独立 master UX 体验预览总控开关（默认严格 false）。
- *
- * - 优先级：合法 URL `?ux_preview=1|0` > sessionStorage 预览 > localStorage 持久化 > false。
- * - localStorage 仅通过注入的 KVStoreLike 读写（遵守 ESLint 集中存储规则）；sessionStorage 仅放本标签页预览。
- * - 只读派生串联 6 大已合入能力：绝不写入子开关自身存储，用户针对子开关的显式关闭优先于 master 派生开启。
- * - 与 `tf-ui-v9-chart-workspace`（图表工作区）完全独立：本模块不读取、不写入、不派生该开关。
- */
-export const UX_MASTER_LOCAL_STORAGE_KEY = 'tf-ux-master-preview'
-export const UX_MASTER_SESSION_PREVIEW_KEY = 'tf-ux-master-preview-tab-preview'
-export const UX_MASTER_URL_PARAM = 'ux_preview'
+export const UX_MASTER_LOCAL_STORAGE_KEY = UX4_MASTER_LOCAL_STORAGE_KEY
+export const UX_MASTER_SESSION_PREVIEW_KEY = UX4_MASTER_SESSION_PREVIEW_KEY
+export const UX_MASTER_URL_PARAM = UX4_MASTER_URL_PARAM
 export const UX_MASTER_DEFAULT_ENABLED = false as const
 
-/** 严格读取单个合法 `ux_preview` 值：重复参数或非 `'1'/'0'` 一律返回 null（安全回落）。 */
 export function readUxMasterUrlParam(search: string): boolean | null {
-  const values = new URLSearchParams(search).getAll(UX_MASTER_URL_PARAM)
-  if (values.length !== 1) return null
-  if (values[0] === '1') return true
-  if (values[0] === '0') return false
-  return null
+  return readUx4MasterUrlParam(search)
 }
 
-/** 纯函数优先级：合法 URL > sessionStorage 预览 > localStorage > 默认 false。 */
 export function resolveUxMasterEnabled(
   search: string,
   localPref: string | null,
   sessionPreview: string | null,
 ): boolean {
-  const fromUrl = readUxMasterUrlParam(search)
-  if (fromUrl !== null) return fromUrl
-  if (sessionPreview === '1') return true
-  if (sessionPreview === '0') return false
-  return localPref === '1'
+  return resolveUx4MasterEnabled(search, localPref, sessionPreview)
 }
 
 export function safeResolveUxMasterEnabled(search: string, localStore: KVStoreLike | null): boolean {
@@ -76,151 +76,11 @@ export function safeResolveUxMasterEnabled(search: string, localStore: KVStoreLi
   } catch {
     sessionPreview = null
   }
-  return resolveUxMasterEnabled(search, localPref, sessionPreview)
+  return resolveUx4MasterEnabled(search, localPref, sessionPreview)
 }
 
-/** 仅剥离 ux_preview 参数，保留 pathname 之外其它 query 与 hash。 */
 export function stripUxMasterParam(search: string): string {
-  const next = new URLSearchParams(search)
-  next.delete(UX_MASTER_URL_PARAM)
-  const qs = next.toString()
-  return qs ? `?${qs}` : ''
-}
-
-function readMasterSessionPreview(): string | null {
-  try {
-    return window.sessionStorage.getItem(UX_MASTER_SESSION_PREVIEW_KEY)
-  } catch {
-    return null
-  }
-}
-
-function writeMasterSessionPreview(value: string): boolean {
-  try {
-    window.sessionStorage.setItem(UX_MASTER_SESSION_PREVIEW_KEY, value)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function removeMasterSessionPreview(): boolean {
-  try {
-    window.sessionStorage.removeItem(UX_MASTER_SESSION_PREVIEW_KEY)
-    return true
-  } catch {
-    return false
-  }
-}
-
-interface UxMasterStoreState {
-  version: number
-  memoryFallback: boolean | null
-  readFailed: boolean
-  writeFailed: boolean
-  storageUnavailable: boolean
-  sessionPreviewSuppressed: boolean
-  subscribers: Set<() => void>
-  storageListener: ((e: StorageEvent) => void) | null
-}
-
-const uxMasterStoreMap = new WeakMap<KVStoreLike, UxMasterStoreState>()
-let nullUxMasterStoreState: UxMasterStoreState | null = null
-
-function createUxMasterStoreState(): UxMasterStoreState {
-  return {
-    version: 0,
-    memoryFallback: null,
-    readFailed: false,
-    writeFailed: false,
-    storageUnavailable: false,
-    sessionPreviewSuppressed: false,
-    subscribers: new Set(),
-    storageListener: null,
-  }
-}
-
-function getUxMasterStoreState(store: KVStoreLike | null): UxMasterStoreState {
-  if (!store) {
-    if (!nullUxMasterStoreState) nullUxMasterStoreState = createUxMasterStoreState()
-    return nullUxMasterStoreState
-  }
-  let state = uxMasterStoreMap.get(store)
-  if (!state) {
-    state = createUxMasterStoreState()
-    uxMasterStoreMap.set(store, state)
-  }
-  return state
-}
-
-function bumpUxMasterStoreVersion(state: UxMasterStoreState): void {
-  state.version += 1
-  state.subscribers.forEach(callback => callback())
-}
-
-function readMasterLocalPrefForState(store: KVStoreLike | null, state: UxMasterStoreState): string | null {
-  if (!store) return null
-  const prevUnavailable = state.storageUnavailable
-  try {
-    const value = store.getItem(UX_MASTER_LOCAL_STORAGE_KEY)
-    if (state.readFailed) state.readFailed = false
-    if (state.subscribers.size === 0) state.writeFailed = false
-    const nextUnavailable = state.readFailed || state.writeFailed
-    state.storageUnavailable = nextUnavailable
-    if (prevUnavailable && !nextUnavailable) queueMicrotask(() => bumpUxMasterStoreVersion(state))
-    return value
-  } catch {
-    state.readFailed = true
-    state.storageUnavailable = true
-    if (!prevUnavailable) queueMicrotask(() => bumpUxMasterStoreVersion(state))
-    return null
-  }
-}
-
-interface UxMasterSnapshot {
-  enabled: boolean
-  localStorageUnavailable: boolean
-}
-
-function makeUxMasterSnapshotGetter(
-  store: KVStoreLike | null,
-  state: UxMasterStoreState,
-  getSearch: () => string,
-) {
-  let cached: {
-    version: number
-    search: string
-    localPref: string | null
-    sessionPreview: string | null
-    memoryFallback: boolean | null
-    unavailable: boolean
-    snap: UxMasterSnapshot
-  } | null = null
-  return (): UxMasterSnapshot => {
-    const search = getSearch()
-    const localPref = readMasterLocalPrefForState(store, state)
-    const sessionPreview = state.sessionPreviewSuppressed ? null : readMasterSessionPreview()
-    let enabled = resolveUxMasterEnabled(search, localPref, sessionPreview)
-    const memoryFallback = state.memoryFallback
-    if (readUxMasterUrlParam(search) === null && memoryFallback !== null) {
-      enabled = memoryFallback
-    }
-    const unavailable = state.storageUnavailable
-    if (
-      cached
-      && cached.version === state.version
-      && cached.search === search
-      && cached.localPref === localPref
-      && cached.sessionPreview === sessionPreview
-      && cached.memoryFallback === memoryFallback
-      && cached.unavailable === unavailable
-    ) {
-      return cached.snap
-    }
-    const snap: UxMasterSnapshot = { enabled, localStorageUnavailable: unavailable }
-    cached = { version: state.version, search, localPref, sessionPreview, memoryFallback, unavailable, snap }
-    return snap
-  }
+  return stripUx4MasterParam(search)
 }
 
 export interface UxMasterPreviewFlagState {
@@ -231,90 +91,20 @@ export interface UxMasterPreviewFlagState {
   readonly disableUxPreview: () => void
 }
 
-function subscribeUxMasterStore(state: UxMasterStoreState, onStoreChange: () => void): () => void {
-  state.subscribers.add(onStoreChange)
-  if (!state.storageListener && typeof window !== 'undefined') {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === UX_MASTER_LOCAL_STORAGE_KEY) {
-        state.memoryFallback = null
-        state.sessionPreviewSuppressed = !removeMasterSessionPreview()
-        bumpUxMasterStoreVersion(state)
-      } else {
-        // 非 master 键变化（如子开关跨标签修改）同样唤醒订阅者重读显式设置；快照值未变则不重渲染
-        state.subscribers.forEach(callback => callback())
-      }
-    }
-    state.storageListener = onStorage
-    window.addEventListener('storage', onStorage)
-  }
-  return () => {
-    state.subscribers.delete(onStoreChange)
-    if (state.subscribers.size === 0) {
-      if (state.storageListener) {
-        if (typeof window !== 'undefined') window.removeEventListener('storage', state.storageListener)
-        state.storageListener = null
-      }
-      if (state === nullUxMasterStoreState) {
-        state.memoryFallback = null
-        state.readFailed = false
-        state.writeFailed = false
-        state.storageUnavailable = false
-        state.sessionPreviewSuppressed = false
-        nullUxMasterStoreState = null
-      }
-    }
-  }
-}
-
 export function useUxMasterPreviewFlag(localStore: KVStoreLike | null): UxMasterPreviewFlagState {
   const location = useLocation()
   const navigate = useNavigate()
-  const state = getUxMasterStoreState(localStore)
+  const store = useUx4PreviewStore(localStore)
   const locationRef = useRef(location)
   locationRef.current = location
 
-  const getSnapshot = useMemo(
-    () => makeUxMasterSnapshotGetter(localStore, state, () => locationRef.current.search),
-    [localStore, state],
-  )
-
-  const subscribe = useCallback(
-    (onStoreChange: () => void) => subscribeUxMasterStore(state, onStoreChange),
-    [state],
-  )
-
-  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-
-  useEffect(() => {
-    const urlVal = readUxMasterUrlParam(location.search)
-    if (urlVal !== null) {
-      const written = writeMasterSessionPreview(urlVal ? '1' : '0')
-      if (written) state.sessionPreviewSuppressed = false
-      state.memoryFallback = written ? null : urlVal
-      bumpUxMasterStoreVersion(state)
-    }
-  }, [location.search, state])
+  const selectEnabled = useCallback((s: { master: boolean }) => s.master, [])
+  const selectUnavailable = useCallback((s: { localStorageUnavailable: boolean }) => s.localStorageUnavailable, [])
+  const enabled = useUx4StoreSelector(store, selectEnabled)
+  const localStorageUnavailable = useUx4StoreSelector(store, selectUnavailable)
 
   const setEnabled = useCallback((next: boolean) => {
-    let localOk = localStore !== null
-    try {
-      localStore?.setItem(UX_MASTER_LOCAL_STORAGE_KEY, next ? '1' : '0')
-    } catch {
-      localOk = false
-    }
-    let sessionOk: boolean
-    if (localOk) {
-      state.sessionPreviewSuppressed = !removeMasterSessionPreview()
-      sessionOk = true
-    } else {
-      sessionOk = writeMasterSessionPreview(next ? '1' : '0')
-      if (sessionOk) state.sessionPreviewSuppressed = false
-    }
-    state.writeFailed = !localOk
-    if (localOk) state.readFailed = false
-    state.storageUnavailable = state.readFailed || state.writeFailed
-    state.memoryFallback = sessionOk ? null : next
-    bumpUxMasterStoreVersion(state)
+    store.setSwitchEnabled('master', next)
     const loc = locationRef.current
     if (readUxMasterUrlParam(loc.search) !== null) {
       navigate(
@@ -322,18 +112,21 @@ export function useUxMasterPreviewFlag(localStore: KVStoreLike | null): UxMaster
         { replace: true },
       )
     }
-  }, [localStore, state, navigate])
+  }, [store, navigate])
 
   const enableUxPreview = useCallback(() => setEnabled(true), [setEnabled])
   const disableUxPreview = useCallback(() => setEnabled(false), [setEnabled])
 
-  return {
-    enabled: snap.enabled,
-    isUrlPreview: readUxMasterUrlParam(location.search) !== null,
-    localStorageUnavailable: snap.localStorageUnavailable,
-    enableUxPreview,
-    disableUxPreview,
-  }
+  return useMemo(
+    () => ({
+      enabled,
+      isUrlPreview: readUxMasterUrlParam(location.search) !== null,
+      localStorageUnavailable,
+      enableUxPreview,
+      disableUxPreview,
+    }),
+    [enabled, location.search, localStorageUnavailable, enableUxPreview, disableUxPreview],
+  )
 }
 
 // ===== 6 大已合入能力的只读派生串联（零覆写子开关存储） =====
@@ -371,10 +164,6 @@ export const UX_SUB_CAPABILITY_DESCRIPTORS: Readonly<Record<UxSubCapabilityKey, 
   v9Flow: { localKey: V9_FLOW_LOCAL_STORAGE_KEY, sessionKey: V9_FLOW_SESSION_PREVIEW_KEY, readUrl: readV9FlowUrlParam },
 }
 
-/**
- * 读取用户对某子开关的显式设置（URL > sessionStorage > localStorage 最高优先级有效值）：
- * 返回 `true`（显式开）、`false`（显式关）或 `null`（从未显式设置）。存储异常安全降级为继续向下读取。
- */
 export function readExplicitSubFlagSetting(
   key: UxSubCapabilityKey,
   search: string,
@@ -404,11 +193,6 @@ export function readExplicitSubFlagSetting(
   return null
 }
 
-/**
- * 只读派生真值表：
- * - master OFF：完全沿用子开关既有解析结果 ownEnabled；
- * - master ON：用户对该子开关显式设置为 false 时仍为 false（显式关闭优先），其余一律派生开启 true。
- */
 export function resolveUxDerivedSubFlagEnabled(
   masterEnabled: boolean,
   ownEnabled: boolean,
@@ -416,47 +200,41 @@ export function resolveUxDerivedSubFlagEnabled(
 ): boolean {
   if (!masterEnabled) return ownEnabled
   if (explicitSubFlagSetting === false) return false
-  // 显式为 true 或未设置时均由 master 派生开启（ownEnabled 为 true 时同样开启）
   return true
 }
 
-function subscribeDerivedFlags(state: UxMasterStoreState, onChange: () => void): () => void {
-  return subscribeUxMasterStore(state, onChange)
-}
-
-/** 非破坏性派生 hook：不调用子开关写入函数，只根据 master 与显式设置实时计算有效开关值。 */
 export function useUxDerivedSubFlagEnabled(
   key: UxSubCapabilityKey,
   ownEnabled: boolean,
   localStore: KVStoreLike | null,
 ): boolean {
   const location = useLocation()
-  const state = getUxMasterStoreState(localStore)
-  const storeRef = useRef(localStore)
-  storeRef.current = localStore
+  const store = useMemo(() => getUx4PreviewStore(localStore), [localStore])
   const searchRef = useRef(location.search)
   searchRef.current = location.search
   const keyRef = useRef(key)
   keyRef.current = key
+  const storeRef = useRef(localStore)
+  storeRef.current = localStore
+  store.setSearch(location.search)
+  useEffect(() => {
+    store.syncUrlSeed(location.search)
+  }, [store, location.search])
 
-  const getMasterSnapshot = useMemo(
-    () => makeUxMasterSnapshotGetter(localStore, state, () => searchRef.current),
-    [localStore, state],
-  )
-
-  const getSnapshot = useCallback(
-    () => {
-      const masterSnap = getMasterSnapshot().enabled
+  const getSnapshot = useMemo(() => {
+    let last: boolean | undefined
+    let hasLast = false
+    return (): boolean => {
+      const masterEnabled = store.getSnapshot().master
       const explicit = readExplicitSubFlagSetting(keyRef.current, searchRef.current, storeRef.current)
-      return resolveUxDerivedSubFlagEnabled(masterSnap, ownEnabled, explicit)
-    },
-    [getMasterSnapshot, ownEnabled],
-  )
+      const next = resolveUxDerivedSubFlagEnabled(masterEnabled, ownEnabled, explicit)
+      if (hasLast && last === next) return next
+      hasLast = true
+      last = next
+      return next
+    }
+  }, [store, ownEnabled])
 
-  const subscribe = useCallback(
-    (onChange: () => void) => subscribeDerivedFlags(state, onChange),
-    [state],
-  )
-
+  const subscribe = useCallback((onChange: () => void) => store.subscribe(onChange), [store])
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

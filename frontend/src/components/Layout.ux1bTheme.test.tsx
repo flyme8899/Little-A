@@ -168,7 +168,8 @@ describe('PR-UX1B-visual 独立子开关与 OFF 物理四零', () => {
     expect(outletLifecycle.unmounts).toBe(0)
   })
 
-  it('?ux_preview=1 仅提供预览资格，显式 tf-ux-1b-theme=0 / 显式关闭永久优先', () => {
+  it('?ux_preview=1 预览种子派生 UX-1B ON，显式 tf-ux-1b-theme=0 / 显式关闭永久优先', () => {
+    expect(resolveUx1bThemeEnabled(true, '?ux_preview=1', null, null)).toBe(true)
     expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&tf-ux-1b-theme=0', null, null)).toBe(false)
     expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&ux_theme=0', null, null)).toBe(false)
     expect(resolveUx1bThemeEnabled(true, '?ux_preview=1', '0', null)).toBe(false)
@@ -348,8 +349,8 @@ describe('PR-UX1B-visual 送审前加固反例', () => {
     expect(overlay?.querySelector('[data-testid="ux-command-backdrop"]')).toBeNull()
   })
 
-  it('UX-0 ON + UX-1B OFF 时仅 1 份命令面板、1 套 Cmd+K 监听且内联渲染，切换 ON↔OFF 不重挂 Outlet', () => {
-    renderLayout('/?ux_preview=1')
+  it('UX-0 ON + UX-1B 显式 OFF 时仅 1 份命令面板、1 套 Cmd+K 监听且内联渲染，切换 ON↔OFF 不重挂 Outlet', () => {
+    renderLayout('/?ux_preview=1&ux_theme=0')
     expect(host.querySelectorAll('[data-testid="ux-command-backdrop"]').length).toBe(0)
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
     expect(host.querySelectorAll('[data-testid="ux-command-palette"]').length).toBe(1)

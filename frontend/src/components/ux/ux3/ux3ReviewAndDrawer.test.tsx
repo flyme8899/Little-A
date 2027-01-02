@@ -727,14 +727,21 @@ describe('经典 Review / Dashboard 集成：OFF 物理四零与 ON 并存零白
     expect(storageSet).not.toHaveBeenCalled()
   })
 
-  it('Review 显式 0 优先（URL 多值/多参数压过 local=1）与 ux_preview=1 不开；ON 时与经典复盘并存', async () => {
+  it('Review 显式 0 优先（URL 多值/多参数压过 local=1 与 ux_preview=1）与预览种子派生开启；ON 时与经典复盘并存', async () => {
     renderPages('review', '?ux_cockpit=1&ux_cockpit=0', { 'tf-ux-3-cockpit-briefing': '1' })
     await flush(8)
     expect(docById('ux3-review-briefing')).toBeNull()
     expect(requestMock.mock.calls.some(c => String(c[0]).startsWith('/api/local-briefing'))).toBe(false)
 
     resetRoot()
+    window.sessionStorage.clear()
     renderPages('review', '?ux_preview=1', { 'tf-ux-1b-theme': 'dark', 'tf-ux-2-decision-drawer': '1' })
+    await flush(8)
+    expect(docById('ux3-review-briefing')).not.toBeNull()
+
+    resetRoot()
+    window.sessionStorage.clear()
+    renderPages('review', '?ux_preview=1', { 'tf-ux-3-cockpit-briefing': '0', 'tf-ux-2-decision-drawer': '1' })
     await flush(8)
     expect(docById('ux3-review-briefing')).toBeNull()
 
