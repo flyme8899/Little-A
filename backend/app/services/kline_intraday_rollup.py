@@ -212,6 +212,14 @@ def _bucket_bounds(
     bar_start = (
         close_time if semantics == "start_labeled" else close_time - timedelta(minutes=1)
     )
+    if semantics == "end_labeled":
+        # 双保险：11:30:30 / 15:00:01 等非整分钟不得借 -1m 混入任何桶
+        assert (
+            bar_start < close_time <= bar_start + timedelta(minutes=1)
+        ), "bucket_start < close_time <= bucket_end invariant violated"
+        assert close_time.second == 0 and close_time.microsecond == 0, (
+            "close_time must have minute precision"
+        )
 
     day = bar_start.date()
     minute_of_day = bar_start.hour * 60 + bar_start.minute
@@ -232,6 +240,9 @@ def _bucket_bounds(
         bucket_end = datetime.combine(day, datetime.min.time(), tzinfo=_CN_TZ) + timedelta(
             minutes=bucket_end_mod
         )
+        assert bucket_start < close_time <= bucket_end, (
+            "bucket_start < close_time <= bucket_end invariant violated"
+        )
         return bucket_start, bucket_end
     return None
 
@@ -247,8 +258,50 @@ def _nonneg_or_missing_ok(raw_value: Any, parsed: float | None) -> bool:
     return _finite_nonneg(raw_value) is not None
 
 
-def _canonical_hash(
-    rows: Sequence[Mapping[str, Any]],
+def _sha256_payload(payload: dict[str, Any]) -> str:
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _source_snapshot_hash(
+    pit_rows: Sequence[tuple[datetime, Mapping[str, Any]]],
+    *,
+    symbol: str,
+    as_of_effective: datetime,
+    timestamp_semantics: TimestampSemantics,
+) -> str:
+    """PIT 过滤后 1m 源快照的规范化哈希，与 period / exclude_provisional 完全解耦。
+
+    所有时间戳统一采用归一化 Asia/Shanghai ``close_time.isoformat()``，消除
+    ``+08:00`` / ``Z`` / naive / ``bar_end`` / ``bar_start`` 替代键的格式敏感性。
+    """
+    canonical_rows = [
+        {
+            "close_time": _iso(close_time),
+            **{key: _finite_number(row.get(key)) for key in _HASH_FIELDS},
+        }
+        for close_time, row in sorted(
+            pit_rows,
+            key=lambda pair: (
+                _iso(pair[0]),
+                *[_finite_number(pair[1].get(key)) for key in _HASH_FIELDS],
+            ),
+        )
+    ]
+    payload = {
+        "schema": f"{SCHEMA_VERSION}.source_snapshot",
+        "symbol": str(symbol),
+        "as_of_effective": _iso(as_of_effective),
+        "timestamp_semantics": timestamp_semantics,
+        "rows": canonical_rows,
+    }
+    return _sha256_payload(payload)
+
+
+def _bar_data_hash(
+    bars: Sequence[Mapping[str, Any]],
     *,
     symbol: str,
     period: str,
@@ -257,44 +310,18 @@ def _canonical_hash(
     as_of_effective: datetime,
     exclude_provisional: bool,
 ) -> str:
-    """规范化 SHA-256：仅覆盖 PIT 过滤后的输入行 + 请求参数，确定性 allow_nan=False。"""
-    canonical_rows: list[dict[str, Any]] = []
-    # 稳定排序消除输入行顺序敏感性：同 close_time 的行按 bucket_start 决胜。
-    def _row_sort_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
-        dt = _row_close_time(row, timestamp_semantics)
-        if dt is None:
-            return ("", "", str(row.get("datetime")))
-        close_time = dt + timedelta(minutes=1) if timestamp_semantics == "start_labeled" else dt
-        bounds = _bucket_bounds(close_time, semantics="end_labeled", step=PERIOD_MINUTES[period])
-        return (
-            close_time.isoformat(),
-            bounds[0].isoformat() if bounds is not None else "",
-            str(row.get("datetime")),
-        )
-
-    for row in sorted(rows, key=_row_sort_key):
-        canonical_rows.append(
-            {
-                "datetime": row.get("datetime").isoformat()
-                if isinstance(row.get("datetime"), datetime)
-                else str(row.get("datetime")),
-                **{key: _finite_number(row.get(key)) for key in _HASH_FIELDS},
-            }
-        )
+    """最终输出 bars 视图的规范化哈希，与 exclude_provisional 剔除的临时桶完全解耦。"""
     payload = {
-        "schema": SCHEMA_VERSION,
+        "schema": f"{SCHEMA_VERSION}.bar_data",
         "symbol": str(symbol),
         "period": period,
         "adjustment": adjustment,
         "timestamp_semantics": timestamp_semantics,
         "as_of_effective": _iso(as_of_effective),
         "exclude_provisional": bool(exclude_provisional),
-        "bars": canonical_rows,
+        "bars": list(bars),
     }
-    raw = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return _sha256_payload(payload)
 
 
 def rollup_intraday_minute_bars(
@@ -319,7 +346,7 @@ def rollup_intraday_minute_bars(
     step = PERIOD_MINUTES[period]
 
     # ── PIT 铁律：先物理过滤 close_time <= as_of_effective，再计算哈希与 OHLCV ──
-    pit_rows: list[Mapping[str, Any]] = []
+    pit_rows: list[tuple[datetime, Mapping[str, Any]]] = []
     dropped_invalid_rows = 0
     groups: dict[tuple[date, int], list[dict[str, Any]]] = {}
     invalid_by_bucket: dict[tuple[date, int], int] = {}
@@ -335,6 +362,16 @@ def rollup_intraday_minute_bars(
             close_time = close_time + timedelta(minutes=1)
         if close_time is None:
             dropped_invalid_rows += 1
+            continue
+        # 分钟精度 fail-closed：非整分钟绝不进入 seen_close_times / pit_rows / groups
+        if close_time.second != 0 or close_time.microsecond != 0:
+            dropped_invalid_rows += 1
+            bounds = _bucket_bounds(
+                close_time.replace(second=0, microsecond=0), semantics="end_labeled", step=step
+            )
+            if bounds is not None:
+                key = (bounds[0].date(), bounds[0].hour * 60 + bounds[0].minute)
+                invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
             continue
         if close_time > as_of_effective:
             # 未来分钟物理排除，绝不进入 OHLCV 或 bar_data_hash
@@ -377,7 +414,7 @@ def rollup_intraday_minute_bars(
             dropped_invalid_rows += 1
             continue
         seen_close_times.add(close_time)
-        pit_rows.append(row)
+        pit_rows.append((close_time, row))
         groups.setdefault(key, []).append(
             {
                 "bucket_start": bucket_start,
@@ -392,14 +429,11 @@ def rollup_intraday_minute_bars(
             }
         )
 
-    bar_data_hash = _canonical_hash(
+    source_snapshot_hash = _source_snapshot_hash(
         pit_rows,
         symbol=symbol,
-        period=period,
-        adjustment=adjustment,
-        timestamp_semantics=timestamp_semantics,
         as_of_effective=as_of_effective,
-        exclude_provisional=exclude_provisional,
+        timestamp_semantics=timestamp_semantics,
     )
 
     bars: list[dict[str, Any]] = []
@@ -455,6 +489,15 @@ def rollup_intraday_minute_bars(
         excluded_provisional_bars = len(bars) - len(kept)
         bars = kept
 
+    bar_data_hash = _bar_data_hash(
+        bars,
+        symbol=symbol,
+        period=period,
+        adjustment=adjustment,
+        timestamp_semantics=timestamp_semantics,
+        as_of_effective=as_of_effective,
+        exclude_provisional=exclude_provisional,
+    )
     has_provisional_bar = any(not bar["is_closed"] for bar in bars)
     return {
         "symbol": str(symbol),
@@ -465,7 +508,7 @@ def rollup_intraday_minute_bars(
         "as_of_effective": _iso(as_of_effective),
         "timestamp_semantics": timestamp_semantics,
         "bar_data_hash": bar_data_hash,
-        "source_snapshot_hash": None,
+        "source_snapshot_hash": source_snapshot_hash,
         "has_provisional_bar": has_provisional_bar,
         "provisional_notice": PROVISIONAL_NOTICE if has_provisional_bar else None,
         "exclude_provisional": bool(exclude_provisional),

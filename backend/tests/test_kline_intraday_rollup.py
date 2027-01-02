@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -426,7 +426,11 @@ def test_deterministic_schema_and_hash():
     b = _call(rows, period="5m")
     assert a == b
     assert len(a["bar_data_hash"]) == 64
-    assert a["source_snapshot_hash"] is None
+    assert len(a["source_snapshot_hash"]) == 64
+    assert all(
+        len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+        for v in (a["bar_data_hash"], a["source_snapshot_hash"])
+    )
     assert a["schema_version"] == "kline_intraday_rollup_v1"
     assert a["timezone"] == "Asia/Shanghai"
     assert a["timestamp_semantics"] == "end_labeled"
@@ -496,7 +500,23 @@ def _client(
 
         def get_minute_range(self, *args, **kwargs):
             self.calls.append((args, kwargs))
-            return pl.DataFrame(rows) if rows is not None else pl.DataFrame()
+            if rows is None:
+                return pl.DataFrame()
+            if any(isinstance(r.get("datetime"), str) for r in rows):
+                # 混合畸形/合法 datetime 列统一转字符串，避免 Arrow 推断类型冲突。
+                normalized = [
+                    {
+                        **r,
+                        "datetime": (
+                            r["datetime"].isoformat()
+                            if isinstance(r.get("datetime"), datetime)
+                            else r.get("datetime")
+                        ),
+                    }
+                    for r in rows
+                ]
+                return pl.DataFrame(normalized, schema_overrides={"datetime": pl.String})
+            return pl.DataFrame(rows)
 
     repo = Repo()
     app.state.repo = repo
@@ -572,7 +592,7 @@ def test_api_contract_readonly_zero_network_deterministic_hash(tmp_path, monkeyp
         assert body["timestamp_semantics"] == "end_labeled"
         assert body["as_of_effective"] == AS_OF_CLOSE
         assert body["source"] == "local"
-        assert body["source_snapshot_hash"] is None
+        assert len(body["source_snapshot_hash"]) == 64
         assert body["has_provisional_bar"] is False
         assert body["dropped_invalid_rows"] == 0
         assert len(body["bars"]) == 48
@@ -854,35 +874,27 @@ def test_reverse_mutations_boundary_fixes_green_red_restored(tmp_path):
         ir._nonneg_or_missing_ok = orig
     expect_green()
 
-    # 2. _canonical_hash 去掉排序（退回按输入原序）→ 洗牌输入哈希不同
-    orig = ir._canonical_hash
+    # 2. _bar_data_hash 破坏确定性（按输入对象身份扰动）→ 洗牌输入哈希不同
+    orig = ir._bar_data_hash
     try:
-        def unsorted_hash(rows, *, symbol, period, adjustment, timestamp_semantics,
+        def unsorted_hash(bars, *, symbol, period, adjustment, timestamp_semantics,
                           as_of_effective, exclude_provisional):
             payload = {
-                "schema": ir.SCHEMA_VERSION,
+                "schema": f"{ir.SCHEMA_VERSION}.bar_data",
                 "symbol": str(symbol),
                 "period": period,
                 "adjustment": adjustment,
                 "timestamp_semantics": timestamp_semantics,
                 "as_of_effective": ir._iso(as_of_effective),
                 "exclude_provisional": bool(exclude_provisional),
-                "bars": [
-                    {
-                        "datetime": row.get("datetime").isoformat()
-                        if isinstance(row.get("datetime"), datetime)
-                        else str(row.get("datetime")),
-                        **{key: ir._finite_number(row.get(key)) for key in ir._HASH_FIELDS},
-                    }
-                    for row in rows
-                ],
+                "bars": list(bars),
             }
             raw = json.dumps(
                 payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
             ).encode("utf-8")
-            return hashlib.sha256(raw).hexdigest()
+            return hashlib.sha256(raw + str(id(bars)).encode()).hexdigest()
 
-        ir._canonical_hash = unsorted_hash
+        ir._bar_data_hash = unsorted_hash
         rows = _full_day_end_labeled()[:13]
         assert _call(rows, period="5m")["bar_data_hash"] != _call(
             list(reversed(rows)), period="5m"
@@ -892,7 +904,7 @@ def test_reverse_mutations_boundary_fixes_green_red_restored(tmp_path):
                 list(reversed(rows)), period="5m"
             )["bar_data_hash"]
     finally:
-        ir._canonical_hash = orig
+        ir._bar_data_hash = orig
     expect_green()
 
     # 3. 去重失效 → 重复 close_time 伪造 is_closed=True
@@ -1115,4 +1127,240 @@ def test_reverse_mutations_green_red_restored(tmp_path):
             )
     finally:
         ir.rollup_intraday_minute_bars = original
+    expect_green()
+
+
+# ────────────────────────── Grok R1 6 项回归（双哈希 / 分钟精度 / 逐日口径 / 不可解析行） ──────────────────────────
+
+
+def _hex64(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def test_grok_r1_dual_hash_decoupling_and_normalized_close_time():
+    rows = _full_day_end_labeled()[:13]  # 09:31..09:43，首桶 full，次桶 partial
+    r5 = _call(rows, period="5m")
+    r15 = _call(rows, period="15m")
+    r5_ex = _call(rows, period="5m", exclude_provisional=True)
+    r15_ex = _call(rows, period="15m", exclude_provisional=True)
+    for res in (r5, r15, r5_ex, r15_ex):
+        assert _hex64(res["source_snapshot_hash"])
+        assert _hex64(res["bar_data_hash"])
+    # 同一 PIT 1m 源快照：5m vs 15m、exclude_provisional False vs True 均不变
+    assert r5["source_snapshot_hash"] == r15["source_snapshot_hash"]
+    assert r5["source_snapshot_hash"] == r5_ex["source_snapshot_hash"]
+    assert r15["source_snapshot_hash"] == r15_ex["source_snapshot_hash"]
+    assert r5["bar_data_hash"] != r15["bar_data_hash"]
+    assert r5["bar_data_hash"] != r5_ex["bar_data_hash"]
+
+    # 修改 excluded provisional 桶内一根 1m bar：bar_data_hash 不变，source_snapshot_hash 改变
+    mutated = [dict(r) for r in rows]
+    mutated[-1] = {**mutated[-1], "close": 99.0}
+    m_ex = _call(mutated, period="5m", exclude_provisional=True)
+    assert m_ex["bar_data_hash"] == r5_ex["bar_data_hash"]
+    assert m_ex["source_snapshot_hash"] != r5_ex["source_snapshot_hash"]
+
+    # 同一瞬间以 +08:00 / Z / naive / bar_end 替代键表达 → 双哈希 bit-identical
+    base = [_bar(9, 31), _bar(9, 32)]
+    variants = [
+        base,
+        [{**r, "datetime": r["datetime"].astimezone(UTC)} for r in base],
+        [{**r, "datetime": r["datetime"].replace(tzinfo=None)} for r in base],
+        [
+            {
+                **r,
+                "datetime": r["datetime"].astimezone(UTC).isoformat().replace("+00:00", "Z"),
+            }
+            for r in base
+        ],
+        [
+            {k: v for k, v in r.items() if k != "datetime"}
+            | {"bar_end": r["datetime"]}
+            for r in base
+        ],
+    ]
+    hashes = {
+        (_call(v, period="5m")["source_snapshot_hash"], _call(v, period="5m")["bar_data_hash"])
+        for v in variants
+    }
+    assert len(hashes) == 1
+    # start_labeled 的 bar_start 替代键等价
+    start_variant = [
+        {k: v for k, v in r.items() if k != "datetime"}
+        | {"bar_start": r["datetime"] - timedelta(minutes=1)}
+        for r in base
+    ]
+    start_res = _call(start_variant, period="5m", semantics="start_labeled")
+    base_start = _as_start_labeled(base)
+    assert start_res["source_snapshot_hash"] == _call(base_start, period="5m", semantics="start_labeled")["source_snapshot_hash"]
+    assert start_res["bar_data_hash"] == _call(base_start, period="5m", semantics="start_labeled")["bar_data_hash"]
+
+    # 不同 bar_end（09:31 vs 09:32）同 OHLCV 绝不碰撞
+    a = _call([_bar(9, 31)], period="5m")
+    b = _call([_bar(9, 32)], period="5m")
+    assert a["source_snapshot_hash"] != b["source_snapshot_hash"]
+    assert a["bar_data_hash"] != b["bar_data_hash"]
+
+
+def test_grok_r1_non_minute_precision_fail_closed():
+    end_labeled = {**_bar(11, 30), "datetime": datetime(2026, 11, 10, 11, 30, 30, tzinfo=CN_TZ)}
+    res = _call([end_labeled, _bar(9, 31)], period="5m")
+    assert res["dropped_invalid_rows"] >= 1
+    assert all(b["bucket_start"] != "2026-11-10T11:25:00+08:00" for b in res["bars"])
+    assert all(b["first_bar_time"] != "2026-11-10T11:30:30+08:00" for b in res["bars"])
+
+    rows = [_bar(9, m) for m in range(31, 35)]
+    rows.append({**_bar(9, 31), "datetime": datetime(2026, 11, 10, 9, 31, 30, tzinfo=CN_TZ)})
+    partial = _call(rows, period="5m", as_of="2026-11-10T09:35:00+08:00")
+    assert len(partial["bars"]) == 1
+    bar = partial["bars"][0]
+    assert bar["bar_count"] == 4
+    assert bar["coverage"] == "partial"
+    assert bar["is_closed"] is False
+    assert partial["dropped_invalid_rows"] == 1
+    assert bar["invalid_bar_count"] == 1
+
+    # 双 guard：_bucket_bounds 内部 assert 拒绝 11:30:30 / 15:00:01
+    with pytest.raises(AssertionError):
+        ir._bucket_bounds(
+            datetime(2026, 11, 10, 11, 30, 30, tzinfo=CN_TZ),
+            semantics="end_labeled",
+            step=1,
+        )
+    with pytest.raises(AssertionError):
+        ir._bucket_bounds(
+            datetime(2026, 11, 10, 15, 0, 1, tzinfo=CN_TZ),
+            semantics="end_labeled",
+            step=1,
+        )
+
+
+def test_grok_r1_api_descending_selection_skips_invalid_newest_day(tmp_path):
+    d_prev = date(2026, 12, 30)
+    d_new = date(2026, 12, 31)
+    # 12-31（最新的 proven 交易日）声明为 bar_start：
+    # 09:31 还原 close_time=09:32 > as_of=09:31，该日 0 根有效 PIT 分钟，
+    # 降序扫描回退到 12-30（声明 bar_end）的 5 根有效行，semantics 由 proven 日决定。
+    start_rows = [
+        *_as_start_labeled(_full_day_end_labeled(day=d_prev)[:5]),
+        {**_bar(9, 31, day=d_new), "datetime": _dt(9, 31, day=d_new)},
+    ]
+    client, _ = _client(
+        tmp_path / "start",
+        rows=start_rows,
+        convention_by_day={d_prev.isoformat(): True, d_new.isoformat(): True},
+    )
+    (tmp_path / "start" / "data" / "kline_minute" / f"date={d_new.isoformat()}" / "minute-convention.json").write_text(
+        json.dumps({"bar_convention": "bar_start", "convention_source": "declared", "auction_explicit": False}),
+        encoding="utf-8",
+    )
+    resp = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": "2026-12-31T09:31:00+08:00", "period": "5m"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["timestamp_semantics"] == "end_labeled"
+    assert all(b["bucket_start"].startswith(d_prev.isoformat()) for b in body["bars"])
+    assert [b["bar_count"] for b in body["bars"]] == [4]
+    # 12-30 同样声明 bar_start 时，12-30 的 09:30..09:34 还原为 09:31..09:35 有效，
+    # 选中日 proven 语义为 start_labeled。
+    (tmp_path / "start" / "data" / "kline_minute" / f"date={d_prev.isoformat()}" / "minute-convention.json").write_text(
+        json.dumps({"bar_convention": "bar_start", "convention_source": "declared", "auction_explicit": False}),
+        encoding="utf-8",
+    )
+    resp_start = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": "2026-12-31T09:31:00+08:00", "period": "5m"},
+    )
+    assert resp_start.status_code == 200
+    body_start = resp_start.json()
+    assert body_start["timestamp_semantics"] == "start_labeled"
+    assert all(b["bucket_start"].startswith(d_prev.isoformat()) for b in body_start["bars"])
+    assert [b["bar_count"] for b in body_start["bars"]] == [5]
+
+    # (b) end_labeled：12-30 有效 + 12-31 仅集合竞价 09:30
+    end_rows = [*_full_day_end_labeled(day=d_prev)[:5], _bar(9, 30, day=d_new)]
+    client2, _ = _client(
+        tmp_path / "end",
+        rows=end_rows,
+        convention_by_day={d_prev.isoformat(): True, d_new.isoformat(): True},
+    )
+    resp2 = client2.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": "2026-12-31T10:00:00+08:00", "period": "5m"},
+    )
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["timestamp_semantics"] == "end_labeled"
+    assert all(b["bucket_start"].startswith(d_prev.isoformat()) for b in body2["bars"])
+    assert [b["bar_count"] for b in body2["bars"]] == [5]
+
+    # (c) 1 根有效行 + 1 行 datetime="NOT-A-TIMESTAMP" → 200 OK, dropped_invalid_rows==1
+    client3, _ = _client(tmp_path / "bad", rows=[_bar(9, 31), {**_bar(9, 32), "datetime": "NOT-A-TIMESTAMP"}])
+    resp3 = client3.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"as_of": AS_OF_CLOSE, "period": "5m"},
+    )
+    assert resp3.status_code == 200
+    assert resp3.json()["dropped_invalid_rows"] == 1
+    assert len(resp3.json()["bars"]) == 1
+
+
+def test_grok_r1_reverse_mutations_green_red_restored(tmp_path):
+    """Grok R1 三项核心修复反向变异：双哈希 / 分钟精度 / 不可解析行计数。"""
+    rows = _full_day_end_labeled()[:13]
+
+    def expect_green():
+        r5 = _call(rows, period="5m")
+        assert _hex64(r5["source_snapshot_hash"]) and _hex64(r5["bar_data_hash"])
+        assert r5["source_snapshot_hash"] == _call(rows, period="15m")["source_snapshot_hash"]
+        assert _call(rows, period="5m", exclude_provisional=True)["source_snapshot_hash"] == r5["source_snapshot_hash"]
+        assert _call([{**_bar(11, 30), "datetime": datetime(2026, 11, 10, 11, 30, 30, tzinfo=CN_TZ)}], period="5m")["dropped_invalid_rows"] == 1
+        client, _ = _client(tmp_path / "mut", rows=[_bar(9, 31), {**_bar(9, 32), "datetime": "NOT-A-TIMESTAMP"}])
+        assert client.get(f"/api/kline/{SYMBOL}/intraday-rollup", params={"as_of": AS_OF_CLOSE}).json()["dropped_invalid_rows"] == 1
+
+    expect_green()
+
+    # 1. source_snapshot_hash 退回 None → 非空 64-hex 断言变红
+    orig = ir.rollup_intraday_minute_bars
+    try:
+        def null_snapshot(*args, **kwargs):
+            out = orig(*args, **kwargs)
+            out["source_snapshot_hash"] = None
+            return out
+
+        ir.rollup_intraday_minute_bars = null_snapshot
+        with pytest.raises(AssertionError):
+            assert _hex64(_call(rows, period="5m")["source_snapshot_hash"])
+    finally:
+        ir.rollup_intraday_minute_bars = orig
+    expect_green()
+
+    # 2. 放宽分钟精度校验 → 11:30:30 被接受并进入桶
+    orig_bounds = ir._bucket_bounds
+    try:
+        def loose_bounds(close_time, *, semantics, step):
+            return orig_bounds(close_time.replace(second=0, microsecond=0), semantics=semantics, step=step)
+
+        ir._bucket_bounds = loose_bounds
+        with pytest.raises(AssertionError):
+            assert ir._bucket_bounds(datetime(2026, 11, 10, 11, 30, 30, tzinfo=CN_TZ), semantics="end_labeled", step=1) is None
+    finally:
+        ir._bucket_bounds = orig_bounds
+    expect_green()
+
+    # 3. API 静默丢弃不可解析行 → dropped_invalid_rows 变成 0
+    orig_parse = ir._as_cn_datetime
+    try:
+        ir._as_cn_datetime = lambda v: orig_parse("2026-11-10T09:32:00+08:00" if v == "NOT-A-TIMESTAMP" else v)
+        client, _ = _client(tmp_path / "mut2", rows=[_bar(9, 31), {**_bar(9, 32), "datetime": "NOT-A-TIMESTAMP"}])
+        with pytest.raises(AssertionError):
+            assert client.get(f"/api/kline/{SYMBOL}/intraday-rollup", params={"as_of": AS_OF_CLOSE}).json()["dropped_invalid_rows"] == 1
+    finally:
+        ir._as_cn_datetime = orig_parse
     expect_green()
