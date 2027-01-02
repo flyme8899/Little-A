@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, Suspense, type ComponentType, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Suspense, type ComponentType, type ReactNode } from 'react'
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
@@ -42,7 +42,6 @@ import {
   PanelLeftOpen,
   Download,
   CircleHelp,
-  Search,
 } from 'lucide-react'
 import {
   IconDashboard,
@@ -75,7 +74,7 @@ import { migrateNavHidden, migrateNavOrder } from '@/lib/navOrder'
 import { cn } from '@/lib/cn'
 import { UiV9LocalStoreContext, useEtfCenterFlag, useUiV9WorkspaceNavFlag, type KVStoreLike } from '@/lib/uiV9Flags'
 import { useUx1bThemeFlag } from '@/lib/ux1bThemeFlag'
-import { deriveFreshnessStatus } from '@/lib/marketStateEnvelope'
+import { useUx1cChartWorkspaceFlag } from '@/lib/ux1cChartWorkspaceFlag'
 import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
 import { useUxDerivedSubFlagEnabled, useUxMasterPreviewFlag } from '@/lib/uxMasterPreviewFlag'
 import { buildUxSceneNavTree } from '@/lib/uxSceneNavTree'
@@ -85,12 +84,16 @@ import { UxSceneNavTree } from '@/components/layout/UxSceneNavTree'
 import { UxMobileBottomNav } from '@/components/layout/UxMobileBottomNav'
 import { UxCommandPaletteHost } from '@/components/layout/UxCommandPalette'
 import { OverlayRootProvider, useOverlayRoot } from '@/components/ux/OverlayRootProvider'
-import { LaTopStatusBar } from '@/components/ux/LaTopStatusBar'
 import { useUxDecisionDrawerFlag } from '@/lib/uxDecisionDrawerFlag'
 import { useUx3CockpitFlag } from '@/lib/ux3CockpitFlag'
 import { Ux3DecisionDrawerProvider } from '@/components/ux/ux3/Ux3DecisionDrawerProvider'
+import { Ux4CanonicalProvider } from '@/lib/ux4CanonicalContext'
+import { UxRightInspectorRail } from '@/components/layout/UxRightInspectorRail'
+import { Ux4CanonicalSync, Ux4ShellTopBar } from '@/components/layout/ux4ShellSync'
+import { resolveUx4WorkspaceTitle, useUx4ViewportWidth } from '@/components/layout/ux4ShellCanonical'
 import '@/styles/laDesignTokens.css'
 import './layout/ux0Preview.css'
+import './layout/ux4Shell.css'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
@@ -481,12 +484,15 @@ export function Layout() {
   const uiV9LocalStore = useMemo(() => ({
     getItem: (k: string) => window.localStorage.getItem(k),
     setItem: (k: string, v: string) => window.localStorage.setItem(k, v),
+    removeItem: (k: string) => window.localStorage.removeItem(k),
   }), [])
   const { enabled: uiV9Enabled, exitToClassic: exitV9ToClassic } = useUiV9WorkspaceNavFlag(uiV9LocalStore)
   const { enabled: masterUxEnabled, disableUxPreview: disableMasterUx } = useUxMasterPreviewFlag(uiV9LocalStore)
   const ux1bTheme = useUx1bThemeFlag(uiV9LocalStore)
   const uxDecisionDrawerFlag = useUxDecisionDrawerFlag(uiV9LocalStore)
   const ux3CockpitFlag = useUx3CockpitFlag(uiV9LocalStore)
+  const ux1cChartWorkspaceFlag = useUx1cChartWorkspaceFlag(uiV9LocalStore)
+  const previewShellOn = masterUxEnabled || ux1bTheme.enabled
   const s1DerivedEnabled = useUxDerivedSubFlagEnabled('s1Nav', uiV9Enabled, uiV9LocalStore)
   const etfNavFlag = useEtfCenterFlag(uiV9LocalStore)
   const etfDerivedEnabled = useUxDerivedSubFlagEnabled('etfCenter', etfNavFlag.enabled, uiV9LocalStore)
@@ -498,7 +504,18 @@ export function Layout() {
     [etfDerivedEnabled, newsDerivedEnabled],
   )
   const [commandOpen, setCommandOpen] = useState(false)
-  useEffect(() => { if (!masterUxEnabled) setCommandOpen(false) }, [masterUxEnabled])
+  const [previewControlOpen, setPreviewControlOpen] = useState(false)
+  const [inspectorManualOpen, setInspectorManualOpen] = useState<boolean | null>(null)
+  const viewportWidth = useUx4ViewportWidth()
+  const isWideInspectorViewport = isDesktop && viewportWidth >= 1280
+  const inspectorOpen = previewShellOn && isWideInspectorViewport && (inspectorManualOpen ?? true)
+  const handleToggleInspector = useCallback(() => setInspectorManualOpen(!inspectorOpen), [inspectorOpen])
+  useEffect(() => {
+    if (!previewShellOn) {
+      setCommandOpen(false)
+      setPreviewControlOpen(false)
+    }
+  }, [previewShellOn])
   const exitMasterPreview = () => {
     setCommandOpen(false)
     disableMasterUx()
@@ -597,14 +614,34 @@ export function Layout() {
   const streamDataStatus = useQuoteStreamDataStatus()
   const ux1bActive = ux1bTheme.enabled
   const ux1bMode = ux1bTheme.mode
-  const ux1bDataStatus = deriveFreshnessStatus({
-    as_of: null,
-    hasValidData: false,
-    reconnecting: streamStatus === 'reconnecting',
-    backfilling: false,
-    stale: false,
-    stale_after: null,
-  })
+  // UX-4 light 预览期间临时移除 html.dark（使既有 dark:* 工具类按浅色变体高对比渲染），退出/切回 dark/卸载精确还原；不改 tf-theme。
+  const uxLightThemeActive = ux1bActive && ux1bMode === 'light'
+  useEffect(() => {
+    if (!uxLightThemeActive) return
+    const rootEl = document.documentElement
+    const hadDarkClass = rootEl.classList.contains('dark')
+    rootEl.classList.remove('dark')
+    return () => {
+      rootEl.classList.toggle('dark', hadDarkClass)
+    }
+  }, [uxLightThemeActive])
+  const activeUxModuleCount = [
+    masterUxEnabled,
+    ux1bTheme.enabled,
+    ux1cChartWorkspaceFlag.enabled,
+    uxDecisionDrawerFlag.enabled,
+    ux3CockpitFlag.enabled,
+  ].filter(Boolean).length
+  const workspaceTitle = useMemo(() => resolveUx4WorkspaceTitle(location.pathname, nav), [location.pathname])
+  const shellGridTemplateColumns = (() => {
+    if (!isDesktop || overlayPreview) return 'minmax(0, 1fr)'
+    const leftCol = navState === 'expanded'
+      ? (previewShellOn ? '204px' : '14rem')
+      : navState === 'rail'
+        ? (previewShellOn ? '56px' : '3.5rem')
+        : '0px'
+    return inspectorOpen ? `${leftCol} minmax(0, 1fr) 256px` : `${leftCol} minmax(0, 1fr)`
+  })()
 
   const toggleQuote = useToggleRealtimeQuotes()
   const isRunning = quoteStatus?.running ?? false
@@ -754,12 +791,20 @@ export function Layout() {
   return (
     <UiV9LocalStoreContext.Provider value={uiV9LocalStore}>
     <EvidenceFlagStoreContext.Provider value={uiV9LocalStore}>
+    <Ux4CanonicalProvider>
+    <Ux4CanonicalSync
+      enabled={previewShellOn}
+      commandOpen={commandOpen}
+      previewControlOpen={previewControlOpen}
+      drawerOpen={drawerOpen}
+    />
     <OverlayRootProvider theme={ux1bMode} enabled={ux1bActive}>
     <div
-      className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope')}
+      className={cn('h-full grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth', ux1bActive && 'la-ux-scope', previewShellOn && 'la-ux4-shell')}
       data-la-theme={ux1bActive ? ux1bMode : undefined}
       data-la-shell={ux1bActive ? 'true' : undefined}
-      style={{ gridTemplateColumns: isDesktop && !overlayPreview ? (navState === 'expanded' ? '14rem 1fr' : navState === 'rail' ? '3.5rem 1fr' : '0 1fr') : '1fr' }}
+      data-ux4-shell={previewShellOn ? 'true' : undefined}
+      style={{ gridTemplateColumns: shellGridTemplateColumns }}
     >
       {/* 移动端抽屉遮罩 */}
       {!isDesktop && drawerOpen && (
@@ -810,6 +855,7 @@ export function Layout() {
                 drawerOpen ? 'translate-x-0' : '-translate-x-full',
               ),
           overlayPreview && 'fixed inset-y-0 left-0 z-50 w-56 shadow-2xl border-r border-border',
+          previewShellOn && 'la-ux4-rail',
         )}
       >
         <div className={cn('border-b border-border shrink-0', railMode ? 'px-2 pt-3 pb-2' : 'px-4 pt-4 pb-3')}>
@@ -1128,6 +1174,22 @@ export function Layout() {
         </div>
         )}
 
+        {previewShellOn && (
+          <div
+            data-testid="ux4-research-anchor"
+            className={cn('ux4-research-anchor', railMode && 'ux4-research-anchor--rail')}
+            title="只读研究上下文：当前 UX 开启模块数与基线标识"
+          >
+            {railMode ? (
+              <span className="la-num">{activeUxModuleCount}/5</span>
+            ) : (
+              <>
+                <div>研究上下文 · UX {activeUxModuleCount}/5 开启</div>
+                <div className="ux4-anchor-base">基线 UX-4 · v1.1-merged</div>
+              </>
+            )}
+          </div>
+        )}
         <div className={cn('border-t border-border py-3 shrink-0', railMode ? 'px-2 flex flex-col items-center gap-1' : 'px-2')}>
           <NavLink
             to="/help"
@@ -1227,49 +1289,22 @@ export function Layout() {
         className={cn('h-full overflow-auto scrollbar-gutter-stable', (uiV9Enabled || showUxSceneTree) && 'pb-[calc(4rem+env(safe-area-inset-bottom,0px))] md:pb-0')}
         style={ux1bActive ? { scrollPaddingBlockStart: 'var(--la-topbar-min-height)' } : undefined}
       >
-        {ux1bActive && (
-          <div className="la-top-status-bar" style={{ position: 'sticky', top: 0, zIndex: 30 }}>
-            <LaTopStatusBar
-              theme={ux1bMode}
-              onToggleTheme={ux1bTheme.setMode}
-              onOpenCommandPalette={() => setCommandOpen(true)}
-              onDisableThemePreview={ux1bTheme.disableTheme}
-              sourceAsOf={null}
-              dataStatus={ux1bDataStatus}
-              stale={false}
-            />
-          </div>
-        )}
-        {masterUxEnabled && (
+        {previewShellOn && (
           <div
-            data-testid="ux-preview-topbar"
-            className="ux0-safe-top sticky top-0 z-30 flex min-h-[52px] flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/95 px-3 pl-14 backdrop-blur md:px-4"
+            data-testid={masterUxEnabled ? 'ux-preview-topbar' : 'la-ux4-topbar'}
+            className="la-ux4-topbar ux0-safe-top sticky top-0 z-30"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="shrink-0 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-1 text-sm font-medium text-accent">体验预览中</span>
-              <span className="hidden truncate text-sm text-muted lg:inline">五大场景工作区 · 6 项就绪能力只读串联</span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => { setDrawerOpen(false); setCommandOpen(true) }}
-                aria-label="打开命令面板（Ctrl 或 ⌘ + K）"
-                title="命令面板（Ctrl / ⌘ + K）"
-                className="ux0-hover-accent flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-btn border border-border bg-base/60 px-3 text-sm text-secondary"
-              >
-                <Search className="h-4 w-4 shrink-0" aria-hidden />
-                <span className="hidden sm:inline">搜索与直达</span>
-                <kbd className="hidden rounded border border-border px-1.5 py-0.5 font-mono text-sm leading-none text-muted sm:inline">⌘K</kbd>
-              </button>
-              <button
-                type="button"
-                onClick={exitMasterPreview}
-                aria-label="体验预览中，切回经典"
-                className="ux0-hover-accent flex min-h-[44px] items-center rounded-btn border border-accent/40 px-3 text-sm font-medium text-accent"
-              >
-                切回经典
-              </button>
-            </div>
+            <Ux4ShellTopBar
+              localStore={uiV9LocalStore}
+              themeMode={ux1bMode}
+              themeEnabled={ux1bTheme.enabled}
+              masterUxEnabled={masterUxEnabled}
+              workspaceTitle={workspaceTitle}
+              inspectorOpen={inspectorOpen}
+              onToggleInspector={isWideInspectorViewport ? handleToggleInspector : undefined}
+              onOpenCommandPalette={() => { setDrawerOpen(false); setCommandOpen(true) }}
+              onPreviewControlOpenChange={setPreviewControlOpen}
+            />
           </div>
         )}
         {streamStatus === 'reconnecting' && (
@@ -1311,6 +1346,9 @@ export function Layout() {
           </Suspense>
         </Ux3DecisionDrawerProvider>
       </motion.main>
+      {inspectorOpen && (
+        <UxRightInspectorRail dataLaTheme={ux1bActive ? ux1bMode : null} />
+      )}
       <ToastContainer />
       <AlertToastContainer />
       {showUxSceneTree
@@ -1318,7 +1356,7 @@ export function Layout() {
         : uiV9Enabled
           ? <V9MobileBottomNav onExitToClassic={exitV9ToClassic} onBeforeOpenMore={() => setDrawerOpen(false)} />
           : null}
-      {masterUxEnabled && (
+      {previewShellOn && (
         <CommandPaletteOverlayBridge
           open={commandOpen}
           onOpenChange={setCommandOpen}
@@ -1352,6 +1390,7 @@ export function Layout() {
       )}
     </div>
     </OverlayRootProvider>
+    </Ux4CanonicalProvider>
     </EvidenceFlagStoreContext.Provider>
     </UiV9LocalStoreContext.Provider>
   )

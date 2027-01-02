@@ -1,0 +1,325 @@
+/**
+ * PR-UX4-5 Layout v1.1-merged 三栏新壳样式（仅 .la-ux4-shell / .la-ux4-popover 作用域生效，默认 OFF 零命中）。
+ * 令牌全部带经典 HSL 回退：ux1bTheme ON 时走 laDesignTokens，ux1bTheme OFF + master ON 时回落经典变量。
+ */
+
+.la-ux4-shell {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.la-ux4-shell .la-ux4-topbar {
+  height: 44px;
+  min-height: 44px;
+  max-height: 44px;
+  background-color: var(--la-bg-surface, hsl(var(--surface)));
+  color: var(--la-text-primary, hsl(var(--fg-primary)));
+  border-bottom: 1px solid var(--la-border-subtle, hsl(var(--border) / 0.6));
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.04);
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__inner {
+  height: 44px;
+  min-height: 44px;
+  max-height: 44px;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  overflow: hidden;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__group {
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__group:first-of-type {
+  flex-shrink: 1;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__title {
+  font-size: 13px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__workspace {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--la-text-primary, hsl(var(--fg-primary)));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 12rem;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__meta {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-pill {
+  font-size: 11px;
+  line-height: 1.3;
+  padding: 1px 6px;
+}
+
+.la-ux4-shell .la-ux4-topbar .la-top-status-bar__button {
+  min-height: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 浅色预览根作用域内：既有 dark:text-amber-400 告警提示在移除 html.dark 后回落 amber-600（实测白底仅 ~2.94:1），
+ * 进一步映射到设计系统官方浅色告警文本令牌 --la-risk-warn-text（#925403，白底 ~7:1），消除旧暗色类残留低对比。
+ * 仅在 [data-la-theme="light"] 下命中，经典 OFF / 深色预览零影响；涨跌/风险高危语义色不受影响。 */
+.la-ux4-shell[data-la-theme="light"] .dark\:text-amber-400 {
+  color: var(--la-risk-warn-text, #925403);
+}
+
+/* 左侧研究导航新视觉：令牌表面/边框与激活指示条 */
+.la-ux4-shell .la-ux4-rail {
+  background-color: var(--la-bg-surface, hsl(var(--surface)));
+  border-color: var(--la-border-subtle, hsl(var(--border) / 0.6));
+}
+
+.la-ux4-shell .la-ux4-rail nav a[aria-current="page"] {
+  box-shadow: inset 2.5px 0 0 var(--la-accent-text, hsl(var(--accent)));
+}
+
+.la-ux4-shell .ux4-research-anchor {
+  margin: 0 8px 6px;
+  padding: 6px 8px;
+  border: 1px dashed var(--la-border-subtle, hsl(var(--border) / 0.6));
+  border-radius: 6px;
+  background-color: var(--la-bg-inset, hsl(var(--base) / 0.5));
+  color: var(--la-text-secondary, hsl(var(--fg-secondary)));
+  font-size: 10px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.la-ux4-shell .ux4-research-anchor--rail {
+  margin: 0 4px 6px;
+  padding: 4px 2px;
+  text-align: center;
+}
+
+/* 右侧 256px 常驻血缘检查器 */
+.ux4-right-inspector {
+  width: 256px;
+  background-color: var(--la-bg-surface, hsl(var(--surface)));
+  border-color: var(--la-border-subtle, hsl(var(--border) / 0.6));
+  color: var(--la-text-primary, hsl(var(--fg-primary)));
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ux4-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.ux4-inspector-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--la-border-subtle, hsl(var(--border)));
+  color: var(--la-text-secondary, hsl(var(--fg-secondary)));
+}
+
+.ux4-inspector-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ux4-inspector-subtitle {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--la-text-primary, hsl(var(--fg-primary)));
+}
+
+.ux4-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+  padding: 2px 0;
+  border-bottom: 1px dashed var(--la-border-subtle, hsl(var(--border) / 0.6));
+}
+
+.ux4-kv:last-of-type {
+  border-bottom: 0;
+}
+
+.ux4-kv > span {
+  color: var(--la-text-secondary, hsl(var(--fg-secondary)));
+  flex-shrink: 0;
+}
+
+.ux4-kv > code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--la-text-primary, hsl(var(--fg-primary)));
+  overflow-wrap: anywhere;
+  text-align: right;
+  min-width: 0;
+}
+
+.ux4-inspector-foot {
+  margin: 2px 0 0;
+  font-size: 10px;
+  color: var(--la-text-muted, hsl(var(--fg-muted)));
+}
+
+/* 体验控制台弹层（Portal 宿主可为 #la-overlay-root 或 body） */
+.la-ux4-popover {
+  background-color: var(--la-bg-surface, #ffffff);
+  border-color: var(--la-border-strong, #cbd5e1);
+  color: var(--la-text-primary, #0f172a);
+  box-shadow: 0 18px 40px rgba(2, 6, 23, 0.35);
+}
+
+.la-ux4-popover .ux4-popover-muted {
+  color: var(--la-text-secondary, #475569);
+}
+
+.la-ux4-popover .ux4-popover-divider {
+  border-color: var(--la-border-subtle, rgba(148, 163, 184, 0.35));
+}
+
+.la-ux4-popover .ux4-popover-row {
+  min-height: 30px;
+}
+
+.la-ux4-popover .la-ux4-switch {
+  min-width: 52px;
+  border-color: var(--la-border-strong, #94a3b8);
+  background-color: var(--la-bg-inset, #f1f5f9);
+  color: var(--la-text-secondary, #334155);
+  cursor: pointer;
+}
+
+.la-ux4-popover .la-ux4-switch--on {
+  border-color: var(--la-accent-bg, #1d4ed8);
+  background-color: var(--la-accent-bg, #1d4ed8);
+  color: #ffffff;
+}
+
+.la-ux4-popover .la-ux4-mode-btn {
+  border-color: var(--la-border-subtle, #cbd5e1);
+  background-color: var(--la-bg-inset, #f1f5f9);
+  color: var(--la-text-primary, #0f172a);
+  cursor: pointer;
+}
+
+.la-ux4-popover .la-ux4-mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.la-ux4-popover .la-ux4-mode-btn--active {
+  border-color: var(--la-accent-text, #1d4ed8);
+  color: var(--la-accent-text, #1d4ed8);
+  font-weight: 600;
+}
+
+.la-ux4-popover .la-ux4-primary-btn {
+  border: 1px solid var(--la-accent-bg, #1d4ed8);
+  background-color: var(--la-accent-bg, #1d4ed8);
+  color: var(--la-accent-btn-text, #ffffff);
+  cursor: pointer;
+}
+
+.la-ux4-popover .la-ux4-danger-btn {
+  border-color: var(--la-border-strong, #94a3b8);
+  background-color: transparent;
+  color: var(--la-text-primary, #0f172a);
+  cursor: pointer;
+}
+
+.la-ux4-popover button:focus-visible,
+.la-ux4-shell .la-ux4-topbar button:focus-visible {
+  outline: 2px solid var(--la-focus-ring, #3b82f6) !important;
+  outline-offset: 2px !important;
+}
+
+@media (max-width: 1024px) {
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__date,
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__scope-pill {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  /* 汉堡按钮在 !isDesktop（< 768px，Layout.tsx 第 818 行）时固定于 left:12px top:12px，宽约 34px（right ≈ 46px）：
+     顶栏内容左内边距 52px 保证品牌文字 left >= 52px > 汉堡 right，0 像素遮挡且不引入横向溢出。 */
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__inner {
+    padding-left: 52px;
+  }
+
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__btn-label {
+    display: none;
+  }
+
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__exit-btn,
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__master-exit {
+    display: none;
+  }
+
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__button {
+    padding: 0 6px;
+  }
+
+  .la-ux4-shell .la-ux4-topbar .la-top-status-bar__workspace {
+    max-width: 5.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .la-ux4-shell,
+  .la-ux4-shell *,
+  .la-ux4-popover,
+  .la-ux4-popover * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    transition-delay: 0ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .la-ux4-shell .la-ux4-topbar,
+  .la-ux4-shell .la-ux4-rail,
+  .ux4-right-inspector,
+  .la-ux4-popover,
+  .la-ux4-popover button {
+    border-color: CanvasText !important;
+    background-color: Canvas !important;
+    color: CanvasText !important;
+    forced-color-adjust: auto;
+  }
+
+  .la-ux4-popover .la-ux4-switch--on,
+  .la-ux4-popover .la-ux4-primary-btn {
+    background-color: Highlight !important;
+    color: HighlightText !important;
+    border-color: Highlight !important;
+  }
+}
