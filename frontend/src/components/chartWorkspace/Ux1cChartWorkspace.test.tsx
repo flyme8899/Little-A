@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, createElement, Profiler } from 'react'
+import './ux6EchartsTestSetup'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
@@ -15,6 +16,24 @@ import { LaCrosshairBar, ux1cCompactMinuteTime, ux1cCompactStamp, ux1cCompactVol
 vi.mock('@/lib/api/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api/core')>()
   return { ...actual, request: (url: string, init?: RequestInit) => requestMock(url, init) }
+})
+
+// jsdom 无真实 Canvas 2D 上下文：以最小兼容 mock 替代 echarts.init，保留 EChartsCandlestick 生命周期
+const echartsChartMock = vi.hoisted(() => ({
+  setOption: vi.fn(),
+  on: vi.fn(),
+  off: vi.fn(),
+  dispatchAction: vi.fn(),
+  resize: vi.fn(),
+  dispose: vi.fn(),
+  getZr: vi.fn(() => ({ off: vi.fn(), on: vi.fn() })),
+  getOption: vi.fn(() => ({})),
+  containPixel: vi.fn(() => false),
+  convertFromPixel: vi.fn(() => []),
+}))
+vi.mock('echarts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('echarts')>()
+  return { ...actual, init: vi.fn(() => echartsChartMock) }
 })
 
 const requestMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>()
@@ -115,6 +134,12 @@ async function renderWorkspace(props: Partial<Parameters<typeof Ux1cChartWorkspa
   })
 }
 
+function chartAttr(root: HTMLElement, attr: string): string | null {
+  const node = root.querySelector('[data-testid="ux1c-candle-chart"]')
+  if (!node) throw new Error('missing chart host')
+  return node.getAttribute(attr)
+}
+
 function q(id: string): Element {
   const el = host.querySelector(`[data-testid="${id}"]`)
   if (!el) throw new Error(`missing testid ${id}`)
@@ -150,6 +175,7 @@ function cleanupBar(): void {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', globalThis.ResizeObserver)
   requestMock.mockReset()
   dailyHandler = minuteHandler = rollupHandler = otherHandler = null
   wireDefaults()
@@ -224,13 +250,13 @@ describe('模块 A：快切 10 票 + 重复 symbol 串票反例', () => {
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     const alerts = q('ux1c-layer-alerts').textContent ?? ''
     expect(alerts).toContain('暂无预警')
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('0')
 
     // 当前行（第 10 票）响应正常生效
     deferreds[9]!.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     expect(q('ux1c-layer-alerts').textContent).toContain('正常')
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
     // 重复 symbol：列表内 600000.SH 出现 3 次但唯一行上下文定位（row-index 键）
     expect(rows.filter(r => r.textContent === '600000.SH').length).toBe(3)
   })
@@ -301,7 +327,7 @@ describe('模块 B：静态 allowlist 与禁跨周期静默降级', () => {
     // 全程 0 新增 HTTP（5m/15m/60m 未发任何请求，也未静默聚合成任何周期）
     expect(requestMock.mock.calls.length).toBe(callsBefore)
     // 主图无蜡烛渲染（0 伪造数据）
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(0)
+    expect(chartAttr(host, 'data-bar-count')).toBe('0')
   })
 
   it('已支持周期 403 → forbidden 中文错态，绝不回退日K或 1m 伪聚合', async () => {
@@ -444,11 +470,10 @@ describe('模块 C：三类叠加层独立 fail-closed 与 B-02 门禁', () => {
     expect(q('ux1c-layer-alerts').textContent).toContain('不可用')
     expect(q('ux1c-layer-plans').textContent).toContain('正常')
     // 主图仍然渲染（5 根日K蜡烛）
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(5)
-    // 计划位线渲染（archived 已排除）
-    const overlayLines = [...host.querySelectorAll('[data-testid="ux1c-overlay-line"]')]
-    expect(overlayLines.length).toBe(1)
-    expect(overlayLines[0]!.getAttribute('aria-label')).toContain('观察计划位 p1')
+    expect(chartAttr(host, 'data-bar-count')).toBe('5')
+    // 计划位线渲染（archived 已排除），中文标签经 host aria-description 暴露
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
+    expect(chartAttr(host, 'aria-description')).toContain('观察计划位 p1')
   })
 
   it('事件证据锚点：缺 source_snapshot_hash 诚实标不可用；跨日 stale 提示；不猜坐标', async () => {
@@ -469,9 +494,9 @@ describe('模块 C：三类叠加层独立 fail-closed 与 B-02 门禁', () => {
     expect(q('ux1c-event-anchor-notice')?.textContent).toContain('诚实标记不可用')
     expect(q('ux1c-event-anchor-notice')?.textContent).toContain('跨日过期')
     // 仅合法且未跨日的锚点落坐标（第 1 条 as_of=2026-12-25 无视图 as_of → 当日模式可用）
-    const markers = [...host.querySelectorAll('[data-testid="ux1c-event-marker"]')]
-    expect(markers.length).toBe(1)
-    expect(markers[0]!.getAttribute('aria-label')).toContain('2026-12-25')
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('1')
+    expect(chartAttr(host, 'aria-description')).toContain('事件锚点 2026-12-25')
+    expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
   })
 })
 
@@ -488,7 +513,7 @@ describe('模块 D：28px 信息条 / 双哈希 / 中文文案', () => {
     const bar = q('ux1c-crosshair-bar') as HTMLElement
     expect(bar.style.height).toBe('28px')
     expect(bar.style.fontVariantNumeric).toBe('tabular-nums')
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(5)
+    expect(chartAttr(host, 'data-bar-count')).toBe('5')
     expect(q('ux1c-dual-hash').textContent).toContain('快照哈希 null')
     expect(q('ux1c-dual-hash').textContent).toContain(`柱哈希 ${BAR_HASH_64}`)
     const text = host.textContent ?? ''
@@ -510,9 +535,9 @@ describe('模块 D：28px 信息条 / 双哈希 / 中文文案', () => {
     expect((q('ux1c-crosshair-bar').textContent ?? '').startsWith('选中')).toBe(true)
     fire('pointermove', 100)
     expect((q('ux1c-crosshair-bar').textContent ?? '').startsWith('选中')).toBe(true)
-    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).not.toBeNull()
+    expect(chartAttr(host, 'data-crosshair-active')).toBe('true')
     fire('pointercancel', 100)
-    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).toBeNull()
+    expect(chartAttr(host, 'data-crosshair-active')).toBe('false')
     expect((q('ux1c-crosshair-bar').textContent ?? '').startsWith('最新')).toBe(true)
   })
 })
@@ -545,9 +570,9 @@ describe('R1 追加防线', () => {
       },
     })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-    const labels = [...host.querySelectorAll('[data-testid="ux1c-overlay-line"]')].map(l => l.getAttribute('aria-label'))
-    expect(labels.some(t => t?.includes('p-live'))).toBe(true)
-    expect(labels.some(t => t?.includes('p-stale（跨日过期）'))).toBe(true)
+    const labels = (chartAttr(host, 'aria-description') ?? '').split('；').filter(t => t.includes('预警线') || t.includes('观察计划位'))
+    expect(labels.some(t => t.includes('p-live'))).toBe(true)
+    expect(labels.some(t => t.includes('p-stale（跨日过期）'))).toBe(true)
     expect(q('ux1c-layer-plans').textContent).toContain('过期')
     expect(q('ux1c-layer-plans').textContent).toContain('其他交易日')
   })
@@ -569,9 +594,9 @@ describe('R1 追加防线', () => {
     expect(barText()).toBe(lockedTime)
     fire('pointerup', 900)
     expect(barText()).toBe(lockedTime)
-    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).not.toBeNull()
+    expect(chartAttr(host, 'data-crosshair-active')).toBe('true')
     fire('pointercancel', 900)
-    expect(host.querySelector('[data-testid="ux1c-crosshair-line"]')).toBeNull()
+    expect(chartAttr(host, 'data-crosshair-active')).toBe('false')
     expect(barText().startsWith('最新')).toBe(true)
   })
 
@@ -611,7 +636,7 @@ describe('R1 追加防线', () => {
       },
     })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(0)
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('0')
     expect(q('ux1c-event-anchor-notice').textContent).toContain('诚实标记不可用')
   })
 })
@@ -629,7 +654,7 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     const lastDaily = requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily?')).at(-1)![0] as string
     expect(lastDaily).toContain('end_date=2026-12-25')
     // 绝不渲染 date > asOf 的未来蜡烛：仅 2026-12-25 一根
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(chartAttr(host, 'data-bar-count')).toBe('1')
     expect(q('ux1c-future-rows-note').textContent).toContain('未来K线行')
   })
 
@@ -638,7 +663,7 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     expect(requestMock.mock.calls.filter(([url]) => String(url).includes('/api/kline/daily')).length).toBe(0)
     expect(q('ux1c-unavailable-note').textContent).toContain('本地拦截')
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(0)
+    expect(chartAttr(host, 'data-bar-count')).toBe('0')
   })
 
   it('P2-2 周/月真实 first_bar_time/last_bar_time：信息条展示真实区间非「—」，区间内锚点画出', async () => {
@@ -655,12 +680,12 @@ describe('R2（Grok R1 15 项）追加防线', () => {
       },
     })
     pressKey('6')
-    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 2)
+    await waitFor(() => Number(chartAttr(host, 'data-bar-count')) >= 2)
     const barText = q('ux1c-crosshair-bar').textContent ?? ''
     expect(barText).toContain('~')
     expect(barText).not.toContain('时间 —')
     // 区间内锚点画出 1 个；区间外锚点拒绝绘制并提示
-    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('1')
     expect(q('ux1c-event-unmatched-note').textContent).toContain('未落在当前视图周期内')
   })
 
@@ -674,7 +699,7 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     })
     deferred.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
     // 外部替换 symbols：同一 act 内立即断言旧线 0 残留（新请求尚未返回）
     await act(async () => {
       root.render(
@@ -693,7 +718,7 @@ describe('R2（Grok R1 15 项）追加防线', () => {
         ),
       )
     })
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('0')
     expect(q('ux1c-layer-alerts').textContent).not.toContain('正常')
   })
 
@@ -711,7 +736,7 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     await renderWorkspace({ symbols: ['600000.SH'] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     // 仅 12-26（合法数字字符串）画出；null/NaN 两行被跳过，绝不画 0 价蜡烛
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(chartAttr(host, 'data-bar-count')).toBe('1')
     expect(q('ux1c-skipped-rows-note').textContent).toContain('已跳过 2 条')
     expect(q('ux1c-skipped-rows-note').textContent).toContain('缺失价格数据')
   })
@@ -729,12 +754,12 @@ describe('R2（Grok R1 15 项）追加防线', () => {
     })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     expect(alertCalls).toBe(1)
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
     const row0 = host.querySelector('[data-testid="ux1c-symbol-row"][data-row-index="0"]') as HTMLButtonElement
     await act(async () => { row0.click() })
     expect(document.activeElement).toBe(row0)
     expect(alertCalls).toBe(1)
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
   })
 
   it('P3-2 日K空数组：显示空数据集中文提示', async () => {
@@ -803,9 +828,9 @@ describe('R2（Grok R1 15 项）追加防线', () => {
       },
     })
     pressKey('1')
-    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 4)
+    await waitFor(() => Number(chartAttr(host, 'data-bar-count')) >= 4)
     // 仅 09:31 精确匹配绘制；09:35 不存在对应分钟 → 拒绝绘制（绝不把 09:35 画到 09:30）
-    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('1')
     expect(q('ux1c-event-unmatched-note').textContent).toContain('未落在当前视图周期内')
   })
 })
@@ -857,7 +882,7 @@ describe('R3（Grok R2 2 P2 + 4 P3）追加防线', () => {
     })
     deferredAlert.resolve({ lines: [{ price: 12.5, direction: 'down', label: '预警线 下穿 12.5' }] })
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(1)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('1')
     expect(q('ux1c-event-anchor-notice')).not.toBeNull()
     // 先隐藏叠加层（叠加层 effect 短路，不清状态），再外部换票：归属门控必须让旧状态在首帧即不可见
     pressKey('E')
@@ -882,7 +907,7 @@ describe('R3（Grok R2 2 P2 + 4 P3）追加防线', () => {
         ),
       )
     })
-    expect(host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length).toBe(0)
+    expect(chartAttr(host, 'data-overlay-line-count')).toBe('0')
     expect(host.querySelector('[data-testid="ux1c-event-anchor-notice"]')).toBeNull()
     expect(q('ux1c-layer-alerts').textContent).not.toContain('预警线 下穿')
     expect(q('ux1c-layer-alerts').textContent).not.toContain('正常')
@@ -999,11 +1024,11 @@ describe('R4（Grok R3 最后 3 项 P3）追加防线', () => {
       },
     })
     pressKey('1')
-    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-candle-body"]').length >= 1)
+    await waitFor(() => Number(chartAttr(host, 'data-bar-count')) >= 1)
     // 非法分钟行被跳过：仅合法行渲染蜡烛；合法锚点绘制在合法行上（1 个 marker）
-    expect(host.querySelectorAll('[data-testid="ux1c-candle-body"]').length).toBe(1)
+    expect(chartAttr(host, 'data-bar-count')).toBe('1')
     expect(q('ux1c-skipped-rows-note').textContent).toContain('已跳过 1 条')
-    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('1')
   })
 
   it('P3-3① 真正首帧（Profiler onRender 同步 commit 抓拍，被动 effect 前）5 维门控与中立态', async () => {
@@ -1020,11 +1045,11 @@ describe('R4（Grok R3 最后 3 项 P3）追加防线', () => {
     // 每次维度变更前置 null，仅抓取该次变更的第一个 commit（被动 effect 前的首帧）
     const captureFrame = () => {
       if (snapshot !== null) return
-      const lines = [...host.querySelectorAll('[data-testid="ux1c-overlay-line"]')]
+      const lines = (chartAttr(host, 'aria-description') ?? '').split('；').filter(t => t.includes('预警线') || t.includes('观察计划位'))
       snapshot = {
-        alert: lines.filter(l => (l.getAttribute('aria-label') ?? '').startsWith('预警线')).length,
-        plan: lines.filter(l => (l.getAttribute('aria-label') ?? '').startsWith('观察计划位')).length,
-        markers: host.querySelectorAll('[data-testid="ux1c-event-marker"]').length,
+        alert: lines.filter(l => l.includes('预警线')).length,
+        plan: lines.filter(l => l.includes('观察计划位')).length,
+        markers: Number(chartAttr(host, 'data-event-marker-count') ?? 0),
         notice: !!host.querySelector('[data-testid="ux1c-event-anchor-notice"]'),
         alertsBadge: host.querySelector('[data-testid="ux1c-layer-alerts"]')?.textContent ?? '',
         plansBadge: host.querySelector('[data-testid="ux1c-layer-plans"]')?.textContent ?? '',
@@ -1050,8 +1075,8 @@ describe('R4（Grok R3 最后 3 项 P3）追加防线', () => {
       })
     }
     await renderWith({ enabled: true, symbols: ['600000.SH', '600000.SH'], overlaySources: baseSources() })
-    await waitFor(() => host.querySelectorAll('[data-testid="ux1c-overlay-line"]').length === 2)
-    expect(host.querySelectorAll('[data-testid="ux1c-event-marker"]').length).toBe(1)
+    await waitFor(() => chartAttr(host, 'data-overlay-line-count') === '2')
+    expect(chartAttr(host, 'data-event-marker-count')).toBe('1')
 
     const expectGated = () => {
       expect(snapshot).not.toBeNull()

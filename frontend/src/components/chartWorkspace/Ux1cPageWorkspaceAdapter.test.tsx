@@ -10,6 +10,7 @@
  * - gateBlocked：两视图均不挂载、0 请求、URL 原样保留（绝不静默修复非法收敛参数）。
  */
 import { act, useCallback, useState, type ReactNode } from 'react'
+import './ux6EchartsTestSetup'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -215,6 +216,7 @@ function pressKey(key: string) {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', (globalThis as unknown as { __ux6ResizeObserverFallback: unknown }).__ux6ResizeObserverFallback ?? globalThis.ResizeObserver)
   net.calls.length = 0
   net.handler = null
   canonicalSeen = []

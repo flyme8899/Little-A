@@ -7,6 +7,7 @@
  * - `themeOptions` 透传（data-ux1c-chart-theme + 画布背景）。
  */
 import { act, type ComponentProps } from 'react'
+import './ux6EchartsTestSetup'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
@@ -86,6 +87,7 @@ function currentRow(): string | null {
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', (globalThis as unknown as { __ux6ResizeObserverFallback: unknown }).__ux6ResizeObserverFallback ?? globalThis.ResizeObserver)
   calls.urls.length = 0
   host = document.createElement('div')
   document.body.append(host)

@@ -5,6 +5,7 @@
  * 以便逐条断言真实 queryKey、真实请求 URL 与 0 发请求。
  */
 import { act } from 'react'
+import '@/components/chartWorkspace/ux6EchartsTestSetup'
 import type { ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
@@ -288,6 +289,7 @@ function searchOfHost(): string {
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', (globalThis as unknown as { __ux6ResizeObserverFallback: unknown }).__ux6ResizeObserverFallback ?? globalThis.ResizeObserver)
   ui.showT = false
   ui.lastStock = { symbol: '600000.SH', name: '标的甲' }
   ui.topSearchSymbol = '600519.SH'

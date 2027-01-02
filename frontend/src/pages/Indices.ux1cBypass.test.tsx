@@ -256,7 +256,7 @@ describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChart
 
     // 单实例互斥：仅 Ux1cChartWorkspace，经典指数图与经典 index-* 查询 0 挂载
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
-    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
     expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
     expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
     expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
@@ -293,7 +293,7 @@ describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChart
     await act(async () => { wsBtn.click() })
     await settle(4)
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
-    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
   })
 
   it('叠加 &chart_workspace=0 或 local 显式 0：?ux_preview=1 仍严格回退经典指数页、0 工作区挂载', async () => {
@@ -422,7 +422,7 @@ describe('(a) 默认 OFF 物理四零零回归：Indices.tsx', () => {
     expect(keys.some(key => key[0] === 'index-daily')).toBe(false)
     expect(keys.some(key => key[0] === 'index-minute')).toBe(false)
     expect(host.querySelector('[data-testid="ux1c-chart-workspace"]')).not.toBeNull()
-    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
     expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
   })
 
