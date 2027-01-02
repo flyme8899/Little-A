@@ -5,10 +5,16 @@
  *   0 DOM、0 存储写入、0 网络请求；提交函数引用稳定，不会引起父级 `<Outlet>` 重挂载。
  * - `Ux4ShellTopBar`：只读 `useUx4CanonicalSelector` 读取数据日/状态喂给 44px `LaTopStatusBar`。
  */
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { useLocation } from 'react-router-dom'
 import type { KVStoreLike } from '@/lib/uiV9Flags'
-import { useUx4CanonicalCommit, useUx4CanonicalSelector } from '@/lib/ux4CanonicalContext'
+import {
+  DEFAULT_UX4_DECISION_STEPS,
+  useUx4CanonicalCommit,
+  useUx4CanonicalSelector,
+  type Ux4CanonicalContextPatch,
+  type Ux4CanonicalContextState,
+} from '@/lib/ux4CanonicalContext'
 import type { LaThemeMode } from '@/lib/ux1bThemeFlag'
 import { useUx4PreviewControls } from '@/lib/ux4PreviewStore'
 import { LaTopStatusBar } from '@/components/ux/LaTopStatusBar'
@@ -22,19 +28,78 @@ export interface Ux4CanonicalSyncProps {
   readonly drawerOpen: boolean
 }
 
+/** 仅提取 URL 中显式出现的口径参数（用于保留子组件已提交值的 preserve 分支）。 */
+function parseExplicitUrlPatch(search: string): Ux4CanonicalContextPatch {
+  const params = new URLSearchParams(search)
+  const full = parseUx4CanonicalFromSearch(search)
+  return {
+    ...(params.has('symbol') ? { symbol: full.symbol ?? null } : {}),
+    ...(params.has('as_of') || params.has('asOf') ? { asOf: full.asOf ?? null } : {}),
+    ...(params.has('share_asof_mode') ? { shareAsofMode: full.shareAsofMode } : {}),
+    ...(params.has('adjustment') ? { adjustment: full.adjustment } : {}),
+    ...(params.has('strict_pit') || params.has('share_asof_mode') ? { strictPit: full.strictPit } : {}),
+  }
+}
+
 export function Ux4CanonicalSync({ enabled, commandOpen, previewControlOpen, drawerOpen }: Ux4CanonicalSyncProps) {
   const commit = useUx4CanonicalCommit()
-  const location = useLocation()
+  // 通过 selector 在 store 同步通知期间（早于 React 被动 effect 刷新）捕获最新 store.getState() 快照，
+  // 避免 React 在 flush 子组件 useLayoutEffect 触发的被动 effect 时仍读到旧 render 闭包 state。
+  const liveStateRef = useRef<Ux4CanonicalContextState | null>(null)
+  useUx4CanonicalSelector(useCallback((s) => {
+    liveStateRef.current = s
+    return s
+  }, []))
 
+  const location = useLocation()
+  const { pathname, search } = location
+  const lastUrlSyncRef = useRef<{ pathname: string; search: string; urlSymbol: string | null } | null>(null)
+
+  // P3-1：shortcutSuppressed 独立事务同步，开关浮层绝不重放 URL 字段或覆写页面血缘。
+  const shortcutSuppressed = enabled && (commandOpen || previewControlOpen || drawerOpen)
   useEffect(() => {
-    const shortcutSuppressed = enabled && (commandOpen || previewControlOpen || drawerOpen)
-    const fromUrl = enabled ? parseUx4CanonicalFromSearch(location.search) : {}
+    commit({ shortcutSuppressed })
+  }, [commit, shortcutSuppressed])
+
+  // URL / 路由同步：只依赖 enabled / pathname / search。
+  // 跨路由或 URL symbol 变更且 store 尚未反映目标值时，同事务清零旧血缘；
+  // 若子组件 useLayoutEffect 已先于本 effect 提交当前新路由/目标 symbol 的血缘，则保留不覆写。
+  useEffect(() => {
+    const prev = lastUrlSyncRef.current
+    const fullUrl = enabled ? parseUx4CanonicalFromSearch(search) : null
+    const nextUrlSymbol = fullUrl?.symbol ?? null
+    lastUrlSyncRef.current = { pathname, search, urlSymbol: nextUrlSymbol }
+
+    if (!enabled || !fullUrl) {
+      commit({ route: pathname })
+      return
+    }
+
+    const current = liveStateRef.current
+    if (!current) {
+      commit({ route: pathname, ...fullUrl })
+      return
+    }
+    const urlSymbolChanged = prev ? prev.urlSymbol !== nextUrlSymbol : false
+    const needClearLineage = current.route !== pathname || (urlSymbolChanged && current.symbol !== nextUrlSymbol)
+
+    if (needClearLineage) {
+      commit({
+        route: pathname,
+        ...fullUrl,
+        sourceSnapshotHash: null,
+        dataStatus: 'unavailable',
+        decisionSteps: DEFAULT_UX4_DECISION_STEPS,
+      })
+      return
+    }
+
+    // 子组件已在同一导航帧 useLayoutEffect 提交新路由血缘（或仅预览开关切换）：只补显式 URL 参数。
     commit({
-      route: location.pathname,
-      shortcutSuppressed,
-      ...fromUrl,
+      route: pathname,
+      ...parseExplicitUrlPatch(search),
     })
-  }, [commit, enabled, location.pathname, location.search, commandOpen, previewControlOpen, drawerOpen])
+  }, [commit, enabled, pathname, search])
 
   return null
 }

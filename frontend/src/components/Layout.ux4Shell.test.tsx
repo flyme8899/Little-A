@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
-import { act, useEffect } from 'react'
+import { act, useEffect, useLayoutEffect } from 'react'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -60,6 +62,20 @@ let host: HTMLDivElement
 let root: Root
 let qc: QueryClient
 
+function ChildWorkspaceSimulator() {
+  const { commitCanonicalContext } = useUx4CanonicalContext()
+  useLayoutEffect(() => {
+    commitCanonicalContext({
+      route: '/stock-analysis',
+      symbol: '600519.SH',
+      asOf: '2026-12-31',
+      dataStatus: 'fresh',
+      sourceSnapshotHash: 'child-hash-fresh',
+    })
+  }, [commitCanonicalContext])
+  return null
+}
+
 function ProbePage({ label }: { label: string }) {
   useEffect(() => {
     outletLifecycle.mounts += 1
@@ -69,10 +85,24 @@ function ProbePage({ label }: { label: string }) {
   const navigate = useNavigate()
   const { commitCanonicalContext } = useUx4CanonicalContext()
   const shortcutSuppressed = useUx4CanonicalSelector(s => s.shortcutSuppressed)
+  const symbol = useUx4CanonicalSelector(s => s.symbol)
+  const hash = useUx4CanonicalSelector(s => s.sourceSnapshotHash)
+  const dataStatus = useUx4CanonicalSelector(s => s.dataStatus)
+  const shareMode = useUx4CanonicalSelector(s => s.shareAsofMode)
+  const strictPit = useUx4CanonicalSelector(s => s.strictPit)
+  const step1 = useUx4CanonicalSelector(s => s.decisionSteps.step1Confirmed)
+  const simulateChild = loc.pathname === '/stock-analysis' && new URLSearchParams(loc.search).get('child_sim') === '1'
   return (
     <div data-testid="probe-page" data-label={label}>
       <span>{label}:{loc.pathname}{loc.search}</span>
       <span data-testid="ctx-shortcut">{String(shortcutSuppressed)}</span>
+      <span data-testid="ctx-symbol">{symbol ?? 'NULL'}</span>
+      <span data-testid="ctx-hash">{hash ?? 'NULL'}</span>
+      <span data-testid="ctx-data-status">{dataStatus}</span>
+      <span data-testid="ctx-share-mode">{shareMode}</span>
+      <span data-testid="ctx-strict-pit">{String(strictPit)}</span>
+      <span data-testid="ctx-step1">{String(step1)}</span>
+      {simulateChild && <ChildWorkspaceSimulator />}
       <button
         type="button"
         data-testid="go-watchlist"
@@ -95,6 +125,19 @@ function ProbePage({ label }: { label: string }) {
       >
         提交上下文
       </button>
+      <button type="button" data-testid="commit-forensic" onClick={() => commitCanonicalContext({
+        symbol: '000001.SZ', sourceSnapshotHash: 'abc', dataStatus: 'fresh', decisionSteps: { step1Confirmed: true },
+      })}>提交旧血缘</button>
+      <button type="button" data-testid="commit-old-hash" onClick={() => commitCanonicalContext({
+        sourceSnapshotHash: 'old-hash-001', dataStatus: 'fresh', decisionSteps: { step1Confirmed: true },
+      })}>提交旧哈希</button>
+      <button type="button" data-testid="commit-workspace-override" onClick={() => commitCanonicalContext({
+        symbol: '000002.SZ', shareAsofMode: 'strict_pit', strictPit: true,
+      })}>提交页面口径</button>
+      <button type="button" data-testid="go-help" onClick={() => navigate('/help?ux_preview=1')}>去帮助</button>
+      <button type="button" data-testid="go-symbol-2" onClick={() => navigate('/stock-analysis?ux_preview=1&symbol=000002.SZ')}>切标的2</button>
+      <button type="button" data-testid="go-stock-child" onClick={() => navigate('/stock-analysis?ux_preview=1&child_sim=1')}>去图表子提交</button>
+      <button type="button" data-testid="go-stock-child-urlsym" onClick={() => navigate('/stock-analysis?ux_preview=1&child_sim=1&symbol=600519.SH')}>去图表子提交带URL标的</button>
     </div>
   )
 }
@@ -113,6 +156,8 @@ function renderLayout(initialEntry: string, remount = false) {
               <Route index element={<ProbePage label="home" />} />
               <Route path="watchlist" element={<ProbePage label="watchlist" />} />
               <Route path="stock-picker" element={<ProbePage label="stock-picker" />} />
+              <Route path="stock-analysis" element={<ProbePage label="stock-analysis" />} />
+              <Route path="help" element={<ProbePage label="help" />} />
             </Route>
           </Routes>
         </MemoryRouter>
@@ -395,6 +440,167 @@ describe('PR-UX4-5 v1.1-merged 三栏新壳与物理四零', () => {
     const burger = document.querySelector<HTMLButtonElement>('button[title="打开菜单"]')!
     act(() => burger.click())
     expect(byTestId('ctx-shortcut')?.textContent).toBe('true')
+  })
+
+  it('P2-2① 跨路由切换：探针提交 symbol/旧哈希/fresh/step1 后切到 /help 同事务清零旧血缘', () => {
+    renderLayout('/stock-analysis?ux_preview=1')
+    act(() => (byTestId('commit-forensic') as HTMLButtonElement).click())
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000001.SZ')
+    expect(byTestId('ctx-hash')?.textContent).toBe('abc')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('fresh')
+    expect(byTestId('ctx-step1')?.textContent).toBe('true')
+
+    act(() => (byTestId('go-help') as HTMLButtonElement).click())
+    expect(byTestId('probe-page')?.getAttribute('data-label')).toBe('help')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('NULL')
+    expect(byTestId('ctx-hash')?.textContent).toBe('NULL')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('unavailable')
+    expect(byTestId('ctx-step1')?.textContent).toBe('false')
+    expect(outletLifecycle.unmounts).toBe(0)
+  })
+
+  it('P2-2② 同路由切 URL 标的：?symbol=000001.SZ → 000002.SZ 清零旧哈希/状态/步骤并更新标的', () => {
+    renderLayout('/stock-analysis?ux_preview=1&symbol=000001.SZ')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000001.SZ')
+    act(() => (byTestId('commit-old-hash') as HTMLButtonElement).click())
+    expect(byTestId('ctx-hash')?.textContent).toBe('old-hash-001')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('fresh')
+
+    act(() => (byTestId('go-symbol-2') as HTMLButtonElement).click())
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000002.SZ')
+    expect(byTestId('ctx-hash')?.textContent).toBe('NULL')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('unavailable')
+    expect(byTestId('ctx-step1')?.textContent).toBe('false')
+  })
+
+  it('P2-2③ 子组件 useLayoutEffect 同帧先提交新路由血缘时，父同步保留其 hash/dataStatus/symbol 不覆写', () => {
+    renderLayout('/help?ux_preview=1')
+    // URL 不带 symbol，子组件 useLayoutEffect 提交 route/symbol/fresh/hash
+    act(() => (byTestId('go-stock-child') as HTMLButtonElement).click())
+    expect(byTestId('probe-page')?.getAttribute('data-label')).toBe('stock-analysis')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('600519.SH')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('fresh')
+    expect(byTestId('ctx-hash')?.textContent).toBe('child-hash-fresh')
+
+    // 变体：URL 显式带一致 symbol 时也不覆写子组件 hash/dataStatus
+    renderLayout('/help?ux_preview=1', true)
+    act(() => (byTestId('go-stock-child-urlsym') as HTMLButtonElement).click())
+    expect(byTestId('ctx-symbol')?.textContent).toBe('600519.SH')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('fresh')
+    expect(byTestId('ctx-hash')?.textContent).toBe('child-hash-fresh')
+  })
+
+  it('P3-1 打开/关闭体验控制台只切 shortcutSuppressed，绝不把页面提交覆盖回 URL 默认值', () => {
+    renderLayout('/stock-picker?ux_preview=1')
+    act(() => (byTestId('commit-workspace-override') as HTMLButtonElement).click())
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000002.SZ')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('strict_pit')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+    expect(byTestId('ctx-shortcut')?.textContent).toBe('false')
+
+    act(() => btnByAria('体验控制台').click())
+    expect(byTestId('ctx-shortcut')?.textContent).toBe('true')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000002.SZ')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('strict_pit')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(byTestId('ctx-shortcut')?.textContent).toBe('false')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('000002.SZ')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('strict_pit')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+  })
+
+  it('P3-4① strict_pit=1 与 share_asof_mode=strict_pit 均明确派生 strictPit=true（纯解析与 Layout 上下文双断言）', () => {
+    expect(parseUx4CanonicalFromSearch('?ux_preview=1&strict_pit=1').strictPit).toBe(true)
+    expect(parseUx4CanonicalFromSearch('?ux_preview=1&share_asof_mode=strict_pit').strictPit).toBe(true)
+
+    renderLayout('/?ux_preview=1&strict_pit=1')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+    renderLayout('/?ux_preview=1&share_asof_mode=strict_pit', true)
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+  })
+
+  it('P3-4② ux4Shell.css 浅色告警选择器存在且精确映射 --la-risk-warn-text（改为 red 必红）', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/components/layout/ux4Shell.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+    const selector = '.la-ux4-shell[data-la-theme="light"] .dark\\:text-amber-400'
+    const selectorIndex = css.indexOf(selector)
+    expect(selectorIndex).toBeGreaterThanOrEqual(0)
+    const openBrace = css.indexOf('{', selectorIndex)
+    const closeBrace = css.indexOf('}', openBrace)
+    expect(openBrace).toBeGreaterThan(selectorIndex)
+    expect(closeBrace).toBeGreaterThan(openBrace)
+    const block = css.slice(openBrace + 1, closeBrace)
+    expect(block).toContain('color: var(--la-risk-warn-text')
+    expect(block).not.toContain('color: red')
+
+    const hostEl = document.createElement('div')
+    hostEl.setAttribute('class', 'la-ux4-shell')
+    hostEl.setAttribute('data-la-theme', 'light')
+    const warn = document.createElement('p')
+    warn.setAttribute('class', 'dark:text-amber-400')
+    hostEl.appendChild(warn)
+    expect(warn.matches(selector)).toBe(true)
+  })
+
+  it('P3-3① 控制台内关闭/开启新视觉主题切换宿主场景：弹层存活且焦点不落到 BODY', () => {
+    renderLayout('/?ux_preview=1')
+    act(() => btnByAria('体验控制台').click())
+    expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+
+    const themeSwitch = document.querySelector<HTMLButtonElement>('[data-testid="ux4-switch-ux1bTheme"]')!
+    act(() => themeSwitch.click())
+    expect(document.querySelector('[data-ux4-shell="true"]')?.hasAttribute('data-la-theme')).toBe(false)
+    expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+    expect(document.activeElement).not.toBe(document.body)
+
+    act(() => (document.querySelector('[data-testid="ux4-switch-ux1bTheme"]') as HTMLButtonElement).click())
+    expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+    expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it('P3-3② 点击外部空白区关闭归还焦点到触发按钮；点击外部可聚焦按钮不抢焦点', async () => {
+    renderLayout('/?ux_preview=1')
+    const blank = document.createElement('div')
+    blank.setAttribute('data-testid', 'outside-blank')
+    blank.style.cssText = 'position:fixed;left:0;bottom:0;width:40px;height:40px;'
+    document.body.appendChild(blank)
+    const outsideBtn = document.createElement('button')
+    outsideBtn.type = 'button'
+    outsideBtn.textContent = '外部按钮'
+    outsideBtn.style.cssText = 'position:fixed;right:0;bottom:0;'
+    document.body.appendChild(outsideBtn)
+
+    try {
+      act(() => btnByAria('体验控制台').click())
+      expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+      await act(async () => {
+        blank.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        ;(document.activeElement as HTMLElement | null)?.blur()
+        document.body.focus()
+        blank.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+        blank.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 80))
+      })
+      expect(byTestId('ux-preview-control-popover')).toBeNull()
+      expect(document.activeElement).toBe(btnByAria('体验控制台'))
+
+      act(() => btnByAria('体验控制台').click())
+      expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+      await act(async () => {
+        outsideBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        outsideBtn.focus()
+        outsideBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+        outsideBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 80))
+      })
+      expect(byTestId('ux-preview-control-popover')).toBeNull()
+      expect(document.activeElement).toBe(outsideBtn)
+    } finally {
+      blank.remove()
+      outsideBtn.remove()
+    }
   })
 })
 

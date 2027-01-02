@@ -3,9 +3,10 @@
  *
  * - 直连 `useUx4PreviewControls()`（ux4PreviewStore 单一数据源），不复制任何开关本地 state；
  * - 展示 5 个可视化开关 + 深/浅主题切换 + 一键全开 + 一键回滚经典版（原子清零并剥离预览 URL）；
- * - 经 `#la-overlay-root`（或 document.body 兜底）Portal 挂载；Esc / 点击外部关闭并归还触发按钮焦点。
+ * - 稳定 Portal 挂载到 document.body（弹层自身携带 data-la-theme 与 la-ux-scope），避免切换新视觉主题换宿主丢焦点；
+ *   Esc / 点击外部关闭：外部目标可聚焦则不抢焦点，空白区关闭在点击完成后归还触发按钮焦点。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { SlidersHorizontal, RotateCcw, Sparkles } from 'lucide-react'
@@ -16,7 +17,16 @@ import {
   type Ux4SwitchKey,
   type Ux4ThemeMode,
 } from '@/lib/ux4PreviewStore'
-import { useOverlayRoot } from '@/components/ux/OverlayRootProvider'
+const FOCUSABLE_SELECTOR = 'button, a[href], input, select, textarea, summary, [tabindex], [contenteditable="true"]'
+
+function isFocusableOutsideTarget(target: EventTarget | null): boolean {
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
+  const el = target.closest<HTMLElement>(FOCUSABLE_SELECTOR)
+  if (!el) return false
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false
+  if (el.getAttribute('tabindex') === '-1' && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(el.tagName)) return false
+  return true
+}
 
 const SWITCH_ITEMS: ReadonlyArray<{ readonly key: Ux4SwitchKey; readonly label: string }> = [
   { key: 'master', label: '总预览（新壳体验）' },
@@ -34,7 +44,6 @@ export interface UxPreviewControlPopoverProps {
 export function UxPreviewControlPopover({ localStore, onOpenChange }: UxPreviewControlPopoverProps) {
   const controls = useUx4PreviewControls(localStore)
   const { snapshot, setSwitchEnabled, setThemeMode, rollbackToClassic } = controls
-  const overlay = useOverlayRoot()
   const location = useLocation()
   const navigate = useNavigate()
 
@@ -46,6 +55,8 @@ export function UxPreviewControlPopover({ localStore, onOpenChange }: UxPreviewC
   openRef.current = open
   const onOpenChangeRef = useRef(onOpenChange)
   onOpenChangeRef.current = onOpenChange
+  const focusTimerRef = useRef<number | null>(null)
+  const wasOpenRef = useRef(false)
 
   const notifyOpen = useCallback((next: boolean) => {
     if (openRef.current === next) return
@@ -68,38 +79,83 @@ export function UxPreviewControlPopover({ localStore, onOpenChange }: UxPreviewC
     triggerRef.current?.focus()
   }, [notifyOpen])
 
+  // 打开首帧聚焦首个开关；开关切换后若焦点意外落到弹层外（如 BODY），立即收回弹层内。
+  useLayoutEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    const panel = panelRef.current
+    if (!panel) return
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true
+      const firstSwitch = panel.querySelector<HTMLElement>('[role="switch"]')
+      ;(firstSwitch ?? panel)?.focus()
+    } else if (!panel.contains(document.activeElement)) {
+      const firstSwitch = panel.querySelector<HTMLElement>('[role="switch"]')
+      ;(firstSwitch ?? panel)?.focus()
+    }
+  }, [open, snapshot.ux1bTheme, snapshot.themeMode])
+
   useEffect(() => {
     if (!open) return
     updatePosition()
-    const panel = panelRef.current
-    const firstSwitch = panel?.querySelector<HTMLElement>('[role="switch"]')
-    ;(firstSwitch ?? panel)?.focus()
+
+    const clearFocusTimer = () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current)
+        focusTimerRef.current = null
+      }
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        clearFocusTimer()
         closeAndRestoreFocus()
       }
     }
-    const onPointerDown = (e: Event) => {
+    const onMouseDownOutside = (e: MouseEvent) => {
       const target = e.target as Node | null
       if (!target) return
       if (panelRef.current?.contains(target) || triggerRef.current?.contains(target)) return
-      closeAndRestoreFocus()
+
+      clearFocusTimer()
+      if (isFocusableOutsideTarget(target)) {
+        // 外部可聚焦目标由浏览器自然接管焦点，不抢焦点
+        notifyOpen(false)
+        return
+      }
+
+      // 外部空白不可聚焦区：浏览器默认 mousedown/click 失焦会把焦点落到 BODY，
+      // 在 click 阶段（或短延时兜底）再归还触发按钮，确保最终 activeElement === trigger。
+      notifyOpen(false)
+      const finish = () => {
+        document.removeEventListener('click', onDocClick, true)
+        clearFocusTimer()
+        if (!openRef.current) triggerRef.current?.focus()
+      }
+      const onDocClick = () => finish()
+      document.addEventListener('click', onDocClick, true)
+      focusTimerRef.current = window.setTimeout(finish, 60)
     }
     window.addEventListener('keydown', onKeyDown, true)
-    document.addEventListener('mousedown', onPointerDown, true)
+    document.addEventListener('mousedown', onMouseDownOutside, true)
     window.addEventListener('resize', updatePosition)
     return () => {
       window.removeEventListener('keydown', onKeyDown, true)
-      document.removeEventListener('mousedown', onPointerDown, true)
+      document.removeEventListener('mousedown', onMouseDownOutside, true)
       window.removeEventListener('resize', updatePosition)
+      clearFocusTimer()
     }
-  }, [open, closeAndRestoreFocus, updatePosition])
+  }, [open, closeAndRestoreFocus, notifyOpen, updatePosition])
 
   // 组件卸载（如外层预览壳关闭）时同步通知父级释放 shortcutSuppressed 标志
-  useEffect(() => () => { onOpenChangeRef.current?.(false) }, [])
+  useEffect(() => () => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current)
+    onOpenChangeRef.current?.(false)
+  }, [])
 
   const handleToggleSwitch = (key: Ux4SwitchKey) => {
     setSwitchEnabled(key, !snapshot[key])
@@ -122,7 +178,8 @@ export function UxPreviewControlPopover({ localStore, onOpenChange }: UxPreviewC
 
   const setTheme = (mode: Ux4ThemeMode) => setThemeMode(mode)
 
-  const portalHost: HTMLElement | null = overlay?.overlayContainer ?? (typeof document !== 'undefined' ? document.body : null)
+  // 固定 document.body 作为弹层唯一宿主，开关切换绝不换容器重建弹层 DOM
+  const portalHost: HTMLElement | null = typeof document !== 'undefined' ? document.body : null
 
   const panel = open && portalHost
     ? createPortal(
