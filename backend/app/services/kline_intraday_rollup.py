@@ -363,6 +363,10 @@ def rollup_intraday_minute_bars(
         if close_time is None:
             dropped_invalid_rows += 1
             continue
+        # PIT 铁律：先物理排除全部未来时刻，再对 <= as_of_effective 做非整分钟拒收计数。
+        if close_time > as_of_effective:
+            # 未来分钟物理排除，绝不进入 OHLCV、bar_data_hash 或 dropped_invalid_rows
+            continue
         # 分钟精度 fail-closed：非整分钟绝不进入 seen_close_times / pit_rows / groups
         if close_time.second != 0 or close_time.microsecond != 0:
             dropped_invalid_rows += 1
@@ -372,9 +376,6 @@ def rollup_intraday_minute_bars(
             if bounds is not None:
                 key = (bounds[0].date(), bounds[0].hour * 60 + bounds[0].minute)
                 invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
-            continue
-        if close_time > as_of_effective:
-            # 未来分钟物理排除，绝不进入 OHLCV 或 bar_data_hash
             continue
         # 现在 close_time 已是 1m bar 的真实结束时刻（end_labeled 语义），
         # 由 _bucket_bounds 统一 -1m 得到 bar_start，再映射到两交易段桶。

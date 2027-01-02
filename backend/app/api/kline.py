@@ -1021,29 +1021,30 @@ def get_kline_intraday_rollup(
                 ),
             )
         day_sem = "end_labeled" if declared == "bar_end" else "start_labeled"
-        valid_rows: list[dict] = []
-        for row, parsed in rows_by_day[day_str]:
-            # 与 rollup_intraday_minute_bars 一致：非分钟精度行 fail-closed 拒收
-            if parsed.second != 0 or parsed.microsecond != 0:
-                continue
+        # valid_rows 仅用于判定该日是否含有效 PIT 连续交易段分钟条；
+        # 选中后把该日全部已通过 parsed <= as_of_effective 的原始行交给服务层做唯一权威校验/去重/计数。
+        valid_rows = False
+        for _row, parsed in rows_by_day[day_str]:
             close_time = (
                 parsed + timedelta(minutes=1) if day_sem == "start_labeled" else parsed
             )
             if close_time > as_of_effective:
                 continue
             if (
-                kline_intraday_rollup._bucket_bounds(
+                parsed.second != 0
+                or parsed.microsecond != 0
+                or kline_intraday_rollup._bucket_bounds(
                     close_time, semantics="end_labeled", step=1
                 )
                 is None
             ):
                 continue
-            valid_rows.append(row)
+            valid_rows = True
         if not valid_rows:
             continue
         selected_dates.append(day_str)
         selected_declared.add(declared)
-        selected_rows.extend(valid_rows)
+        selected_rows.extend([row for row, _ in rows_by_day[day_str]])
         if len(selected_dates) == days:
             break
 

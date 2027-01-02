@@ -1364,3 +1364,55 @@ def test_grok_r1_reverse_mutations_green_red_restored(tmp_path):
     finally:
         ir._as_cn_datetime = orig_parse
     expect_green()
+
+
+# ────────────────────────── R2 P1/P2：PIT 先于分钟精度 + API 原始行交由服务层权威校验 ──────────────────────────
+
+
+def test_pit_exclusion_before_minute_precision_future_dirty_rows_do_not_count():
+    """未来非整分钟行（10:00:30 / 14:30:30）必须先被 PIT 物理排除，不进入 invalid 计数与哈希。"""
+    as_of = "2026-12-31T10:00:00+08:00"
+    day = date(2026, 12, 31)
+    base_rows = [
+        _bar(m // 60, m % 60, day=day, open_=10.0 + idx * 0.01, high=10.5 + idx * 0.01,
+             low=9.5 + idx * 0.01, close=10.25 + idx * 0.01,
+             volume=100.0 + idx, amount=(100.0 + idx) * (10.25 + idx * 0.01))
+        for idx, m in enumerate(range(9 * 60 + 56, 10 * 60 + 1))
+    ]
+    base = _call(base_rows, period="5m", as_of=as_of)
+    assert len(base["bars"]) == 1
+    assert base["bars"][0]["invalid_bar_count"] == 0
+    assert base["dropped_invalid_rows"] == 0
+
+    dirty = [
+        {**_bar(10, 0, day=day), "datetime": datetime(2026, 12, 31, 10, 0, 30, tzinfo=CN_TZ)},
+        {**_bar(14, 30, day=day), "datetime": datetime(2026, 12, 31, 14, 30, 30, tzinfo=CN_TZ)},
+    ]
+    res = _call([*base_rows, *dirty], period="5m", as_of=as_of)
+    assert res["dropped_invalid_rows"] == 0
+    assert res["bars"][0]["invalid_bar_count"] == 0
+    assert res["bar_data_hash"] == base["bar_data_hash"]
+    assert res["source_snapshot_hash"] == base["source_snapshot_hash"]
+
+
+def test_api_passes_all_pit_rows_to_service_authoritative_validation(tmp_path):
+    """已选中日混入 09:31:30 脏行：API 与直接服务层调用逐位一致。"""
+    day = date(2026, 12, 31)
+    as_of = "2026-12-31T10:00:00+08:00"
+    rows = [
+        _bar(9, 31, day=day),
+        _bar(9, 32, day=day),
+        {**_bar(9, 33, day=day), "datetime": datetime(2026, 12, 31, 9, 31, 30, tzinfo=CN_TZ)},
+    ]
+    client, _ = _client(tmp_path / "r2", rows=rows, convention_by_day={day.isoformat(): True})
+    resp = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"period": "5m", "as_of": as_of, "days": 1},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["dropped_invalid_rows"] == 1
+    assert body["bars"][0]["invalid_bar_count"] == 1
+    direct = _call(rows, period="5m", as_of=as_of)
+    assert body["bar_data_hash"] == direct["bar_data_hash"]
+    assert body["source_snapshot_hash"] == direct["source_snapshot_hash"]
