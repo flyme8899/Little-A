@@ -182,10 +182,18 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
         wsReady.pitContext,
       )
     : null
-  // 页面层 R2 fail-closed 门控（invalid / strict_pit_blocked）：两视图均不挂载工作区（0 请求）
+  // 页面层 R2 fail-closed 门控（invalid / strict_pit_blocked / interval_blocked 及任何非 ready）：
+  // 两视图均不挂载工作区（0 K 线请求）并保留原 URL。
   const workspaceGateBlocked = workspaceMode
     && resolver !== null
-    && (resolver.state === 'invalid' || resolver.state === 'strict_pit_blocked')
+    && resolver.state !== 'ready'
+  // P3-2：指数页产品契约为固定核心四指数（PINNED_INDEXES）。ON 态 URL 显式传入非核心指数时，
+  // 绝不静默改写 URL 或偷换成 000001.SH，而是显示不支持提示（列明四只 + 一键跳转）并阻断 K 线请求。
+  const workspaceUnsupportedSymbol = workspaceMode
+    && resolver !== null
+    && resolver.state === 'ready'
+    && !PINNED_INDEX_SYMBOLS.includes(selectedSymbol)
+  const workspaceAdapterBlocked = workspaceGateBlocked || workspaceUnsupportedSymbol
 
   const quotes = useQuery({
     queryKey: QK.indexQuotes,
@@ -228,7 +236,9 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
   const selectedInfo = topRows.find(r => r.symbol === selectedSymbol) || classicIndexInfo
 
   const rangeLocked = workspaceMode && (resolver?.asOf ?? null) !== null
-  const showChartArea = classicActive && (!workspaceMode || resolver?.state === 'ready')
+  const showChartArea = classicActive
+    && !workspaceUnsupportedSymbol
+    && (!workspaceMode || resolver?.state === 'ready')
 
   // R2 本地错态提示（invalid / strict_pit_blocked / interval_blocked 原样中文）
   const blockedAlert = workspaceMode && resolver !== null && resolver.state !== 'ready' ? (
@@ -239,6 +249,36 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
       className="rounded-card border border-danger/40 bg-danger/10 px-4 py-4 text-xs leading-5 text-danger"
     >
       {resolver.messageZh}
+    </div>
+  ) : null
+
+  const unsupportedIndexAlert = workspaceUnsupportedSymbol ? (
+    <div
+      role="alert"
+      data-testid="ux1c-indices-unsupported"
+      data-ux1c-chart-state="unsupported_symbol"
+      data-ux1c-symbol={selectedSymbol}
+      className="space-y-2 rounded-card border border-danger/40 bg-danger/10 px-4 py-4 text-xs leading-5 text-danger"
+    >
+      <div>
+        当前指数 {selectedSymbol} 不在本页支持的核心四指数范围内。已保留原 URL，未改写标的，也未发起任何 K 线请求。
+      </div>
+      <div>
+        支持的指数：{PINNED_INDEXES.map(item => `${item.name}（${item.symbol}）`).join('、')}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {PINNED_INDEXES.map(item => (
+          <button
+            key={item.symbol}
+            type="button"
+            data-testid={`ux1c-indices-unsupported-jump-${item.symbol}`}
+            onClick={() => selectIndex(item.symbol)}
+            className="rounded-btn border border-danger/40 bg-base px-2 py-1 text-[11px] text-danger hover:bg-elevated"
+          >
+            切换到 {item.name} {item.symbol}
+          </button>
+        ))}
+      </div>
     </div>
   ) : null
 
@@ -290,7 +330,7 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
         </div>
       </div>
 
-      <div className="grid grid-cols-[15rem_1fr] gap-4">
+      <div className={workspaceMode ? 'grid grid-cols-1 gap-4 lg:grid-cols-[15rem_1fr]' : 'grid grid-cols-[15rem_1fr] gap-4'}>
         <aside className="rounded-card border border-border bg-surface p-3">
           <div className="mb-2 px-1 text-[11px] uppercase tracking-wider text-muted">核心指数</div>
           <div className="space-y-1">
@@ -299,7 +339,7 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
         </aside>
 
         <main className="min-w-0 rounded-card border border-border bg-surface p-3">
-          <div className="mb-3 flex items-center justify-between gap-3">
+          <div className={workspaceMode ? 'mb-3 flex flex-wrap items-center justify-between gap-3' : 'mb-3 flex items-center justify-between gap-3'}>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <Activity className="h-4 w-4 text-accent" />
@@ -346,8 +386,8 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
               adjustment={resolver?.chartState?.adjustment ?? 'none'}
               strictPit={resolver?.state === 'strict_pit_blocked'}
               sourceSnapshotHash={resolver?.chartState?.source_snapshot_hash ?? null}
-              gateBlocked={workspaceGateBlocked}
-              gateFallback={blockedAlert}
+              gateBlocked={workspaceAdapterBlocked}
+              gateFallback={workspaceUnsupportedSymbol ? unsupportedIndexAlert : blockedAlert}
               view={chartView}
               onViewChange={setChartView}
               renderClassic={() => (

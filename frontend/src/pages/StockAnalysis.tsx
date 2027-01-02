@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, type ReactNode } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery, type UseQueryOptions } from '@tanstack/react-query'
 import { Sparkles, LineChart, History as HistoryIcon, Loader2, ExternalLink, Bell, AlertTriangle } from 'lucide-react'
 import { PageHeader } from '@/components/PageHeader'
@@ -63,13 +63,15 @@ function StockAnalysisWorkspaceGate({ search }: { search: string }) {
 }
 
 function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null }) {
+  const location = useLocation()
+  const navigate = useNavigate()
   // UX-1C 工作区 ON：本页内旧个股详情弹窗（StockPanel/StockDailyKChart 旧旁路）与旧分钟子图
   // （StockIntradayChart 的 klineMinuteQueryOptions 旁路）均无法在严格白名单内透传 chartState，
   // 故 ON 态在本页本地停用（fail-closed，0 隐藏旁路请求）；默认 OFF 100% 原样。
   const workspaceMode = workspaceSearch !== null
   // 工作区 ON 时以 URL symbol 为初始标的（适配器会把工作区切票结果写回 URL，刷新/回退可恢复）
   const [symbol, setSymbol] = useState<string>(() => (
-    workspaceSearch !== null ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '') : ''
+    workspaceSearch !== null ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '').trim() : ''
   ))
   const [name, setName] = useState<string>('')
   const [checking, setChecking] = useState(false)
@@ -77,6 +79,12 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const [showPriceAlerts, setShowPriceAlerts] = useState(false)
   const { last: lastStock, remember: rememberStock } = useLastStock('stock-analysis')
+  // PR-UX4-4 R2：URL symbol 为唯一渲染键（外部切票立即生效，不与 URL 回写互相覆盖）；
+  // URL 暂无 symbol 时回落到页面状态（自选首只恢复 / 顶部搜索选中当帧即可渲染，等 URL 落定后由 URL 接管）。
+  const urlSymbol = workspaceSearch !== null
+    ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '').trim()
+    : ''
+  const activeSymbol = workspaceMode ? (urlSymbol || symbol) : symbol
   // ON 态预览弹窗同样走真实收敛：为当前预览标的解析 chart_state_v1（纯内存、0 请求），
   // strict_pit / 非法状态由弹窗内 StockPanel → 图表本地 fail-closed（0 发 K 线 HTTP）。
   const previewResolver = useMemo(
@@ -98,28 +106,48 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 工作区 ON：URL symbol 变化（浏览器前进后退 / 页面外链）同步到页面状态
+  // 工作区 ON：URL symbol 变化（浏览器前进后退 / 页面外链）同步到页面状态（单向同步，绝不反向写 URL）
   useEffect(() => {
     if (workspaceSearch === null) return
-    const urlSymbol = new URLSearchParams(workspaceSearch).get('symbol')
     if (!urlSymbol || urlSymbol === symbol) return
     setSymbol(urlSymbol)
-  }, [workspaceSearch, symbol])
+  }, [workspaceSearch, urlSymbol, symbol])
 
+  /** 页面自身发起切票（顶部搜索 / 上次查看 / 自选引导）：同一事件内写状态 + 收敛 URL symbol（保留其余参数）。 */
   const onSelect = (sym: string, nm: string) => {
     setSymbol(sym)
     setName(nm)
     setConfirmReport(null)
     setShowPriceAlerts(false)
     rememberStock(sym, nm)
+    if (workspaceSearch !== null) {
+      const params = new URLSearchParams(location.search)
+      if ((params.get('symbol') ?? '').trim() !== sym) {
+        params.set('symbol', sym)
+        const qs = params.toString()
+        navigate(
+          { pathname: location.pathname, search: qs ? `?${qs}` : '', hash: location.hash },
+          { replace: true },
+        )
+      }
+    }
+  }
+
+  /** 适配器内工作区切票回调：URL 由适配器同事务写回，这里只同步页面状态，避免用旧 location 二次覆盖 URL。 */
+  const onWorkspaceSelectSymbol = (sym: string) => {
+    setName(sym === lastStock?.symbol ? lastStock.name : '')
+    setConfirmReport(null)
+    setShowPriceAlerts(false)
+    setSymbol(sym)
+    rememberStock(sym, sym === lastStock?.symbol ? lastStock.name : '')
   }
 
   const handleAnalyze = async () => {
-    if (!symbol || checking) return
+    if (!activeSymbol || checking) return
     setChecking(true)
     try {
       // 当日已分析过 → 二次确认(查看今日报告 / 重新分析)
-      const today = await findTodayReport(symbol)
+      const today = await findTodayReport(activeSymbol)
       if (today) {
         setConfirmReport({ id: today.id, created_at: today.created_at, focus: today.focus })
       } else {
@@ -133,7 +161,7 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   }
 
   const doAnalysis = async () => {
-    const r = await startAnalysis(symbol, name)
+    const r = await startAnalysis(activeSymbol, name)
     if (r.error) toast(r.error, 'error')
   }
 
@@ -149,21 +177,21 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
         }
       />
 
-      <div className="w-full px-8 py-6 space-y-6">
+      <div className={workspaceMode ? 'w-full px-4 lg:px-8 py-6 space-y-6' : 'w-full px-8 py-6 space-y-6'}>
         {/* 搜索栏 */}
-        <div className="flex items-center gap-3">
-          <div className="w-72">
+        <div className={workspaceMode ? 'flex flex-wrap items-center gap-3' : 'flex items-center gap-3'}>
+          <div className={workspaceMode ? 'w-full max-w-72 min-w-0' : 'w-72'}>
             <StockFinancialSearch onSelect={onSelect} assetTypes="stock,index" />
           </div>
-          {symbol && (
+          {activeSymbol && (
             <>
               <button
-                onClick={() => setPreviewSymbol(symbol)}
+                onClick={() => setPreviewSymbol(activeSymbol)}
                 title="查看个股日 K 详情"
                 className="group flex items-center gap-2 text-sm rounded-md px-1.5 py-0.5 -mx-1.5 hover:bg-elevated transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                <span className="text-foreground font-medium group-hover:text-sky-300 transition-colors">{name || symbol}</span>
-                <span className="text-[10px] font-mono text-muted">{symbol}</span>
+                <span className="text-foreground font-medium group-hover:text-sky-300 transition-colors">{name || activeSymbol}</span>
+                <span className="text-[10px] font-mono text-muted">{activeSymbol}</span>
                 <ExternalLink className="h-3 w-3 text-muted opacity-0 group-hover:opacity-100 transition-opacity" />
               </button>
               <button
@@ -187,12 +215,12 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
         </div>
 
         {/* 主体:左侧当前个股看板 + 右侧常驻历史报告 */}
-        <div className="grid grid-cols-[1fr_288px] gap-6 items-start">
+        <div className={workspaceMode ? 'grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_288px] gap-6 items-start' : 'grid grid-cols-[1fr_288px] gap-6 items-start'}>
           <div className="min-w-0">
-            {!symbol ? (
+            {!activeSymbol ? (
               workspaceMode ? (
                 // 工作区 ON 且尚无当前标的（新会话无 lastStock）：从自选首只自动恢复，失败才落空态
-                <StockAnalysisWorkspaceSymbolBootstrap onPick={setSymbol} />
+                <StockAnalysisWorkspaceNoSymbol workspaceSearch={workspaceSearch} onPick={(sym) => onSelect(sym, '')} />
               ) : (
                 <EmptyState
                   icon={LineChart}
@@ -202,10 +230,10 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
               )
             ) : (
               <StockAnalysisBoard
-                symbol={symbol}
+                symbol={activeSymbol}
                 workspaceSearch={workspaceSearch}
                 recentSymbol={lastStock?.symbol ?? null}
-                onSelectSymbol={(sym) => onSelect(sym, sym === lastStock?.symbol ? lastStock.name : '')}
+                onSelectSymbol={onWorkspaceSelectSymbol}
               />
             )}
           </div>
@@ -226,16 +254,16 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
       {/* 个股日 K 详情对话框(点击名称/代码打开；ON 态透传收敛上下文，strict_pit/非法状态由内部 fail-closed) */}
       <StockPreviewDialog
         symbol={previewSymbol}
-        name={previewSymbol === symbol ? name : undefined}
+        name={previewSymbol === activeSymbol ? name : undefined}
         triggerInfo={null}
         ux1cContext={workspaceMode ? previewResolver : null}
         onClose={() => setPreviewSymbol(null)}
       />
 
-      {showPriceAlerts && symbol && (
+      {showPriceAlerts && activeSymbol && (
         <PriceAlertDialog
-          key={symbol}
-          symbol={symbol}
+          key={activeSymbol}
+          symbol={activeSymbol}
           name={name}
           onClose={() => setShowPriceAlerts(false)}
         />
@@ -329,8 +357,68 @@ function StockAnalysisWorkspaceBoard({
   )
 }
 
+/** 无标的自选引导里用的占位标的（仅用于探测 URL 参数是否非法/阻断，绝不进入渲染 / 请求）。 */
+const UX1C_NO_SYMBOL_PLACEHOLDER = '000000.SH'
+
+/**
+ * 工作区 ON 且无当前标的：
+ * - URL 的 as_of / interval / share_asof_mode / adjustment 等参数已解析为非 ready（非法/阻断）时，
+ *   立即呈现拦截提示（绝不显示加载中，0 请求）；占位标的仅参与解析，不写 URL、不发请求。
+ * - URL 参数合法时才进入自选首只自动恢复。
+ */
+function StockAnalysisWorkspaceNoSymbol({
+  workspaceSearch,
+  onPick,
+}: {
+  workspaceSearch: string
+  onPick: (symbol: string) => void
+}) {
+  const provisional = resolveUx1cBypassChartState({
+    search: workspaceSearch,
+    symbol: UX1C_NO_SYMBOL_PLACEHOLDER,
+    todayCst: ux1cBypassTodayCst(),
+  })
+  if (provisional.state !== 'ready') {
+    return (
+      <div data-ux1c-bypass="stock-analysis" data-ux1c-bypass-state={provisional.state}>
+        <Ux1cPageWorkspaceAdapter
+          route="/stock-analysis"
+          symbols={[]}
+          activeSymbol=""
+          asOf={provisional.asOf}
+          shareAsofMode={provisional.chartState?.share_asof_mode ?? null}
+          adjustment={provisional.chartState?.adjustment ?? 'none'}
+          strictPit={provisional.state === 'strict_pit_blocked'}
+          sourceSnapshotHash={provisional.chartState?.source_snapshot_hash ?? null}
+          gateBlocked
+          gateFallback={<StockAnalysisBlockedState resolver={provisional} />}
+          renderClassic={() => <StockAnalysisBlockedState resolver={provisional} />}
+        />
+      </div>
+    )
+  }
+  return <StockAnalysisWorkspaceSymbolBootstrap onPick={onPick} />
+}
+
+/** 自选列表里第一只非空标的（纯函数，便于渲染期判定已有可恢复标的）。 */
+function firstWatchlistSymbol(data: unknown): string {
+  const entries = (data as { symbols?: unknown } | undefined)?.symbols
+  if (!Array.isArray(entries)) return ''
+  for (const entry of entries) {
+    const raw = typeof entry === 'string'
+      ? entry
+      : (entry && typeof (entry as { symbol?: unknown }).symbol === 'string'
+        ? (entry as { symbol: string }).symbol
+        : '')
+    const trimmed = raw.trim()
+    if (trimmed) return trimmed
+  }
+  return ''
+}
+
 /**
  * 工作区 ON 且无当前标的时的自选首只引导（仅 ON 分支渲染，默认 OFF 0 挂载 / 0 请求 / 0 存储写入）。
+ * 自选为空或请求失败时呈现空态 Card（绝不停在加载中）。
  */
 function StockAnalysisWorkspaceSymbolBootstrap({ onPick }: { onPick: (symbol: string) => void }) {
   const watchQ = useQuery({
@@ -338,18 +426,19 @@ function StockAnalysisWorkspaceSymbolBootstrap({ onPick }: { onPick: (symbol: st
     queryFn: () => api.watchlistList(),
     staleTime: 60_000,
   })
+  const picked = useMemo(() => firstWatchlistSymbol(watchQ.data), [watchQ.data])
   useEffect(() => {
-    const entries = watchQ.data?.symbols
-    if (!Array.isArray(entries) || entries.length === 0) return
-    const first: unknown = entries[0]
-    const symbol = typeof first === 'string'
-      ? first
-      : (first && typeof (first as { symbol?: unknown }).symbol === 'string'
-        ? (first as { symbol: string }).symbol
-        : '')
-    const trimmed = symbol.trim()
-    if (trimmed) onPick(trimmed)
-  }, [watchQ.data, onPick])
+    if (picked) onPick(picked)
+  }, [picked, onPick])
+  if (!picked && (watchQ.isSuccess || watchQ.isError)) {
+    return (
+      <EmptyState
+        icon={LineChart}
+        title="选择一只股票开始分析"
+        hint="自选列表暂无可恢复的标的，请使用顶部搜索选择一只股票开始分析。"
+      />
+    )
+  }
   return (
     <div className="flex items-center justify-center py-16 text-xs text-muted" data-testid="ux1c-workspace-symbol-bootstrap">
       <Loader2 className="mr-2 h-4 w-4 animate-spin" />

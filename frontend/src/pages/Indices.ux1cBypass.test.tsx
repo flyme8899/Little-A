@@ -975,3 +975,88 @@ describe('(j) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     expect(alert!.textContent).not.toContain('Unprocessable')
   })
 })
+
+describe('(0b) PR-UX4-4 R2 回归清零（P2 interval_blocked / P3-2 非核心指数 / 顺修窄屏类名）', () => {
+  const klineCalls = () => net.calls.filter(path => path.startsWith('/api/kline/'))
+
+  it('P2① ON 态 interval=1m：工作区被 interval_blocked 阻断，0 K 线请求，URL 原样保留', async () => {
+    const entry = '/indices?ux_preview=1&interval=1m&symbol=000001.SH&share_asof_mode=display_compat'
+    await renderIndices(entry, false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
+      .toBe('blocked')
+    const alert = host.querySelector('[role="alert"][data-ux1c-chart-state="interval_blocked"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toContain('interval')
+    expect(alert!.textContent).toContain('1m')
+    expect(alert!.textContent).toContain('未发出任何 K 线')
+    expect(alert!.textContent).toContain('未降级展示为日 K')
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
+    expect(klineCalls()).toEqual([])
+    expect(searchOfHost()).toBe('?ux_preview=1&interval=1m&symbol=000001.SH&share_asof_mode=display_compat')
+  })
+
+  it('P2② 显式 chart_workspace=0 + interval=1m：严格回退经典页，经典图正常、0 工作区', async () => {
+    await renderIndices(
+      '/indices?ux_preview=1&chart_workspace=0&interval=1m&symbol=000001.SH',
+      false,
+      <LocationProbe />,
+    )
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(searchOfHost()).toBe('?ux_preview=1&chart_workspace=0&interval=1m&symbol=000001.SH')
+  })
+
+  it('P3-2 非核心指数 000300.SH：不静默改写 URL、0 K 线请求、提示四只并可一键跳转', async () => {
+    await renderIndices('/indices?ux_preview=1&symbol=000300.SH', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    const alert = host.querySelector('[data-testid="ux1c-indices-unsupported"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('data-ux1c-chart-state')).toBe('unsupported_symbol')
+    expect(alert!.getAttribute('data-ux1c-symbol')).toBe('000300.SH')
+    const text = alert!.textContent ?? ''
+    expect(text).toContain('000300.SH')
+    expect(text).toContain('000001.SH')
+    expect(text).toContain('399001.SZ')
+    expect(text).toContain('399006.SZ')
+    expect(text).toContain('000680.SH')
+    expect(text).toContain('上证指数')
+    expect(text).toContain('深证成指')
+    expect(text).toContain('创业板指')
+    expect(text).toContain('科创综指')
+    for (const symbol of ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH']) {
+      expect(host.querySelector(`[data-testid="ux1c-indices-unsupported-jump-${symbol}"]`)).not.toBeNull()
+    }
+    expect(klineCalls()).toEqual([])
+    expect(searchOfHost()).toBe('?ux_preview=1&symbol=000300.SH')
+
+    const jump = host.querySelector('[data-testid="ux1c-indices-unsupported-jump-000001.SH"]') as HTMLButtonElement
+    await act(async () => { jump.click() })
+    await settle(8)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SH')
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(host.querySelector('[data-testid="ux1c-indices-unsupported"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    const calls = klineCalls().filter(path => path.startsWith('/api/kline/daily') && path.includes('symbol=000001.SH'))
+    expect(calls.length).toBeGreaterThanOrEqual(1)
+    expect(calls.length).toBeLessThanOrEqual(2)
+  })
+
+  it('顺修 ON：指数主网格为 split 响应式类名（窄屏零横溢前提）', async () => {
+    await renderIndices('/indices?ux_preview=1&symbol=000001.SH')
+    const onGrid = host.querySelector('aside')?.parentElement
+    expect(onGrid?.className ?? '').toContain('grid-cols-1')
+    expect(onGrid?.className ?? '').toContain('lg:grid-cols-[15rem_1fr]')
+    expect(onGrid?.className ?? '').not.toContain('grid-cols-[15rem_1fr] gap-4')
+  })
+
+  it('顺修 OFF：指数主网格保持原 grid-cols-[15rem_1fr] gap-4', async () => {
+    await renderIndices('/indices')
+    const offGrid = host.querySelector('aside')?.parentElement
+    expect(offGrid?.className ?? '').toBe('grid grid-cols-[15rem_1fr] gap-4')
+  })
+})
