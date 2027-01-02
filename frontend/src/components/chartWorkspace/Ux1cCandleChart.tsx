@@ -9,6 +9,7 @@
  */
 import { useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { ux1cMarkerBarIndex, type Ux1cWorkspaceInterval } from '@/lib/ux1cChartWorkspace'
+import type { Ux1cChartThemeOptions } from './ux1cChartThemeOptions'
 
 export interface Ux1cCandleDatum {
   readonly time: string
@@ -55,6 +56,8 @@ const CHART_STYLE: CSSProperties = {
   background: 'transparent',
 }
 
+const DEFAULT_CROSSHAIR_COLOR = 'rgba(113,113,122,0.9)'
+
 function computeScale(bars: readonly Ux1cCandleDatum[], lines: readonly Ux1cOverlayLineDatum[]): { min: number; max: number } {
   let min = Number.POSITIVE_INFINITY
   let max = Number.NEGATIVE_INFINITY
@@ -84,6 +87,8 @@ export interface Ux1cCandleChartProps {
   readonly onCrosshairChange: (index: number | null) => void
   readonly onPointerCancelReset: () => void
   readonly testId?: string
+  /** theme/options adapter 注入的图表主题（缺省 null：保持既有默认外观，物理零差异） */
+  readonly theme?: Ux1cChartThemeOptions | null
 }
 
 export function Ux1cCandleChart({
@@ -95,6 +100,7 @@ export function Ux1cCandleChart({
   onCrosshairChange,
   onPointerCancelReset,
   testId = 'ux1c-candle-chart',
+  theme = null,
 }: Ux1cCandleChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -162,16 +168,21 @@ export function Ux1cCandleChart({
       top: 0,
       bottom: 0,
       width: 1,
-      background: 'rgba(113,113,122,0.9)',
+      background: theme?.crosshairLine ?? DEFAULT_CROSSHAIR_COLOR,
       minWidth: 1,
     }
     : null
+
+  const containerStyle: CSSProperties = theme === null
+    ? CHART_STYLE
+    : { ...CHART_STYLE, background: theme.canvasBackground }
 
   return (
     <div
       ref={containerRef}
       data-testid={testId}
-      style={CHART_STYLE}
+      data-ux1c-chart-theme={theme === null ? undefined : theme.mode}
+      style={containerStyle}
       role="img"
       aria-label="K线主图（只读）"
       onPointerDown={handlePointerDown}

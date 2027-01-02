@@ -56,6 +56,7 @@ vi.mock('@/components/EChartsIntraday', () => ({
 
 import { Indices } from './Indices'
 import { ApiError } from '@/lib/api/core'
+import { Ux4CanonicalProvider, useUx4CanonicalContext, type Ux4CanonicalContextValue } from '@/lib/ux4CanonicalContext'
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
@@ -139,9 +140,49 @@ function LocationProbe() {
   return <div data-testid="location-search" data-search={location.search} />
 }
 
+function searchOfHost(): string {
+  return host.querySelector('[data-testid="location-search"]')?.getAttribute('data-search') ?? ''
+}
+
 function NavProbe({ to }: { to: string }) {
   const navigate = useNavigate()
   return <button data-testid="nav-to" onClick={() => navigate(to)}>nav</button>
+}
+
+function ContextCommitProbe({ seen, maxDistinct }: { seen: Ux4CanonicalContextValue[]; maxDistinct?: number }) {
+  const ctx = useUx4CanonicalContext()
+  seen.push(ctx)
+  if (maxDistinct !== undefined && new Set(seen).size > maxDistinct) {
+    throw new Error('indices switch loop detected')
+  }
+  return (
+    <div
+      data-testid="canonical-probe"
+      data-route={ctx.route}
+      data-symbol={ctx.symbol ?? ''}
+    />
+  )
+}
+
+/** 外部路由切换 + 浏览器前进/后退探针（PR-UX4-4 R3 P2-2）。 */
+function HistoryNavProbe() {
+  const navigate = useNavigate()
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="nav-to-399001"
+        onClick={() => navigate('/indices?symbol=399001.SZ&as_of=2026-12-30&ux_preview=1')}
+      />
+      <button
+        type="button"
+        data-testid="nav-to-000001"
+        onClick={() => navigate('/indices?symbol=000001.SH&as_of=2026-12-30&ux_preview=1')}
+      />
+      <button type="button" data-testid="nav-back" onClick={() => navigate(-1)} />
+      <button type="button" data-testid="nav-forward" onClick={() => navigate(1)} />
+    </div>
+  )
 }
 
 let host: HTMLDivElement
@@ -173,6 +214,14 @@ async function renderIndices(entry: string, withQuoteStream = false, extra?: Rea
   await settle()
 }
 
+/** PR-UX4-4：点击顶部胶囊「经典图表」，原地单实例切回经典指数图（卸载工作区，不改写 URL）。 */
+async function clickClassicChart() {
+  const btn = host.querySelector('[data-testid="ux1c-view-classic"]') as HTMLButtonElement | null
+  expect(btn).not.toBeNull()
+  await act(async () => { btn!.click() })
+  await settle(4)
+}
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   net.calls.length = 0
@@ -199,6 +248,137 @@ afterEach(async () => {
   window.sessionStorage.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChartWorkspace', () => {
+  it('首条：仅 /indices?ux_preview=1 单实例进入工作区（经典图不并存）；切指数同步 URL；胶囊原地切回经典且参数不丢', async () => {
+    await renderIndices('/indices?ux_preview=1', false, <LocationProbe />)
+
+    // 单实例互斥：仅 Ux1cChartWorkspace，经典指数图与经典 index-* 查询 0 挂载
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
+      .toBe('workspace')
+    const cacheKeys = client.getQueryCache().getAll().map(query => query.queryKey)
+    expect(cacheKeys.some(key => key[0] === 'index-daily' || key[0] === 'index-minute')).toBe(false)
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily') || path.startsWith('/api/index/minute')))
+      .toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+
+    // 入口种子参数保留 + symbol / adjustment 收敛参数写入 URL
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe(SYMBOL)
+
+    // 工作区内切指数（核心四只第二只）→ URL symbol 同步 + 单实例保持
+    const rows = host.querySelectorAll('[data-testid="ux1c-symbol-row"]')
+    expect(rows).toHaveLength(4)
+    await act(async () => { (rows[1] as HTMLButtonElement).click() })
+    await settle(6)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(net.calls.some(path => path.startsWith('/api/kline/daily') && path.includes('symbol=399001.SZ'))).toBe(true)
+
+    // 胶囊「经典图表」：原地单实例切回（工作区卸载、经典挂载），URL 收敛参数完整保留
+    await clickClassicChart()
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+
+    // 再点「专业图表工作区」秒切回（仍单实例）
+    const wsBtn = host.querySelector('[data-testid="ux1c-view-workspace"]') as HTMLButtonElement
+    expect(wsBtn).not.toBeNull()
+    await act(async () => { wsBtn.click() })
+    await settle(4)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+  })
+
+  it('叠加 &chart_workspace=0 或 local 显式 0：?ux_preview=1 仍严格回退经典指数页、0 工作区挂载', async () => {
+    await renderIndices('/indices?ux_preview=1&chart_workspace=0', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toHaveLength(1)
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+
+    await act(async () => root.unmount())
+    client.clear()
+    host.remove()
+    window.sessionStorage.clear()
+    expect(trySetRawStorageItem('tf-ui-v9-chart-workspace', '0')).toBe(true)
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+    net.calls.length = 0
+    await renderIndices('/indices?ux_preview=1', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+  })
+
+  it('完全默认无参数无存储：严格 OFF 物理四零（0 工作区 DOM、0 存储写入、0 额外 fetch）', async () => {
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem')
+    await renderIndices('/indices')
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(setSpy).not.toHaveBeenCalled()
+    expect(getSpy.mock.calls.filter(args => String(args[0]).startsWith('tf-ui-v9-chart-workspace'))).toEqual([])
+    expect(window.sessionStorage.length).toBe(0)
+    // 0 额外 fetch：仅既有 index-* 请求，无 kline / monitor-rules / watchlist
+    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/monitor-rules'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/watchlist'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toHaveLength(1)
+  })
+
+  it('canonical context 同事务单帧同步：wrap Ux4CanonicalProvider，初始化与工作区切指数后 route/symbol/asOf/adjustment/strictPit/dataStatus 一致', async () => {
+    const seen: Ux4CanonicalContextValue[] = []
+    function CanonicalProbe() {
+      const ctx = useUx4CanonicalContext()
+      seen.push(ctx)
+      return (
+        <div
+          data-testid="canonical-probe"
+          data-route={ctx.route}
+          data-symbol={ctx.symbol ?? ''}
+          data-share-asof-mode={ctx.shareAsofMode}
+          data-adjustment={ctx.adjustment}
+          data-strict-pit={String(ctx.strictPit)}
+          data-data-status={ctx.dataStatus}
+        />
+      )
+    }
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/indices?ux_preview=1']}>
+          <QueryClientProvider client={client}>
+            <Ux4CanonicalProvider>
+              <Indices />
+              <CanonicalProbe />
+            </Ux4CanonicalProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      )
+    })
+    await settle()
+    const probe = () => host.querySelector('[data-testid="canonical-probe"]')
+    expect(probe()?.getAttribute('data-route')).toBe('/indices')
+    expect(probe()?.getAttribute('data-symbol')).toBe(SYMBOL)
+    expect(probe()?.getAttribute('data-share-asof-mode')).toBe('display_compat')
+    expect(probe()?.getAttribute('data-strict-pit')).toBe('false')
+    expect(probe()?.getAttribute('data-adjustment')).toBe('none')
+    expect(['fresh', 'reconnecting']).toContain(probe()?.getAttribute('data-data-status'))
+
+    const rows = host.querySelectorAll('[data-testid="ux1c-symbol-row"]')
+    await act(async () => { (rows[1] as HTMLButtonElement).click() })
+    await settle(6)
+    expect(probe()?.getAttribute('data-symbol')).toBe('399001.SZ')
+    expect(seen.at(-1)?.symbol).toBe('399001.SZ')
+  })
 })
 
 describe('(a) 默认 OFF 物理四零零回归：Indices.tsx', () => {
@@ -233,15 +413,17 @@ describe('(a) 默认 OFF 物理四零零回归：Indices.tsx', () => {
     expect(host.querySelector('[data-ux1c-chart-state]')).toBeNull()
   })
 
-  it('?ux_preview=1 与 tf-ux-1b-theme 绝不隐式开启（仍走 index-* 旧键）', async () => {
+  it('PR-UX4-4：?ux_preview=1 经单一预览 Store 派生 UX-1C ON → 单实例 Ux1cChartWorkspace（经典 index-* 查询不注册）', async () => {
     expect(trySetRawStorageItem('tf-ux-1b-theme', '1')).toBe(true)
     await renderIndices('/indices?ux_preview=1')
 
     const keys = client.getQueryCache().getAll().map(query => query.queryKey)
-    expect(keys.some(key => key[0] === 'kline')).toBe(false)
-    expect(keys.some(key => key[0] === 'index-daily')).toBe(true)
-    expect(net.calls.filter(path => path.startsWith('/api/kline'))).toEqual([])
-    expect(host.querySelector('[data-ux1c-bypass]')).toBeNull()
+    expect(keys.some(key => key[0] === 'kline')).toBe(true)
+    expect(keys.some(key => key[0] === 'index-daily')).toBe(false)
+    expect(keys.some(key => key[0] === 'index-minute')).toBe(false)
+    expect(host.querySelector('[data-testid="ux1c-chart-workspace"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
   })
 
   it('?chart_workspace=0 永久压过本地偏好 1：仍为 OFF，走旧键且 0 写入 chart 开关存储', async () => {
@@ -358,6 +540,7 @@ describe('(d) ON 态历史 display_compat 与 strict_pit', () => {
     await renderIndices(
       '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const days = host.querySelector('[data-testid="mock-candlestick"]')?.getAttribute('data-days')
     expect(days).toBe('2026-05-29,2026-06-01')
     expect(days).not.toContain('2026-06-02')
@@ -530,6 +713,7 @@ describe('(f) ON 态分时旁路门控：指数分钟查询经 parseChartStateV1
     await renderIndices(
       '/indices?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=forward',
     )
+    await clickClassicChart()
     // 日 K 仍走收敛后的 klineDailyQueryOptions（key 10 维，含四维 PIT 尾）
     const klineKey = client.getQueryCache().getAll()
       .map(query => query.queryKey)
@@ -632,6 +816,7 @@ describe('(g) R2 P1：ON 态切换指数只更新 symbol，完整保留全部收
       false,
       <LocationProbe />,
     )
+    await clickClassicChart()
 
     const target = Array.from(host.querySelectorAll('aside button'))
       .find(button => button.textContent?.includes('399001.SZ')) as HTMLButtonElement | undefined
@@ -706,6 +891,7 @@ describe('(h) R2 P2-2：ON 态 as_of 向前收窄，渲染期即 0 次越界分�
         <NavProbe to={narrower} />
       </>
     ))
+    await clickClassicChart()
 
     // 初始选中最新日 2026-06-03；再点选合法的 2026-06-02（此时 as_of=2026-06-03）
     const dayBtn = host.querySelector('[data-mock-day="2026-06-02"]') as HTMLButtonElement | null
@@ -754,13 +940,15 @@ describe('(i) R2 P3-1：ON 态手动同步指数日K后失效收敛 kline key �
     await renderIndices(
       '/indices?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none&symbol=000001.SH',
     )
-    const klineKey = client.getQueryCache().getAll()
-      .map(query => query.queryKey)
-      .find(key => key[0] === 'kline')
+    await clickClassicChart()
+    // 单实例：工作区视图已卸载，当前激活（有 observer）的收敛 kline 查询即经典视图这一条
+    const activeKline = client.getQueryCache().getAll()
+      .find(query => query.queryKey[0] === 'kline' && query.getObserversCount() > 0)
+    const klineKey = activeKline?.queryKey
     expect(klineKey).toBeDefined()
-    expect(klineKey).toHaveLength(10)
+    expect(klineKey!).toHaveLength(10)
     const klineBefore = net.calls.filter(path => path.startsWith('/api/kline/daily')).length
-    expect(klineBefore).toBe(1)
+    expect(klineBefore).toBeGreaterThanOrEqual(1)
 
     const invSpy = vi.spyOn(client, 'invalidateQueries')
     const syncBtn = Array.from(host.querySelectorAll('button'))
@@ -782,7 +970,7 @@ describe('(i) R2 P3-1：ON 态手动同步指数日K后失效收敛 kline key �
 })
 
 describe('(j) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
-  it('Indices ON 日 K 422：仅 1 次收敛请求、0 旧接口降级、role=alert 原样中文 detail', async () => {
+  it('Indices ON 日 K 422：每视图单实例 1 次收敛请求、0 旧接口降级、role=alert 原样中文 detail', async () => {
     const BACKEND_DETAIL = '后端 422 原始中文 detail：as_of 与复权口径不兼容（哨兵-422-indices）'
     net.handler = (path) => {
       if (path.startsWith('/api/kline/daily')) throw new ApiError(BACKEND_DETAIL, 422)
@@ -792,13 +980,17 @@ describe('(j) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
       '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat'
       + '&adjustment=none&symbol=000001.SH',
     )
+    // 工作区视图（默认）：单实例 1 次收敛请求（422 不重试）
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+    await clickClassicChart()
 
     const alert = host.querySelector('[data-ux1c-kline-error="indices-daily"]')
     expect(alert).not.toBeNull()
     expect(alert!.getAttribute('role')).toBe('alert')
     expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
     expect(alert!.textContent).toBe(BACKEND_DETAIL)
-    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+    // 经典视图切回后再发 1 次收敛请求（共 2 次 = 工作区 1 + 经典 1；绝不 422 降级重发 / 双渲染叠加）
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(2)
     expect(net.calls.filter(path => path.startsWith('/api/index/daily'))).toEqual([])
     expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
   })
@@ -812,9 +1004,174 @@ describe('(j) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
       '/indices?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat'
       + '&adjustment=none&symbol=000001.SH',
     )
+    await clickClassicChart()
     const alert = host.querySelector('[data-ux1c-kline-error="indices-daily"]')
     expect(alert).not.toBeNull()
     expect(alert!.textContent).toBe('指数日K加载失败')
     expect(alert!.textContent).not.toContain('Unprocessable')
+  })
+})
+
+describe('(0b) PR-UX4-4 R2 回归清零（P2 interval_blocked / P3-2 非核心指数 / 顺修窄屏类名）', () => {
+  const klineCalls = () => net.calls.filter(path => path.startsWith('/api/kline/'))
+
+  it('P2① ON 态 interval=1m：工作区被 interval_blocked 阻断，0 K 线请求，URL 原样保留', async () => {
+    const entry = '/indices?ux_preview=1&interval=1m&symbol=000001.SH&share_asof_mode=display_compat'
+    await renderIndices(entry, false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
+      .toBe('blocked')
+    const alert = host.querySelector('[role="alert"][data-ux1c-chart-state="interval_blocked"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toContain('interval')
+    expect(alert!.textContent).toContain('1m')
+    expect(alert!.textContent).toContain('未发出任何 K 线')
+    expect(alert!.textContent).toContain('未降级展示为日 K')
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
+    expect(klineCalls()).toEqual([])
+    expect(searchOfHost()).toBe('?ux_preview=1&interval=1m&symbol=000001.SH&share_asof_mode=display_compat')
+  })
+
+  it('P2② 显式 chart_workspace=0 + interval=1m：严格回退经典页，经典图正常、0 工作区', async () => {
+    await renderIndices(
+      '/indices?ux_preview=1&chart_workspace=0&interval=1m&symbol=000001.SH',
+      false,
+      <LocationProbe />,
+    )
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(searchOfHost()).toBe('?ux_preview=1&chart_workspace=0&interval=1m&symbol=000001.SH')
+  })
+
+  it('P3-2 非核心指数 000300.SH：不静默改写 URL、0 K 线请求、提示四只并可一键跳转', async () => {
+    await renderIndices('/indices?ux_preview=1&symbol=000300.SH', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    const alert = host.querySelector('[data-testid="ux1c-indices-unsupported"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.getAttribute('data-ux1c-chart-state')).toBe('unsupported_symbol')
+    expect(alert!.getAttribute('data-ux1c-symbol')).toBe('000300.SH')
+    const text = alert!.textContent ?? ''
+    expect(text).toContain('000300.SH')
+    expect(text).toContain('000001.SH')
+    expect(text).toContain('399001.SZ')
+    expect(text).toContain('399006.SZ')
+    expect(text).toContain('000680.SH')
+    expect(text).toContain('上证指数')
+    expect(text).toContain('深证成指')
+    expect(text).toContain('创业板指')
+    expect(text).toContain('科创综指')
+    for (const symbol of ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH']) {
+      expect(host.querySelector(`[data-testid="ux1c-indices-unsupported-jump-${symbol}"]`)).not.toBeNull()
+    }
+    expect(klineCalls()).toEqual([])
+    expect(searchOfHost()).toBe('?ux_preview=1&symbol=000300.SH')
+
+    const jump = host.querySelector('[data-testid="ux1c-indices-unsupported-jump-000001.SH"]') as HTMLButtonElement
+    await act(async () => { jump.click() })
+    await settle(8)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SH')
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(host.querySelector('[data-testid="ux1c-indices-unsupported"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    const calls = klineCalls().filter(path => path.startsWith('/api/kline/daily') && path.includes('symbol=000001.SH'))
+    expect(calls.length).toBeGreaterThanOrEqual(1)
+    expect(calls.length).toBeLessThanOrEqual(2)
+  })
+
+  it('顺修 ON：指数主网格为 split 响应式类名（窄屏零横溢前提）', async () => {
+    await renderIndices('/indices?ux_preview=1&symbol=000001.SH')
+    const onGrid = host.querySelector('aside')?.parentElement
+    expect(onGrid?.className ?? '').toContain('grid-cols-1')
+    expect(onGrid?.className ?? '').toContain('lg:grid-cols-[15rem_1fr]')
+    expect(onGrid?.className ?? '').not.toContain('grid-cols-[15rem_1fr] gap-4')
+  })
+
+  it('顺修 OFF：指数主网格保持原 grid-cols-[15rem_1fr] gap-4', async () => {
+    await renderIndices('/indices')
+    const offGrid = host.querySelector('aside')?.parentElement
+    expect(offGrid?.className ?? '').toBe('grid grid-cols-[15rem_1fr] gap-4')
+  })
+
+  it('P2-2 ON 态同页 URL 换指数：URL 为唯一渲染键，外部导航/后退/前进稳定无循环，提交与请求有界', async () => {
+    const seen: Ux4CanonicalContextValue[] = []
+    // 循环回归护栏：异常回归时在最多次请求/提交处直接失败，避免渲染死循环拖死测试进程
+    net.handler = (path) => {
+      if (net.calls.length > 20) throw new Error('indices switch loop detected')
+      return respondDefault(path)
+    }
+    const entry = '/indices?symbol=000001.SH&as_of=2026-12-30&ux_preview=1'
+      + '&share_asof_mode=display_compat&adjustment=none'
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={[entry]}>
+          <QueryClientProvider client={client}>
+            <Ux4CanonicalProvider>
+              <Indices />
+              <ContextCommitProbe seen={seen} maxDistinct={20} />
+              <HistoryNavProbe />
+              <LocationProbe />
+            </Ux4CanonicalProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      )
+    })
+    await settle(10)
+    const canonicalSymbol = () => host.querySelector('[data-testid="canonical-probe"]')?.getAttribute('data-symbol') ?? ''
+    const activeRowText = () => host.querySelector('[data-testid="ux1c-symbol-row"][aria-current="true"]')?.textContent ?? ''
+    const klineTotal = () => net.calls.filter(path => path.startsWith('/api/kline/')).length
+    const dailyFor = (symbol: string) => net.calls
+      .filter(path => path.startsWith('/api/kline/daily') && path.includes(`symbol=${symbol}`))
+    expect(canonicalSymbol()).toBe('000001.SH')
+    expect(activeRowText()).toContain('000001.SH')
+    const baselineSeen = seen.length
+    const baselineRequests = klineTotal()
+    expect(baselineSeen).toBeGreaterThan(0)
+
+    // 外部导航切到 399001.SZ：静置 700ms 无回弹循环，提交次数与 K 线请求严格有界
+    await act(async () => { (host.querySelector('[data-testid="nav-to-399001"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)) })
+    await settle(6)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+    expect(activeRowText()).toContain('399001.SZ')
+    const distinctCommits = new Set(seen.slice(baselineSeen).filter(ctx => ctx !== seen[baselineSeen - 1])).size
+    expect(distinctCommits).toBeGreaterThan(0)
+    expect(distinctCommits).toBeLessThanOrEqual(6)
+    expect(dailyFor('399001.SZ').length).toBeLessThanOrEqual(2)
+    const afterFirst = klineTotal()
+    expect(afterFirst - baselineRequests).toBeLessThanOrEqual(2)
+
+    // 追加静置：不再有额外请求、URL/上下文不回弹
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+    await settle(4)
+    expect(klineTotal()).toBe(afterFirst)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+
+    // 浏览器后退 → 000001.SH：立即切换且请求收敛
+    await act(async () => { (host.querySelector('[data-testid="nav-back"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SH')
+    expect(canonicalSymbol()).toBe('000001.SH')
+    expect(activeRowText()).toContain('000001.SH')
+    const afterBack = klineTotal()
+    expect(afterBack - afterFirst).toBeLessThanOrEqual(1)
+
+    // 浏览器前进 → 399001.SZ
+    await act(async () => { (host.querySelector('[data-testid="nav-forward"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+    expect(activeRowText()).toContain('399001.SZ')
+    expect(klineTotal() - afterBack).toBeLessThanOrEqual(1)
   })
 })
