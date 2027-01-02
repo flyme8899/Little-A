@@ -833,6 +833,7 @@ export function Ux1cChartWorkspace({
             eventMarkers={visibleEventMarkers}
             crosshairIndex={crosshairIndex}
             theme={themeOptions}
+            symbol={symbol}
             onCrosshairChange={(idx) => {
               // Space 锁定期间 pointerdown/move/up 一律不改写十字星（仅 pointercancel 或解锁后生效）
               if (crosshairLocked) return
