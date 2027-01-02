@@ -166,10 +166,11 @@ describe('Layout × master UX 体验预览集成（33 路由/Outlet 零破坏红
     expect(hrefs).toContain('/news-hub-v2')
 
     // Ctrl+K 打开命令面板，再 Escape 关闭
+    // UX-4 规则 1：?ux_preview=1 同时派生 UX-1B 主题 ON，命令面板经 Portal 渲染到 #la-overlay-root（document 范围断言）
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
-    expect(host.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull()
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
-    expect(host.querySelector('[data-testid="ux-command-palette"]')).toBeNull()
+    expect(document.querySelector('[data-testid="ux-command-palette"]')).toBeNull()
 
     // 一键切回经典
     const exitBtn = Array.from(host.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '体验预览中，切回经典') as HTMLButtonElement
@@ -209,11 +210,11 @@ describe('Layout × master UX 体验预览集成（33 路由/Outlet 零破坏红
     expect(bottomNav().className).toContain('pointer-events-none')
 
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })) })
-    expect(host.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull()
     expect(bottomNav().getAttribute('aria-hidden')).toBeNull()
 
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
-    expect(host.querySelector('[data-testid="ux-command-palette"]')).toBeNull()
+    expect(document.querySelector('[data-testid="ux-command-palette"]')).toBeNull()
   })
 
   it('P3-1：移动端 5 槽底栏复用 isV9ItemTargetActive，精确区分 /dsa?section=screening 与 /dsa?section=dashboard', () => {

@@ -64,7 +64,7 @@ afterEach(() => {
 describe('tf-ux-2-decision-drawer 独立默认 OFF 开关', () => {
   it('纯函数优先级：URL > session ?? local > 默认 false；显式 OFF 永久优先于 ?ux_preview=1', () => {
     expect(resolveUxDecisionDrawerEnabled('', null, null)).toBe(false)
-    expect(resolveUxDecisionDrawerEnabled('?ux_preview=1', null, null)).toBe(false)
+    expect(resolveUxDecisionDrawerEnabled('?ux_preview=1', null, null)).toBe(true)
     expect(resolveUxDecisionDrawerEnabled('?ux_preview=1', '1', '0')).toBe(false)
     expect(resolveUxDecisionDrawerEnabled('?ux_preview=1&ux_drawer=0', '1', '1')).toBe(false)
     expect(resolveUxDecisionDrawerEnabled('?ux_preview=1&ux_drawer=1', '0', '0')).toBe(true)
@@ -75,11 +75,11 @@ describe('tf-ux-2-decision-drawer 独立默认 OFF 开关', () => {
     expect(resolveUxDecisionDrawerEnabled('?ux_drawer=1&ux_drawer=0', '1', null)).toBe(true)
   })
 
-  it('默认 OFF 时 0 存储写入；URL ?ux_drawer=1 开启并写 session；显式关闭后即使 ?ux_preview=1 仍关闭', () => {
-    const localWrites = vi.spyOn(Storage.prototype, 'setItem')
+  it('URL 种子不写 localStorage；?ux_preview=1 无覆盖时派生开启；显式关闭后即使 ?ux_preview=1 仍关闭', () => {
     const store = makeMemoryStore()
+    const localWrites = vi.spyOn(store, 'setItem')
     renderProbe(store, '?ux_preview=1&tf-ux-1b-theme=1')
-    expect(latest!.enabled).toBe(false)
+    expect(latest!.enabled).toBe(true)
     expect(localWrites).not.toHaveBeenCalled()
 
     renderProbe(store, '?ux_drawer=1')

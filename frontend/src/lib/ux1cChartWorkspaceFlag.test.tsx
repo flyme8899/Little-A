@@ -161,14 +161,25 @@ describe('UX-1C 开关：显式 0 永久优先与跨标签同步', () => {
     await second.unmount()
   })
 
-  it('?ux_preview=1 与 tf-ux-1b-theme 不得隐式打开图表工作区', async () => {
+  it('tf-ux-1b-theme 单独开启不派生图表工作区；?ux_preview=1 种子派生 ON 但显式 OFF 优先（UX-4 规则 1）', async () => {
     const store = makeMemStore()
-    const first = await renderFresh('?ux_preview=1', store.api)
-    expect(first.host.querySelector('#flag-state')!.textContent).toBe('false')
-    await first.unmount()
+    const themeOnly = await renderFresh('?tf-ux-1b-theme=1', store.api)
+    expect(themeOnly.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await themeOnly.unmount()
+    const seeded = await renderFresh('?ux_preview=1', store.api)
+    expect(seeded.host.querySelector('#flag-state')!.textContent).toBe('true')
+    await seeded.unmount()
+    const explicitOff = await renderFresh('?ux_preview=1&chart_workspace=0', store.api)
+    expect(explicitOff.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await explicitOff.unmount()
+    // sessionStorage 会话保态：同标签切页去掉 ux_preview 后预览态不掉；新会话清空后回到默认 OFF
     const second = await renderFresh('', store.api)
-    expect(second.host.querySelector('#flag-state')!.textContent).toBe('false')
+    expect(second.host.querySelector('#flag-state')!.textContent).toBe('true')
     await second.unmount()
+    window.sessionStorage.clear()
+    const fresh = await renderFresh('', store.api)
+    expect(fresh.host.querySelector('#flag-state')!.textContent).toBe('false')
+    await fresh.unmount()
   })
 
   it('显式开启写 localStorage 成功即清 sessionStorage 残留；跨标签 storage 同步翻转', async () => {
