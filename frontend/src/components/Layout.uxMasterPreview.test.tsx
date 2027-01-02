@@ -276,4 +276,77 @@ describe('Layout × master UX 体验预览集成（33 路由/Outlet 零破坏红
     expect(recoveringBanner.className).not.toContain(bottomToken)
     expect(recoveringBanner.className).toContain('bottom-4')
   })
+
+  it('UX5-1：移动端抽屉内搜索按钮先关抽屉再开命令面板；体验控制台一键回滚经典归零', () => {
+    layoutState.isDesktop = false
+    renderLayout('/?ux_preview=1')
+    const bottomNav = () => host.querySelector('[data-testid="ux-mobile-bottom-nav"]') as HTMLElement
+
+    const burger = host.querySelector('button[title="打开菜单"]') as HTMLButtonElement
+    act(() => burger.click())
+    expect(bottomNav().getAttribute('aria-hidden')).toBe('true')
+
+    const searchBtn = host.querySelector('[data-testid="ux5-nav-search"]') as HTMLButtonElement
+    expect(searchBtn).not.toBeNull()
+    act(() => searchBtn.click())
+    expect(document.querySelector('[data-testid="ux-command-palette"]')).not.toBeNull()
+    expect(bottomNav().getAttribute('aria-hidden')).toBeNull()
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+
+    // 打开移动抽屉，通过顶栏「体验控制台」触发一键回滚经典版
+    act(() => burger.click())
+    const ctrlBtn = Array.from(document.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === '体验控制台') as HTMLButtonElement
+    expect(ctrlBtn).toBeTruthy()
+    act(() => ctrlBtn.click())
+    const rollback = document.querySelector('[data-testid="ux4-preview-rollback"]') as HTMLButtonElement
+    expect(rollback).not.toBeNull()
+    act(() => rollback.click())
+
+    expect(host.querySelector('[data-testid="ux-scene-nav"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux-preview-topbar"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux5-quote-bar"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux5-footer-tools"]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux-mobile-bottom-nav"]')).toBeNull()
+    expect(outletLifecycle.mounts).toBe(1)
+    expect(outletLifecycle.unmounts).toBe(0)
+  })
+
+  it('UX5-1：移动 5 槽高亮覆盖 secondary / contextual / 动态 analysis / DSA 分区全谱系', () => {
+    const tree = buildUxSceneNavTree({
+      etfCenter: true,
+      newsHubV2: true,
+      analysisMenus: [{ id: 'alpha_1', label: '自定义阿尔法' }],
+    })
+    const cases: Array<[string, string, string]> = [
+      ['/financials', '', 'market'],
+      ['/backtest', '?tab=strategy', 'review'],
+      ['/signals', '', 'review'],
+      ['/backtest', '?tab=robustness', 'review'],
+      ['/regime', '', 'today'],
+      ['/hot-events', '', 'today'],
+      ['/analysis/alpha_1', '', 'discover'],
+      ['/dsa', '?section=etf', 'execute'],
+      ['/dsa', '?section=screening', 'discover'],
+      ['/dsa', '?section=backtest', 'review'],
+      ['/dsa', '?section=invalid', 'review'],
+    ]
+    for (const [path, search, expected] of cases) {
+      expect(activeUxBottomSceneId(tree, path, search)).toBe(expected)
+    }
+
+    // 底栏组件实渲染高亮（contextual / secondary 代表）
+    for (const [entry, expected] of [['/regime', 'today'], ['/financials', 'market'], ['/signals', 'review']] as const) {
+      act(() => root.unmount())
+      root = createRoot(host)
+      act(() => {
+        root.render(
+          <MemoryRouter initialEntries={[entry]}>
+            <UxMobileBottomNav tree={tree} />
+          </MemoryRouter>,
+        )
+      })
+      const active = Array.from(host.querySelectorAll('[data-testid="ux-mobile-bottom-nav"] [data-active="true"]')).map(el => el.getAttribute('data-slot'))
+      expect(active).toEqual([expected])
+    }
+  })
 })

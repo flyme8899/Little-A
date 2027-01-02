@@ -1,7 +1,7 @@
 import { Link, useLocation } from 'react-router-dom'
 import { Crosshair, Eye, LayoutDashboard, Radar, Sparkles } from 'lucide-react'
 import type { UxSceneNavTree } from '@/lib/uxSceneNavTree'
-import { isV9ItemTargetActive } from '@/lib/uiV9WorkspaceMap'
+import { isUxNavItemActive, resolveUxDsaBottomScene } from '@/lib/uxSceneNavTree'
 import { cn } from '@/lib/cn'
 import './ux0Preview.css'
 
@@ -13,12 +13,13 @@ const SLOT_ICONS = {
   execute: Radar,
 } as const
 
-/** 依据当前 pathname + search 计算激活的场景槽位（与单一导航树条目激活规则一致）。 */
+/** 依据当前 pathname + search 计算激活的场景槽位（覆盖 primary/secondary/contextual/feature_gated/dynamic 与 DSA 单入口）。 */
 export function activeUxBottomSceneId(tree: UxSceneNavTree, pathname: string, search = ''): string | null {
   for (const scene of tree.scenes) {
-    if (scene.items.some(item => isV9ItemTargetActive(item.to, pathname, search))) return scene.id
+    if (scene.items.some(item => isUxNavItemActive(item, pathname, search))) return scene.id
     if (scene.defaultTo === pathname) return scene.id
   }
+  if (pathname === '/dsa') return resolveUxDsaBottomScene(search)
   return null
 }
 

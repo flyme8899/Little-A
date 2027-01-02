@@ -1,101 +1,188 @@
-import { useState } from 'react'
+import { useState, type ComponentType, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { ChevronDown, ChevronRight, CornerUpLeft, Crosshair, Eye, LayoutDashboard, Radar, Sparkles } from 'lucide-react'
-import type { UxSceneId, UxSceneNavTree as UxSceneNavTreeData } from '@/lib/uxSceneNavTree'
-import { isV9ItemTargetActive } from '@/lib/uiV9WorkspaceMap'
+import { ChevronDown, ChevronRight, Bot } from 'lucide-react'
+import {
+  UX_DSA_ENTRY,
+  isUxNavItemActive,
+  uxSceneDefaultItems,
+  uxSceneMoreItems,
+  type UxSceneId,
+  type UxSceneNavItem,
+  type UxSceneNavTree as UxSceneNavTreeData,
+} from '@/lib/uxSceneNavTree'
 import { cn } from '@/lib/cn'
+import {
+  IconDashboard,
+  IconWatchlist,
+  IconPicker,
+  IconStrategy,
+  IconFactors,
+  IconBacktest,
+  IconStockFocus,
+  IconLadder,
+  IconConcept,
+  IconFinancials,
+  IconMonitor,
+  IconRegime,
+  IconHot,
+  IconFund,
+  IconAlert,
+  IconLots,
+  IconPaper,
+  IconSignals,
+  IconReview,
+  IconIndices,
+  IconData,
+  type BrandIconProps,
+} from '../BrandIcons'
 import './ux0Preview.css'
 
-const SCENE_ICONS: Record<UxSceneId, typeof Eye> = {
-  today: LayoutDashboard,
-  market: Eye,
-  discover: Crosshair,
-  review: Sparkles,
-  execute: Radar,
+const ICON_MAP: Record<string, ComponentType<BrandIconProps>> = {
+  IconDashboard,
+  IconWatchlist,
+  IconPicker,
+  IconStrategy,
+  IconFactors,
+  IconBacktest,
+  IconStockFocus,
+  IconLadder,
+  IconConcept,
+  IconFinancials,
+  IconMonitor,
+  IconRegime,
+  IconHot,
+  IconFund,
+  IconAlert,
+  IconLots,
+  IconPaper,
+  IconSignals,
+  IconReview,
+  IconIndices,
+  IconData,
+}
+
+function resolveIcon(iconKey: string): ComponentType<BrandIconProps> {
+  return ICON_MAP[iconKey] ?? IconDashboard
 }
 
 export interface UxSceneNavTreeProps {
   tree: UxSceneNavTreeData
   collapsed?: boolean
   onNavigate?: () => void
-  onExitToClassic: () => void
+  /** 兼容外部旧调用签名保留；切回经典统一走顶栏「体验控制台」或「体验预览中」，树内不再渲染大按钮。 */
+  onExitToClassic?: () => void
+  /** 活体状态插槽：挂在「盯盘监控」`/monitor` 上，由 Layout 注入既有 `<MonitorBadge />`，零新增请求。 */
+  monitorBadge?: (active: boolean) => ReactNode
+  /** DSA 入口装饰（如来自 extensionNav 的可达状态点 Accessory），通过通用 props 注入，严禁硬编码 import。 */
+  dsaAccessory?: ComponentType
 }
 
-/** 桌面侧栏与移动抽屉共用的单一 5 场景导航渲染组件（数据源均为 uxSceneNavTree 模块）。 */
-export function UxSceneNavTree({ tree, collapsed = false, onNavigate, onExitToClassic }: UxSceneNavTreeProps) {
+/** 桌面侧栏与移动抽屉共用的单一 5 场景导航渲染组件（16 核心 + 更多折叠 + DSA 唯一单入口）。 */
+export function UxSceneNavTree({
+  tree,
+  collapsed = false,
+  onNavigate,
+  monitorBadge,
+  dsaAccessory,
+}: UxSceneNavTreeProps) {
   const location = useLocation()
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const { pathname, search } = location
+  const [openGroups, setOpenGroups] = useState<Partial<Record<UxSceneId, boolean>>>({})
+  const [openMore, setOpenMore] = useState<Partial<Record<UxSceneId, boolean>>>({})
+
+  const isDsaActive = pathname === '/dsa'
+  const DsaAccessory = dsaAccessory
+
+  const renderItem = (item: UxSceneNavItem) => {
+    const active = isUxNavItemActive(item, pathname, search)
+    const Icon = resolveIcon(item.iconKey)
+    return (
+      <Link
+        key={item.id}
+        to={item.to}
+        data-ux-item-to={item.to}
+        data-ux-tier={item.tier}
+        aria-current={active ? 'page' : undefined}
+        onClick={onNavigate}
+        className={cn('ux5-scene-item ux0-item-hover', active && 'ux5-is-active')}
+      >
+        <Icon size={16} className="ux5-item-icon" aria-hidden="true" />
+        <span className="ux5-item-label">{item.label}</span>
+        {item.canonicalTo === '/monitor' && monitorBadge && (
+          <span className="ux5-item-slot">{monitorBadge(active)}</span>
+        )}
+      </Link>
+    )
+  }
 
   return (
-    <div data-testid="ux-scene-nav" className="space-y-2 px-1 pb-2">
-      {tree.scenes.map(scene => {
-        const Icon = SCENE_ICONS[scene.id]
-        const isOpen = expanded[scene.id] !== false
-        const sceneActive = scene.items.some(c => isV9ItemTargetActive(c.to, location.pathname, location.search))
-          || location.pathname === scene.defaultTo
+    <div
+      data-testid="ux-scene-nav"
+      className="ux5-scene-tree space-y-1.5 text-[12px]"
+      data-collapsed={collapsed ? 'true' : 'false'}
+    >
+      {!collapsed && tree.scenes.map(scene => {
+        const sceneActive = scene.items.some(item => isUxNavItemActive(item, pathname, search))
+        const groupOpen = (openGroups[scene.id] ?? true) || sceneActive
+        const defaultItems = uxSceneDefaultItems(scene.items, pathname, search)
+        const moreItems = uxSceneMoreItems(scene.items)
+        const activeMore = moreItems.some(item => isUxNavItemActive(item, pathname, search))
+        const moreOpen = (openMore[scene.id] ?? false) || activeMore
+
         return (
-          <div key={scene.id} data-scene-id={scene.id} className="rounded-lg">
+          <div key={scene.id} data-scene-id={scene.id} className="ux5-scene-group min-w-0">
             <button
               type="button"
-              aria-expanded={isOpen}
-              aria-controls={`ux-scene-items-${scene.id}`}
               aria-label={`${scene.label}工作区`}
-              onClick={() => setExpanded(prev => ({ ...prev, [scene.id]: !isOpen }))}
-              title={scene.label}
-              className={cn(
-                'ux0-item-hover flex min-h-[44px] w-full items-center gap-2.5 rounded-btn px-2.5 text-sm font-semibold transition-colors',
-                collapsed ? 'justify-center px-0' : '',
-                sceneActive ? 'bg-accent/10 text-accent' : 'text-foreground',
-              )}
+              aria-expanded={groupOpen}
+              onClick={() => setOpenGroups(prev => ({ ...prev, [scene.id]: !groupOpen }))}
+              className="ux5-scene-group-btn ux0-item-hover"
             >
-              <Icon className={cn('h-4 w-4 shrink-0', sceneActive ? 'text-accent' : 'text-muted')} />
-              {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{scene.label}</span>}
-              {!collapsed && (isOpen ? <ChevronDown className="h-4 w-4 shrink-0 text-muted" /> : <ChevronRight className="h-4 w-4 shrink-0 text-muted" />)}
+              <span className="min-w-0 flex-1 truncate text-left">{scene.label}</span>
+              {groupOpen
+                ? <ChevronDown className="ux5-chevron" aria-hidden="true" />
+                : <ChevronRight className="ux5-chevron" aria-hidden="true" />}
             </button>
-            {isOpen && (
-              <div id={`ux-scene-items-${scene.id}`} className={cn('space-y-0.5', collapsed ? 'mt-1' : 'ml-3 border-l border-border/60 pl-1.5')}>
-                {scene.items.map(item => {
-                  const active = isV9ItemTargetActive(item.to, location.pathname, location.search)
-                  return (
-                    <Link
-                      key={`${scene.id}-${item.key}`}
-                      to={item.to}
-                      data-ux-item-to={item.to}
-                      aria-current={active ? 'page' : undefined}
-                      onClick={onNavigate}
-                      title={collapsed ? item.label : undefined}
-                      className={cn(
-                        'ux0-hover flex min-h-[44px] items-center rounded-btn text-sm leading-5 transition-colors',
-                        collapsed ? 'mx-auto w-11 justify-center px-0' : 'gap-2 px-2.5 py-1.5',
-                        active ? 'bg-accent/15 font-medium text-accent' : 'text-foreground/80',
-                      )}
+            {groupOpen && (
+              <div className="ux5-scene-group-items space-y-0">
+                {defaultItems.map(renderItem)}
+                {moreItems.length > 0 && (
+                  <>
+                    {moreOpen && moreItems.map(renderItem)}
+                    <button
+                      type="button"
+                      data-ux-more-for={scene.id}
+                      aria-expanded={moreOpen}
+                      onClick={() => setOpenMore(prev => ({ ...prev, [scene.id]: !moreOpen }))}
+                      className="ux5-scene-more-btn ux0-item-hover"
                     >
-                      {collapsed
-                        ? <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden />
-                        : <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', active ? 'bg-accent' : 'bg-muted/50')} aria-hidden />}
-                      {!collapsed && <span className="min-w-0 flex-1 break-words">{item.label}</span>}
-                    </Link>
-                  )
-                })}
+                      <span className="truncate">··· 更多 ({moreItems.length})</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
         )
       })}
-      <div className="border-t border-border/60 pt-2">
-        <button
-          type="button"
-          onClick={onExitToClassic}
-          title="体验预览中 · 切回经典"
-          aria-label="体验预览中 · 切回经典"
-          className={cn(
-            'ux0-hover flex min-h-[44px] items-center gap-2 rounded-btn border border-border/80 text-sm font-medium text-secondary',
-            collapsed ? 'mx-auto w-11 justify-center px-0' : 'w-full justify-center px-3',
-          )}
+
+      <div className="ux5-dsa-wrap">
+        <Link
+          to={UX_DSA_ENTRY.to}
+          data-ux-item-to={UX_DSA_ENTRY.to}
+          data-testid="ux5-dsa-entry"
+          aria-current={isDsaActive ? 'page' : undefined}
+          onClick={onNavigate}
+          className={cn('ux5-dsa-entry ux0-item-hover', isDsaActive && 'ux5-is-active')}
         >
-          <CornerUpLeft className="h-4 w-4 shrink-0" />
-          {!collapsed && <span>切回经典</span>}
-        </button>
+          <Bot size={16} className="ux5-item-icon" aria-hidden="true" />
+          <span className="ux5-item-label">{UX_DSA_ENTRY.label}</span>
+          {DsaAccessory && (
+            <span className="ux5-item-slot">
+              <DsaAccessory />
+            </span>
+          )}
+        </Link>
       </div>
     </div>
   )

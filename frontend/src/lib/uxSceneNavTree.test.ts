@@ -1,62 +1,137 @@
 import { describe, expect, it } from 'vitest'
-import { buildUxCommandAllowlist, buildUxSceneNavTree } from './uxSceneNavTree'
-import { getS1VisibleNavTree, isValidS1NavTarget, V9_DEFERRED_FEATURE_LABELS } from './uiV9WorkspaceMap'
-import { CORE_ROUTE_PATHS } from './coreRoutes'
+import { getS1VisibleNavTree } from './uiV9WorkspaceMap'
+import {
+  UX_NAV_MANIFEST,
+  UX_SCENE_META,
+  UX_SCENE_ORDER,
+  buildUxCommandAllowlist,
+  buildUxSceneNavTree,
+  isSafeAnalysisMenuId,
+} from './uxSceneNavTree'
+import { filterUxCommands } from '@/components/layout/UxCommandPalette'
 
-describe('uxSceneNavTree 五大场景单一导航树与命令 allowlist', () => {
-  it('仅 5 个场景且顺序与名称严格为 今日/看盘/发现/复盘/执行', () => {
-    const tree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
-    expect(tree.scenes.map(s => s.label)).toEqual(['今日', '看盘', '发现', '复盘', '执行'])
-    expect(tree.scenes.map(s => s.id)).toEqual(['today', 'market', 'discover', 'review', 'execute'])
-    for (const s of tree.scenes) {
-      expect(s.items.length).toBeGreaterThan(0)
-      expect(s.defaultTo.startsWith('/')).toBe(true)
+const CANONICAL_TIERS = ['primary', 'secondary', 'contextual', 'dsa_section', 'utility', 'command_only'] as const
+
+describe('UX5-1 单一权威 Manifest 与 48/48 数学守恒', () => {
+  it('精确 47 条 Manifest（45 canonical + 2 feature_gated），合并吸收后精确覆盖 S1 48/48 源 key 且 0 重复', () => {
+    const s1Keys = getS1VisibleNavTree().allChildren.map(item => item.key)
+    expect(s1Keys).toHaveLength(48)
+
+    const canonical = UX_NAV_MANIFEST.filter(e => (CANONICAL_TIERS as readonly string[]).includes(e.tier))
+    const gated = UX_NAV_MANIFEST.filter(e => e.tier === 'feature_gated')
+    expect(UX_NAV_MANIFEST).toHaveLength(47)
+    expect(canonical).toHaveLength(45)
+    expect(gated).toHaveLength(2)
+
+    const flatKeys = UX_NAV_MANIFEST.flatMap(e => e.mergedSourceKeys)
+    expect(flatKeys).toHaveLength(48)
+    expect(new Set(flatKeys).size).toBe(48)
+    expect(new Set(flatKeys)).toEqual(new Set(s1Keys))
+
+    const canonicalTos = canonical.map(e => e.canonicalTo)
+    expect(new Set(canonicalTos).size).toBe(45)
+    expect(new Set(UX_NAV_MANIFEST.map(e => e.id)).size).toBe(UX_NAV_MANIFEST.length)
+
+    // 三个去重合并点精确落位
+    expect(UX_NAV_MANIFEST.find(e => e.canonicalTo === '/fund-flow')!.mergedSourceKeys.sort()).toEqual(['0:/fund-flow', '6:/fund-flow'])
+    expect(UX_NAV_MANIFEST.find(e => e.canonicalTo === '/monitor')!.mergedSourceKeys.sort()).toEqual(['2:/monitor', '2:monitor-rules'])
+    expect(UX_NAV_MANIFEST.find(e => e.canonicalTo === '/dsa?section=etf')!.mergedSourceKeys.sort()).toEqual(['6:/dsa?section=etf', '7:/dsa?section=etf'])
+
+    // 括号全称只留在 sourceLabels，label 保持 2–6 字单行短名无括号
+    for (const e of UX_NAV_MANIFEST) {
+      const compact = e.label.replace(/\s+/g, '')
+      expect(compact.length).toBeGreaterThanOrEqual(2)
+      expect(compact.length).toBeLessThanOrEqual(6)
+      expect(e.label).not.toMatch(/[（(]/)
+      expect(e.sourceLabels).toContain(e.label)
+      for (const key of e.mergedSourceKeys) {
+        const src = getS1VisibleNavTree().allChildren.find(i => i.key === key)!
+        expect(e.sourceLabels).toContain(src.label)
+      }
     }
   })
 
-  it('完整覆盖 S1 全部 48 个可见入口且不增删改路由常量，零死链零虚构路由零 /dev 零延期标签', () => {
-    const tree = buildUxSceneNavTree({ etfCenter: true, newsHubV2: true })
-    const s1Keys = getS1VisibleNavTree().allChildren.map(c => c.key).sort()
-    const treeS1Keys = tree.allItems.map(c => c.key).filter(k => !k.endsWith(':/etf') && k !== '0:/news-hub-v2').sort()
-    expect(treeS1Keys).toEqual(s1Keys)
-    expect(CORE_ROUTE_PATHS.size).toBe(39)
+  it('精确分层计数：16 primary / 4 secondary / 2 contextual / 15 dsa_section / 3 utility / 5 command_only + 2 feature_gated', () => {
+    const count = (tier: string) => UX_NAV_MANIFEST.filter(e => e.tier === tier).length
+    expect(count('primary')).toBe(16)
+    expect(count('secondary')).toBe(4)
+    expect(count('contextual')).toBe(2)
+    expect(count('feature_gated')).toBe(2)
+    expect(count('dsa_section')).toBe(15)
+    expect(count('utility')).toBe(3)
+    expect(count('command_only')).toBe(5)
 
-    for (const item of tree.allItems) {
-      expect(isValidS1NavTarget(item.to)).toBe(true)
-      expect(item.to.startsWith('/dev')).toBe(false)
-      expect(V9_DEFERRED_FEATURE_LABELS).not.toContain(item.label)
-      expect(item.to).not.toContain('chart_ws')
-      expect(item.label).not.toContain('unknown')
-    }
-    // 除 /dsa（主仓已注册扩展路由，位于 S1 白名单内）与合法查询参数外，pathname 均属于 CORE_ROUTE_PATHS
-    for (const item of tree.allItems) {
-      const p = item.to.split('?')[0]
-      expect(p === '/dsa' || CORE_ROUTE_PATHS.has(p)).toBe(true)
-    }
+    const treeOff = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    expect(treeOff.scenes.map(s => s.id)).toEqual(['today', 'market', 'discover', 'review', 'execute'])
+    expect(UX_SCENE_ORDER).toEqual(['today', 'market', 'discover', 'review', 'execute'])
+    const byScene = (id: string, tier: string) => treeOff.scenes.find(s => s.id === id)!.items.filter(i => i.tier === tier)
+    expect(byScene('today', 'primary')).toHaveLength(2)
+    expect(byScene('market', 'primary')).toHaveLength(6)
+    expect(byScene('discover', 'primary')).toHaveLength(2)
+    expect(byScene('review', 'primary')).toHaveLength(3)
+    expect(byScene('execute', 'primary')).toHaveLength(3)
+    expect(treeOff.scenes.find(s => s.id === 'today')!.defaultTo).toBe(UX_SCENE_META.today.defaultTo)
   })
 
-  it('ETF 中心与资讯工作台仅在对应派生能力开启时进入导航树与命令 allowlist', () => {
-    const bothOff = buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: false, newsHubV2: false }))
-    expect(bothOff.some(c => c.to === '/etf')).toBe(false)
-    expect(bothOff.some(c => c.to === '/news-hub-v2')).toBe(false)
+  it('OFF 物理拦截：/dev 永不出现；/etf 与 /news-hub-v2 在 OFF 时侧栏与命令面板双双不可达，ON 时精确放行', () => {
+    const offTree = buildUxSceneNavTree({ etfCenter: false, newsHubV2: false })
+    const offCmd = buildUxCommandAllowlist(offTree)
+    expect(offCmd).toHaveLength(45)
+    expect(offCmd.some(c => c.to.includes('/dev'))).toBe(false)
+    expect(offCmd.some(c => c.to === '/etf' || c.to === '/news-hub-v2')).toBe(false)
+    expect(offTree.scenes.flatMap(s => s.items).some(i => i.to === '/etf' || i.to === '/news-hub-v2')).toBe(false)
 
-    const onlyEtf = buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: true, newsHubV2: false }))
-    expect(onlyEtf.some(c => c.to === '/etf')).toBe(true)
-    expect(onlyEtf.some(c => c.to === '/news-hub-v2')).toBe(false)
+    const onTree = buildUxSceneNavTree({ etfCenter: true, newsHubV2: true })
+    const onCmd = buildUxCommandAllowlist(onTree)
+    expect(onCmd).toHaveLength(47)
+    expect(onCmd.some(c => c.to === '/etf')).toBe(true)
+    expect(onCmd.some(c => c.to === '/news-hub-v2')).toBe(true)
+    expect(onCmd.some(c => c.to.includes('/dev'))).toBe(false)
 
-    const bothOn = buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: true, newsHubV2: true }))
-    expect(bothOn.some(c => c.to === '/etf')).toBe(true)
-    expect(bothOn.some(c => c.to === '/news-hub-v2')).toBe(true)
+    // 15 个 DSA section 与 5 个 command_only 全部在命令 allowlist 中
+    const dsaCmd = offCmd.filter(c => c.to.startsWith('/dsa?section='))
+    expect(dsaCmd).toHaveLength(15)
+    expect(new Set(dsaCmd.map(c => c.to)).size).toBe(15)
+    const cmdOnly = UX_NAV_MANIFEST.filter(e => e.tier === 'command_only').map(e => e.canonicalTo)
+    for (const to of cmdOnly) expect(offCmd.some(c => c.to === to)).toBe(true)
+
+    // 搜索词直达验证（合并份额/规则管理保留在关键词）
+    expect(filterUxCommands(offCmd, '决策仪表盘').map(c => c.to)).toContain('/dsa?section=dashboard')
+    expect(filterUxCommands(offCmd, 'ETF轮动').map(c => c.to)).toContain('/dsa?section=etf')
+    expect(filterUxCommands(offCmd, '份额与资金').map(c => c.to)).toContain('/fund-flow')
+    expect(filterUxCommands(offCmd, '规则管理').map(c => c.to)).toContain('/monitor')
+    expect(filterUxCommands(offCmd, 'kx').map(c => c.to)).toContain('/stock-analysis')
+    expect(filterUxCommands(offCmd, 'fp').map(c => c.to)).toContain('/review')
   })
 
-  it('命令 allowlist 按目标去重且永不包含图表工作区或 chart_ws 开关项', () => {
-    const list = buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: true, newsHubV2: true }))
-    const tos = list.map(c => c.to)
-    expect(new Set(tos).size).toBe(tos.length)
-    for (const c of list) {
-      expect(c.label).not.toContain('图表工作区')
-      expect(c.to).not.toContain('chart')
-      expect(c.keywords.join(' ')).not.toContain('chart_ws')
+  it('动态 /analysis/:menuId：合法 slug 放行侧栏 discover 末尾与命令 allowlist；非法 slug / 不可见项静默拒收且不进命令', () => {
+    const tree = buildUxSceneNavTree({
+      etfCenter: false,
+      newsHubV2: false,
+      analysisMenus: [
+        { id: 'my_factor-1', label: '我的因子页', visible: true },
+        { id: 'hidden_menu', label: '隐藏页', visible: false },
+        { id: '../etc/passwd', label: '越界', visible: true },
+        { id: 'a/b', label: '斜杠', visible: true },
+        { id: 'space id', label: '空格', visible: true },
+        { id: '中文slug', label: '中文', visible: true },
+        { id: 'bad?x=1', label: '查询注入', visible: true },
+        { id: '', label: '空', visible: true },
+      ],
+    })
+    const discover = tree.scenes.find(s => s.id === 'discover')!
+    const dyn = discover.items.filter(i => i.tier === 'dynamic')
+    expect(dyn.map(i => i.to)).toEqual(['/analysis/my_factor-1'])
+    // discover 末尾位置
+    expect(discover.items[discover.items.length - 1]!.to).toBe('/analysis/my_factor-1')
+
+    const cmd = buildUxCommandAllowlist(tree)
+    expect(cmd).toHaveLength(46)
+    expect(cmd.some(c => c.to === '/analysis/my_factor-1')).toBe(true)
+    for (const bad of ['../etc/passwd', 'a/b', 'space id', '中文slug', 'bad?x=1', '']) {
+      expect(isSafeAnalysisMenuId(bad)).toBe(false)
+      if (bad) expect(cmd.some(c => c.to.startsWith('/analysis/') && c.to.includes(encodeURIComponent(bad)))).toBe(false)
     }
+    expect(cmd.some(c => c.to.includes('hidden_menu') || c.to.includes('..') || c.to.includes('%'))).toBe(false)
   })
 })
