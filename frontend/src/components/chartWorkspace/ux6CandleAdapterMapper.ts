@@ -61,12 +61,19 @@ export function mapUx1cEventMarkersToChartMarkers(
   interval: Ux1cWorkspaceInterval,
   markers: readonly Ux1cEventMarkerDatum[],
 ): ChartMarker[] {
+  // 与 mapUx1cBarsToEChartsOhlc 完全相同的有限数守卫，避免锚点指向已被过滤的幽灵日期
+  const validBars = bars.filter(bar =>
+    Number.isFinite(bar.open) &&
+    Number.isFinite(bar.high) &&
+    Number.isFinite(bar.low) &&
+    Number.isFinite(bar.close),
+  )
   const result: ChartMarker[] = []
   for (const marker of markers) {
-    const idx = ux1cMarkerBarIndex(bars, marker.time, interval)
+    const idx = ux1cMarkerBarIndex(validBars, marker.time, interval)
     if (idx < 0) continue
     result.push({
-      date: bars[idx]!.time,
+      date: validBars[idx]!.time,
       kind: marker.color === 'up' ? 'buy' : marker.color === 'down' ? 'sell' : 'neutral',
       label: marker.label,
       color: UX6_OVERLAY_COLORS[marker.color],

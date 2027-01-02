@@ -72,7 +72,14 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('ResizeObserver', MockResizeObserver)
   if (typeof PointerEvent === 'undefined') {
-    vi.stubGlobal('PointerEvent', MouseEvent)
+    class JsdomPointerEvent extends MouseEvent {
+      readonly pointerType: string
+      constructor(type: string, init: MouseEventInit & { pointerType?: string } = {}) {
+        super(type, init)
+        this.pointerType = init.pointerType ?? ''
+      }
+    }
+    vi.stubGlobal('PointerEvent', JsdomPointerEvent)
   }
   initMock.mockClear()
   Object.values(chartMock).forEach(fn => fn.mockClear())
@@ -148,6 +155,20 @@ describe('PR-UX6-1A 纯函数映射层', () => {
     expect(findUx1cBarIndexByDate(BARS, 'not-exist')).toBeNull()
     expect(findUx1cBarIndexByDate(BARS, null)).toBeNull()
   })
+
+  it('mapUx1cEventMarkersToChartMarkers：唯一命中日期含 NaN 时返回空数组（不指向幽灵日期）', () => {
+    const invalidBars = [
+      { time: '2026-12-25', open: 10, high: 11, low: 9, close: 10.5, volume: 100 },
+      { time: '2026-12-26', open: Number.NaN, high: 12, low: 10, close: 11.5, volume: null },
+    ]
+    expect(mapUx1cBarsToEChartsOhlc(invalidBars)).toHaveLength(1)
+    expect(mapUx1cEventMarkersToChartMarkers(invalidBars, 'day', [
+      { time: '2026-12-26', label: '幽灵锚点', color: 'event' },
+    ])).toEqual([])
+    expect(mapUx1cEventMarkersToChartMarkers(invalidBars, 'day', [
+      { time: '2026-12-25', label: '有效锚点', color: 'event' },
+    ])).toEqual([{ date: '2026-12-25', kind: 'neutral', label: '有效锚点', color: '#2563eb', above: true }])
+  })
 })
 
 describe('PR-UX6-1A Canvas 引擎壳生命周期与契约', () => {
@@ -165,11 +186,39 @@ describe('PR-UX6-1A Canvas 引擎壳生命周期与契约', () => {
     try {
       const root = renderAdapter()
       const hostEl = host.querySelector('[data-testid="ux1c-candle-chart"]') as HTMLElement
-      const canvasDiv = hostEl.querySelector('div > div[style*="height"]') as HTMLElement
-      expect(canvasDiv.style.height).toBe('420px')
+      const firstCanvasDiv = hostEl.querySelector('div > div[style*="height"]') as HTMLElement
+      expect(firstCanvasDiv.style.height).toBe('420px')
+      expect(hostEl.style.height).toBe('420px')
       mqState.matches = true
       act(() => { listeners.forEach(fn => fn({ matches: true } as MediaQueryListEvent)) })
-      expect(canvasDiv.style.height).toBe('320px')
+      expect(hostEl.style.height).toBe('320px')
+      expect((hostEl.querySelector('div > div[style*="height"]') as HTMLElement).style.height).toBe('320px')
+      act(() => { root.unmount() })
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
+  })
+
+  it('P3-2：窄屏首帧直接 320px，0 次 420px → dispose → 320px 闪重建', () => {
+    const originalMatchMedia = window.matchMedia
+    const listeners = new Set<(event: MediaQueryListEvent) => void>()
+    const mqState = { matches: true }
+    const mq = {
+      get matches() { return mqState.matches },
+      media: '(max-width: 767px)',
+      addEventListener: (_type: string, fn: (event: MediaQueryListEvent) => void) => listeners.add(fn),
+      removeEventListener: (_type: string, fn: (event: MediaQueryListEvent) => void) => listeners.delete(fn),
+    } as unknown as MediaQueryList
+    window.matchMedia = vi.fn(() => mq) as typeof window.matchMedia
+    try {
+      const root = renderAdapter()
+      const hostEl = host.querySelector('[data-testid="ux1c-candle-chart"]') as HTMLElement
+      expect(hostEl.style.height).toBe('320px')
+      expect((hostEl.querySelector('div > div[style*="height"]') as HTMLElement).style.height).toBe('320px')
+      expect(initMock).toHaveBeenCalledTimes(1)
+      expect(chartMock.dispose).not.toHaveBeenCalled()
+      act(() => { listeners.forEach(fn => fn({ matches: true } as MediaQueryListEvent)) })
+      expect(chartMock.dispose).not.toHaveBeenCalled()
       act(() => { root.unmount() })
     } finally {
       window.matchMedia = originalMatchMedia
@@ -178,14 +227,109 @@ describe('PR-UX6-1A Canvas 引擎壳生命周期与契约', () => {
 
   it('onHoverDate 精确联动 onCrosshairChange + 无双信息条', () => {
     const onCrosshairChange = vi.fn()
-    renderAdapter({ onCrosshairChange })
+    const root = createRoot(host)
+    const stableTheme = { ...UX1C_CHART_THEME_DARK }
+    const stableOverlayLines = [{ price: 12.5, label: '观察计划位 p1', color: 'alert' as const }]
+    const stableEventMarkers = [{ time: '2026-12-26', label: '事件锚点 2026-12-26', color: 'event' as const }]
+    const stableBars = BARS as unknown as Parameters<typeof Ux1cCandleChart>[0]['bars']
+    const renderWithCrosshair = (crosshairIndex: number | null) => {
+      act(() => {
+        root.render(createElement(Ux1cCandleChart, {
+          bars: stableBars,
+          interval: 'day',
+          overlayLines: stableOverlayLines,
+          eventMarkers: stableEventMarkers,
+          crosshairIndex,
+          onCrosshairChange,
+          onPointerCancelReset: vi.fn(),
+          theme: stableTheme,
+        }))
+      })
+    }
+    renderWithCrosshair(null)
     const handler = chartMock.on.mock.calls.find(call => call[0] === 'updateAxisPointer')?.[1] as ((event: unknown) => void) | undefined
     expect(handler).toBeTypeOf('function')
-    expect(chartMock.on.mock.calls.some(call => call[0] === 'updateAxisPointer')).toBe(true)
     const hostEl = host.querySelector('[data-testid="ux1c-candle-chart"]') as HTMLElement
     expect(hostEl.querySelectorAll('.ux-info-bar, [data-testid*="info-bar"]').length).toBe(0)
     expect(hostEl.childElementCount).toBe(1)
     expect(onCrosshairChange).not.toHaveBeenCalled()
+    const setOptionBaseline = chartMock.setOption.mock.calls.length
+    act(() => { handler!({ axesInfo: [{ value: 1 }] }) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(1)
+    expect(chartMock.setOption.mock.calls.length - setOptionBaseline).toBe(0)
+    act(() => { handler!({ axesInfo: [{ value: 2 }] }) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(2)
+    act(() => { hostEl.firstElementChild!.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false })) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(null)
+    // 真正把 crosshairIndex 回灌给 adapter（workspace 的受控路径），断言 data-crosshair-index 精确同步
+    renderWithCrosshair(1)
+    expect(hostEl.getAttribute('data-crosshair-index')).toBe('1')
+    expect(hostEl.getAttribute('data-crosshair-active')).toBe('true')
+    renderWithCrosshair(null)
+    expect(hostEl.getAttribute('data-crosshair-active')).toBe('false')
+    expect(chartMock.setOption.mock.calls.length - setOptionBaseline).toBe(0)
+    act(() => { root.unmount() })
+  })
+
+  it('P1-1：mouse 指针不触发 host 线性覆写；非有限 OHLC 过滤后 indexFromClientX 与 onHoverDate 均映回原始 bars 下标', () => {
+    const invalidFirstBars = [
+      { time: '2026-12-24', open: Number.NaN, high: 11, low: 9, close: 10.5, volume: 100 },
+      ...BARS,
+    ] as unknown as Parameters<typeof Ux1cCandleChart>[0]['bars']
+    const onCrosshairChange = vi.fn()
+    const root = renderAdapter({ bars: invalidFirstBars, onCrosshairChange })
+    const hostEl = host.querySelector('[data-testid="ux1c-candle-chart"]') as HTMLElement
+    vi.spyOn(hostEl, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 300, top: 0, height: 420, right: 300, bottom: 420, x: 0, y: 0, toJSON: () => ({}) } as DOMRect)
+    expect(hostEl.getAttribute('data-bar-count')).toBe('3')
+    // 真实鼠标指针：host 不得线性覆写，十字星仅由 onHoverDate 唯一驱动
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', clientX: 200, bubbles: true })) })
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'mouse', clientX: 10, bubbles: true })) })
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', bubbles: true })) })
+    expect(onCrosshairChange).not.toHaveBeenCalled()
+    // onHoverDate 精确映射回原始 bars 下标（含 NaN 首行）
+    const handler = chartMock.on.mock.calls.find(call => call[0] === 'updateAxisPointer')?.[1] as ((event: unknown) => void) | undefined
+    act(() => { handler!({ axesInfo: [{ value: 0 }] }) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(1)
+    act(() => { handler!({ axesInfo: [{ value: 2 }] }) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(3)
+    // touch / 合成空 pointerType 保留兜底，且经 findUx1cBarIndexByDate 映回原始 bars 下标
+    onCrosshairChange.mockClear()
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', clientX: 10, bubbles: true })) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(1)
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointermove', { pointerType: '', clientX: 200, bubbles: true })) })
+    expect(onCrosshairChange).toHaveBeenLastCalledWith(3)
+    act(() => { root.unmount() })
+  })
+
+  it('P1-2：crosshairIndex 连续变化不触发 ECharts setOption 增量重建', () => {
+    const bars = BARS as unknown as Parameters<typeof Ux1cCandleChart>[0]['bars']
+    const overlayLines = [{ price: 12.5, label: '观察计划位 p1', color: 'alert' as const }]
+    const eventMarkers = [{ time: '2026-12-26', label: '事件锚点 2026-12-26', color: 'event' as const }]
+    const root = createRoot(host)
+    const onCrosshairChange = vi.fn()
+    const onPointerCancelReset = vi.fn()
+    const stableTheme = { ...UX1C_CHART_THEME_DARK }
+    const renderWithCrosshair = (crosshairIndex: number | null) => {
+      act(() => {
+        root.render(createElement(Ux1cCandleChart, {
+          bars,
+          interval: 'day',
+          overlayLines,
+          eventMarkers,
+          crosshairIndex,
+          onCrosshairChange,
+          onPointerCancelReset,
+          theme: stableTheme,
+        }))
+      })
+    }
+    renderWithCrosshair(null)
+    expect(chartMock.setOption).toHaveBeenCalled()
+    const baseline = chartMock.setOption.mock.calls.length
+    for (const idx of [0, 1, 2, null]) renderWithCrosshair(idx)
+    expect(chartMock.setOption.mock.calls.length - baseline).toBe(0)
+    expect(initMock).toHaveBeenCalledTimes(1)
+    act(() => { root.unmount() })
   })
 
   it('init canvas renderer + setOption + ResizeObserver resize + 卸载 dispose', () => {
@@ -210,18 +354,18 @@ describe('PR-UX6-1A Canvas 引擎壳生命周期与契约', () => {
     expect(roInstances[0]!.disconnect).toHaveBeenCalledTimes(1)
   })
 
-  it('pointer/Space 锁联动 onCrosshairChange + pointercancel 复位 + 空 bars 不挂 ECharts + 0 网络请求', () => {
+  it('触屏/合成 pointer 联动 onCrosshairChange + pointercancel 复位 + 空 bars 不挂 ECharts + 0 网络请求', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
     const onCrosshairChange = vi.fn()
     const onPointerCancelReset = vi.fn()
     const root = renderAdapter({ onCrosshairChange, onPointerCancelReset })
     const hostEl = host.querySelector('[data-testid="ux1c-candle-chart"]') as HTMLElement
     vi.spyOn(hostEl, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 300, top: 0, height: 420, right: 300, bottom: 420, x: 0, y: 0, toJSON: () => ({}) } as DOMRect)
-    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerdown', { clientX: 10, bubbles: true })) })
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', clientX: 10, bubbles: true })) })
     expect(onCrosshairChange).toHaveBeenLastCalledWith(0)
-    act(() => { hostEl.dispatchEvent(new PointerEvent('pointermove', { clientX: 200, bubbles: true })) })
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', clientX: 200, bubbles: true })) })
     expect(onCrosshairChange).toHaveBeenLastCalledWith(2)
-    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })) })
+    act(() => { hostEl.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', bubbles: true })) })
     expect(onCrosshairChange).toHaveBeenLastCalledWith(null)
     act(() => { hostEl.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true })) })
     expect(onPointerCancelReset).toHaveBeenCalledTimes(1)
@@ -234,6 +378,7 @@ describe('PR-UX6-1A Canvas 引擎壳生命周期与契约', () => {
     expect(host.querySelector('[data-testid="ux1c-chart-empty"]')?.textContent).toContain('暂无可渲染的K线数据')
     expect(host.querySelector('[data-testid="ux1c-candle-chart"]')?.getAttribute('role')).toBe('region')
     expect(host.querySelector('[data-testid="ux1c-candle-chart"]')?.getAttribute('data-bar-count')).toBe('0')
+    expect((host.querySelector('[data-testid="ux1c-chart-empty"]') as HTMLElement).style.height).toBe('100%')
     act(() => { root2.unmount() })
     expect(fetchSpy).not.toHaveBeenCalled()
   })

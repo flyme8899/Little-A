@@ -7,10 +7,11 @@
  * - 空 bars 时不建立无效 ECharts 实例，切回空态/卸载即释放实例与 ResizeObserver；
  * - host 暴露稳定只读契约属性与叠加层中文无障碍摘要，供 LaCrosshairBar / 契约测试核验。
  */
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { EChartsCandlestick } from '@/components/EChartsCandlestick'
 import type { Ux1cWorkspaceInterval } from '@/lib/ux1cChartWorkspace'
 import {
+  findUx1cBarIndexByDate,
   mapUx1cBarsToEChartsOhlc,
   mapUx1cEventMarkersToChartMarkers,
   mapUx1cOverlayLinesToPriceLines,
@@ -23,9 +24,20 @@ export interface Ux6EChartsCandleAdapterProps extends Ux1cCandleChartProps {
 }
 
 const NARROW_VIEWPORT_QUERY = '(max-width: 767px)'
+const EMPTY_INDICATORS: string[] = []
+const STABLE_VOLUME_COMPARE = { enabled: true, days: 1 }
 
 function useNarrowCanvasHeight(): number {
-  const [narrow, setNarrow] = useState(false)
+  // 懒初始化：窄屏首帧直接 320px，消除 420px → dispose → 320px 闪重建
+  const [narrow, setNarrow] = useState(() => {
+    try {
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia(NARROW_VIEWPORT_QUERY).matches
+        : false
+    } catch {
+      return false
+    }
+  })
   useEffect(() => {
     let mq: MediaQueryList | null = null
     try {
@@ -57,6 +69,7 @@ const EMPTY_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'center',
+  height: '100%',
   minWidth: 0,
   maxWidth: '100%',
   overflow: 'hidden',
@@ -77,10 +90,15 @@ export function Ux6EChartsCandleAdapter({
 }: Ux6EChartsCandleAdapterProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const height = useNarrowCanvasHeight()
-  const ohlc = mapUx1cBarsToEChartsOhlc(bars)
-  const priceLines = mapUx1cOverlayLinesToPriceLines(overlayLines)
-  const chartMarkers = mapUx1cEventMarkersToChartMarkers(bars, interval as Ux1cWorkspaceInterval, eventMarkers)
+  const ohlc = useMemo(() => mapUx1cBarsToEChartsOhlc(bars), [bars])
+  const priceLines = useMemo(() => mapUx1cOverlayLinesToPriceLines(overlayLines), [overlayLines])
+  const chartMarkers = useMemo(
+    () => mapUx1cEventMarkersToChartMarkers(bars, interval as Ux1cWorkspaceInterval, eventMarkers),
+    [bars, interval, eventMarkers],
+  )
+  const handleHoverDate = (date: string | null) => onCrosshairChange(findUx1cBarIndexByDate(bars, date))
   const hasBars = ohlc.length > 0
+  const showMarkers = chartMarkers.length > 0
 
   const hostStyle: CSSProperties = {
     ...HOST_STYLE,
@@ -94,23 +112,26 @@ export function Ux6EChartsCandleAdapter({
     const rect = el.getBoundingClientRect()
     if (rect.width <= 0) return null
     const ratio = Math.min(Math.max((clientX - rect.left) / rect.width, 0), 0.999)
-    return Math.floor(ratio * ohlc.length)
-  }
-  const findIndexByDate = (date: string | null): number | null => {
-    if (date == null || date === '') return null
-    const idx = bars.findIndex(bar => bar.time === date)
-    return idx >= 0 ? idx : null
+    const ohlcIdx = Math.floor(ratio * ohlc.length)
+    return findUx1cBarIndexByDate(bars, ohlc[ohlcIdx]?.date)
   }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // 鼠标指针由 EChartsCandlestick onHoverDate 唯一驱动（含 grid 边距与 dataZoom 窗口映射）
+    if (event.pointerType === 'mouse') return
     onCrosshairChange(indexFromClientX(event.clientX))
   }
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === 'mouse') return
     const index = indexFromClientX(event.clientX)
     if (index !== null) onCrosshairChange(index)
   }
   const handlePointerCancel = () => {
     onPointerCancelReset()
+  }
+  const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === 'mouse') return
+    onCrosshairChange(null)
   }
 
   // 叠加层中文无障碍摘要（不画假 DOM 蜡烛 / 假 DOM 叠加条）
@@ -139,7 +160,7 @@ export function Ux6EChartsCandleAdapter({
       aria-description={ariaDescription}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={() => onCrosshairChange(null)}
+      onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
     >
       {hasBars ? (
@@ -150,11 +171,12 @@ export function Ux6EChartsCandleAdapter({
           height={height}
           showInfoBar={false}
           showMA={false}
-          showMarkers={chartMarkers.length > 0}
-          activeIndicators={[]}
+          showMarkers={showMarkers}
+          activeIndicators={EMPTY_INDICATORS}
+          volumeCompare={STABLE_VOLUME_COMPARE}
           visibleBars={ohlc.length > 60 ? 60 : 'all'}
           symbol={symbol}
-          onHoverDate={(date) => onCrosshairChange(findIndexByDate(date))}
+          onHoverDate={handleHoverDate}
         />
       ) : (
         <div style={EMPTY_STYLE} role="status" data-testid="ux1c-chart-empty">

@@ -32,11 +32,12 @@ vi.mock('@/lib/useSharedQueries', () => ({
 }))
 
 vi.mock('@/components/EChartsCandlestick', () => ({
-  EChartsCandlestick: ({ data, onDateClick }: {
+  EChartsCandlestick: ({ data, onDateClick, showInfoBar }: {
     data?: { date: string }[]
     onDateClick?: (date: string) => void
+    showInfoBar?: boolean
   }) => (
-    <div data-testid="mock-candlestick" data-days={(data ?? []).map(row => row.date).join(',')}>
+    <div data-testid="mock-candlestick" data-days={(data ?? []).map(row => row.date).join(',')} {...(showInfoBar === false ? { 'data-ux1c-adapter-canvas': 'true' } : {})}>
       {(data ?? []).map(row => (
         <button key={row.date} data-mock-day={row.date} onClick={() => onDateClick?.(row.date)}>
           {row.date}
@@ -256,7 +257,11 @@ describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChart
 
     // 单实例互斥：仅 Ux1cChartWorkspace，经典指数图与经典 index-* 查询 0 挂载
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="mock-candlestick"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"] [data-ux1c-adapter-canvas="true"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-ux1c-adapter-canvas="true"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
     expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
     expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
@@ -283,6 +288,10 @@ describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChart
     // 胶囊「经典图表」：原地单实例切回（工作区卸载、经典挂载），URL 收敛参数完整保留
     await clickClassicChart()
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-testid="mock-candlestick"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"] [data-testid="mock-candlestick"]')).not.toBeNull()
+    expect(host.querySelector('[data-ux1c-adapter-canvas="true"]')).toBeNull()
     expect(host.querySelector('[data-testid="mock-candlestick"]')).not.toBeNull()
     expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
     expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
@@ -293,7 +302,11 @@ describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChart
     await act(async () => { wsBtn.click() })
     await settle(4)
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="mock-candlestick"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"] [data-ux1c-adapter-canvas="true"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-ux1c-adapter-canvas="true"]')).toHaveLength(1)
   })
 
   it('叠加 &chart_workspace=0 或 local 显式 0：?ux_preview=1 仍严格回退经典指数页、0 工作区挂载', async () => {
@@ -422,7 +435,11 @@ describe('(a) 默认 OFF 物理四零零回归：Indices.tsx', () => {
     expect(keys.some(key => key[0] === 'index-daily')).toBe(false)
     expect(keys.some(key => key[0] === 'index-minute')).toBe(false)
     expect(host.querySelector('[data-testid="ux1c-chart-workspace"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-classic-chart-view"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="mock-candlestick"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="ux1c-candle-chart"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-candle-chart"] [data-ux1c-adapter-canvas="true"]')).not.toBeNull()
+    expect(host.querySelectorAll('[data-ux1c-adapter-canvas="true"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="mock-intraday"]')).toBeNull()
   })
 
