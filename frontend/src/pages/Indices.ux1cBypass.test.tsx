@@ -149,6 +149,39 @@ function NavProbe({ to }: { to: string }) {
   return <button data-testid="nav-to" onClick={() => navigate(to)}>nav</button>
 }
 
+function ContextCommitProbe({ seen }: { seen: Ux4CanonicalContextValue[] }) {
+  const ctx = useUx4CanonicalContext()
+  seen.push(ctx)
+  return (
+    <div
+      data-testid="canonical-probe"
+      data-route={ctx.route}
+      data-symbol={ctx.symbol ?? ''}
+    />
+  )
+}
+
+/** 外部路由切换 + 浏览器前进/后退探针（PR-UX4-4 R3 P2-2）。 */
+function HistoryNavProbe() {
+  const navigate = useNavigate()
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="nav-to-399001"
+        onClick={() => navigate('/indices?symbol=399001.SZ&as_of=2026-12-30&ux_preview=1')}
+      />
+      <button
+        type="button"
+        data-testid="nav-to-000001"
+        onClick={() => navigate('/indices?symbol=000001.SH&as_of=2026-12-30&ux_preview=1')}
+      />
+      <button type="button" data-testid="nav-back" onClick={() => navigate(-1)} />
+      <button type="button" data-testid="nav-forward" onClick={() => navigate(1)} />
+    </div>
+  )
+}
+
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
@@ -1058,5 +1091,79 @@ describe('(0b) PR-UX4-4 R2 回归清零（P2 interval_blocked / P3-2 非核心�
     await renderIndices('/indices')
     const offGrid = host.querySelector('aside')?.parentElement
     expect(offGrid?.className ?? '').toBe('grid grid-cols-[15rem_1fr] gap-4')
+  })
+
+  it('P2-2 ON 态同页 URL 换指数：URL 为唯一渲染键，外部导航/后退/前进稳定无循环，提交与请求有界', async () => {
+    const seen: Ux4CanonicalContextValue[] = []
+    const entry = '/indices?symbol=000001.SH&as_of=2026-12-30&ux_preview=1'
+      + '&share_asof_mode=display_compat&adjustment=none'
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={[entry]}>
+          <QueryClientProvider client={client}>
+            <Ux4CanonicalProvider>
+              <Indices />
+              <ContextCommitProbe seen={seen} />
+              <HistoryNavProbe />
+              <LocationProbe />
+            </Ux4CanonicalProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      )
+    })
+    await settle(10)
+    const canonicalSymbol = () => host.querySelector('[data-testid="canonical-probe"]')?.getAttribute('data-symbol') ?? ''
+    const activeRowText = () => host.querySelector('[data-testid="ux1c-symbol-row"][aria-current="true"]')?.textContent ?? ''
+    const klineTotal = () => net.calls.filter(path => path.startsWith('/api/kline/')).length
+    const dailyFor = (symbol: string) => net.calls
+      .filter(path => path.startsWith('/api/kline/daily') && path.includes(`symbol=${symbol}`))
+    expect(canonicalSymbol()).toBe('000001.SH')
+    expect(activeRowText()).toContain('000001.SH')
+    const baselineSeen = seen.length
+    const baselineRequests = klineTotal()
+    expect(baselineSeen).toBeGreaterThan(0)
+
+    // 外部导航切到 399001.SZ：静置 700ms 无回弹循环，提交次数与 K 线请求严格有界
+    await act(async () => { (host.querySelector('[data-testid="nav-to-399001"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)) })
+    await settle(6)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+    expect(activeRowText()).toContain('399001.SZ')
+    const distinctCommits = new Set(seen.slice(baselineSeen).filter(ctx => ctx !== seen[baselineSeen - 1])).size
+    expect(distinctCommits).toBeGreaterThan(0)
+    expect(distinctCommits).toBeLessThanOrEqual(6)
+    expect(dailyFor('399001.SZ').length).toBeLessThanOrEqual(2)
+    const afterFirst = klineTotal()
+    expect(afterFirst - baselineRequests).toBeLessThanOrEqual(2)
+
+    // 追加静置：不再有额外请求、URL/上下文不回弹
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+    await settle(4)
+    expect(klineTotal()).toBe(afterFirst)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+
+    // 浏览器后退 → 000001.SH：立即切换且请求收敛
+    await act(async () => { (host.querySelector('[data-testid="nav-back"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SH')
+    expect(canonicalSymbol()).toBe('000001.SH')
+    expect(activeRowText()).toContain('000001.SH')
+    const afterBack = klineTotal()
+    expect(afterBack - afterFirst).toBeLessThanOrEqual(1)
+
+    // 浏览器前进 → 399001.SZ
+    await act(async () => { (host.querySelector('[data-testid="nav-forward"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('399001.SZ')
+    expect(canonicalSymbol()).toBe('399001.SZ')
+    expect(activeRowText()).toContain('399001.SZ')
+    expect(klineTotal() - afterBack).toBeLessThanOrEqual(1)
   })
 })

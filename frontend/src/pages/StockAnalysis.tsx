@@ -73,7 +73,8 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   const [symbol, setSymbol] = useState<string>(() => (
     workspaceSearch !== null ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '').trim() : ''
   ))
-  const [name, setName] = useState<string>('')
+  // PR-UX4-4 R3：股票名称与对应 symbol 绑定存储，杜绝任何路径的「代码-名称」错配（P2-1）
+  const [nameFor, setNameFor] = useState<{ symbol: string; name: string } | null>(null)
   const [checking, setChecking] = useState(false)
   const [confirmReport, setConfirmReport] = useState<{ id: string; created_at: string; focus: string } | null>(null)
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
@@ -85,6 +86,10 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
     ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '').trim()
     : ''
   const activeSymbol = workspaceMode ? (urlSymbol || symbol) : symbol
+  // 仅当名称记录的 symbol 与当前 activeSymbol 严格一致才使用该名称；否则回落 lastStock（同样按 symbol 校验），再无则空串。
+  const boundName = nameFor?.symbol === activeSymbol
+    ? nameFor.name
+    : (lastStock?.symbol === activeSymbol ? lastStock.name : '')
   // ON 态预览弹窗同样走真实收敛：为当前预览标的解析 chart_state_v1（纯内存、0 请求），
   // strict_pit / 非法状态由弹窗内 StockPanel → 图表本地 fail-closed（0 发 K 线 HTTP）。
   const previewResolver = useMemo(
@@ -101,22 +106,28 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   useEffect(() => {
     if (!symbol && lastStock) {
       setSymbol(lastStock.symbol)
-      setName(lastStock.name)
+      setNameFor({ symbol: lastStock.symbol, name: lastStock.name })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 工作区 ON：URL symbol 变化（浏览器前进后退 / 页面外链）同步到页面状态（单向同步，绝不反向写 URL）
+  // 工作区 ON：URL symbol 变化（浏览器前进后退 / 页面外链）同步到页面状态（单向同步，绝不反向写 URL）；
+  // 名称同步按新 symbol 重新绑定/清空，绝不把旧股名带到新代码上。
   useEffect(() => {
     if (workspaceSearch === null) return
-    if (!urlSymbol || urlSymbol === symbol) return
-    setSymbol(urlSymbol)
-  }, [workspaceSearch, urlSymbol, symbol])
+    if (!urlSymbol) return
+    if (urlSymbol !== symbol) setSymbol(urlSymbol)
+    setNameFor(prev => {
+      if (prev?.symbol === urlSymbol) return prev
+      if (lastStock?.symbol === urlSymbol) return { symbol: urlSymbol, name: lastStock.name }
+      return prev === null ? prev : null
+    })
+  }, [workspaceSearch, urlSymbol, symbol, lastStock?.symbol, lastStock?.name])
 
   /** 页面自身发起切票（顶部搜索 / 上次查看 / 自选引导）：同一事件内写状态 + 收敛 URL symbol（保留其余参数）。 */
   const onSelect = (sym: string, nm: string) => {
     setSymbol(sym)
-    setName(nm)
+    setNameFor({ symbol: sym, name: nm })
     setConfirmReport(null)
     setShowPriceAlerts(false)
     rememberStock(sym, nm)
@@ -135,11 +146,12 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
 
   /** 适配器内工作区切票回调：URL 由适配器同事务写回，这里只同步页面状态，避免用旧 location 二次覆盖 URL。 */
   const onWorkspaceSelectSymbol = (sym: string) => {
-    setName(sym === lastStock?.symbol ? lastStock.name : '')
+    const stockName = sym === lastStock?.symbol ? lastStock.name : ''
+    setNameFor(stockName ? { symbol: sym, name: stockName } : null)
     setConfirmReport(null)
     setShowPriceAlerts(false)
     setSymbol(sym)
-    rememberStock(sym, sym === lastStock?.symbol ? lastStock.name : '')
+    rememberStock(sym, stockName)
   }
 
   const handleAnalyze = async () => {
@@ -161,7 +173,7 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   }
 
   const doAnalysis = async () => {
-    const r = await startAnalysis(activeSymbol, name)
+    const r = await startAnalysis(activeSymbol, boundName)
     if (r.error) toast(r.error, 'error')
   }
 
@@ -190,7 +202,7 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
                 title="查看个股日 K 详情"
                 className="group flex items-center gap-2 text-sm rounded-md px-1.5 py-0.5 -mx-1.5 hover:bg-elevated transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                <span className="text-foreground font-medium group-hover:text-sky-300 transition-colors">{name || activeSymbol}</span>
+                <span className="text-foreground font-medium group-hover:text-sky-300 transition-colors">{boundName || activeSymbol}</span>
                 <span className="text-[10px] font-mono text-muted">{activeSymbol}</span>
                 <ExternalLink className="h-3 w-3 text-muted opacity-0 group-hover:opacity-100 transition-opacity" />
               </button>
@@ -254,7 +266,7 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
       {/* 个股日 K 详情对话框(点击名称/代码打开；ON 态透传收敛上下文，strict_pit/非法状态由内部 fail-closed) */}
       <StockPreviewDialog
         symbol={previewSymbol}
-        name={previewSymbol === activeSymbol ? name : undefined}
+        name={previewSymbol === activeSymbol && boundName ? boundName : undefined}
         triggerInfo={null}
         ux1cContext={workspaceMode ? previewResolver : null}
         onClose={() => setPreviewSymbol(null)}
@@ -264,7 +276,7 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
         <PriceAlertDialog
           key={activeSymbol}
           symbol={activeSymbol}
-          name={name}
+          name={boundName}
           onClose={() => setShowPriceAlerts(false)}
         />
       )}

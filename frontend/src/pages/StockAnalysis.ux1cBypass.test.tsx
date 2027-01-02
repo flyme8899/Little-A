@@ -7,7 +7,7 @@
 import { act } from 'react'
 import type { ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -115,7 +115,13 @@ vi.mock('@/components/LastStockChip', () => ({
       : null
   ),
 }))
-vi.mock('@/components/stock-analysis/PriceAlertDialog', () => ({ PriceAlertDialog: () => null }))
+vi.mock('@/components/stock-analysis/PriceAlertDialog', () => ({
+  PriceAlertDialog: ({ symbol, name }: { symbol: string; name?: string }) => (
+    <div data-testid="mock-price-alert" data-symbol={symbol} data-name={name ?? ''}>
+      {name ?? ''} {symbol}
+    </div>
+  ),
+}))
 
 vi.mock('@/components/stock-analysis/AnalysisKChart', () => ({
   AnalysisKChart: ({ rows }: { rows?: { date: string }[] }) => (
@@ -143,6 +149,7 @@ import { Ux4CanonicalProvider, useUx4CanonicalContext, type Ux4CanonicalContextV
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
+import { startAnalysis } from '@/lib/stockAnalysisStore'
 import { removeRawStorageItem, trySetRawStorageItem } from '@/lib/storage'
 import {
   createFakeEventSourceRegistry,
@@ -215,20 +222,27 @@ async function settle(times = 10) {
 
 function LocationProbe() {
   const location = useLocation()
-  return <div data-testid="location-search" data-search={location.search} />
+  const navigationType = useNavigationType()
+  return <div data-testid="location-search" data-search={location.search} data-nav-type={navigationType} />
 }
 
 /** 外部路由切换 + 浏览器前进/后退探针（PR-UX4-4 R2 P1③）。 */
 function NavProbe() {
   const location = useLocation()
   const navigate = useNavigate()
+  const navigationType = useNavigationType()
   return (
     <div>
-      <div data-testid="location-search" data-search={location.search} />
+      <div data-testid="location-search" data-search={location.search} data-nav-type={navigationType} />
       <button
         type="button"
         data-testid="nav-push-000001"
         onClick={() => navigate('/stock-analysis?ux_preview=1&symbol=000001.SZ')}
+      />
+      <button
+        type="button"
+        data-testid="nav-push-600000"
+        onClick={() => navigate('/stock-analysis?ux_preview=1&symbol=600000.SH')}
       />
       <button type="button" data-testid="nav-back" onClick={() => navigate(-1)} />
       <button type="button" data-testid="nav-forward" onClick={() => navigate(1)} />
@@ -1028,6 +1042,8 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
 
     expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600519.SH')
     expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    // 页面换股只做 history replace，不额外 pushState
+    expect(host.querySelector('[data-testid="location-search"]')?.getAttribute('data-nav-type')).toBe('REPLACE')
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
     expect(host.querySelector('[data-testid="ux1c-symbol-row"][aria-current="true"]')?.textContent).toContain('600519.SH')
     expect(dailyCalls().filter(path => path.includes('symbol=600519.SH'))).toHaveLength(1)
@@ -1158,5 +1174,71 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
     const offGrid = host.querySelector('[data-testid="mock-analysis-k"]')?.closest('.grid')
     expect(offGrid?.className ?? '').toContain('grid-cols-[1fr_288px]')
     expect(offGrid?.className ?? '').not.toContain('xl:grid-cols-')
+  })
+
+  it('P2-1 ON 态外部 URL 换股：名称与 symbol 绑定，标题/点位提醒/startAnalysis 不残留旧股名', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/watchlist')) return { symbols: [{ symbol: '600000.SH', name: '标的甲' }] }
+      return respondDefault(path)
+    }
+    vi.mocked(startAnalysis).mockClear()
+    await renderStockAnalysis('/stock-analysis?ux_preview=1&symbol=000001.SZ', false, <NavProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+
+    // 1) 顶部搜索选中「贵州茅台 600519.SH」
+    const searchBtn = host.querySelector('[data-testid="mock-top-search"]') as HTMLButtonElement | null
+    expect(searchBtn).not.toBeNull()
+    await act(async () => { searchBtn!.click() })
+    await settle(8)
+    await waitForPingPong(200)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600519.SH')
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(host.textContent).toContain('贵州茅台')
+
+    // 2) 外部路由跳转到 600000.SH（lastStock 名称「标的甲」）：绝不残留「贵州茅台」
+    await act(async () => { (host.querySelector('[data-testid="nav-push-600000"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(200)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600000.SH')
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.textContent).toContain('标的甲')
+    expect(host.textContent).not.toContain('贵州茅台')
+
+    // 3) 打开「点位提醒」弹窗：name 按当前 symbol 绑定
+    const alertBtn = Array.from(host.querySelectorAll('button'))
+      .find(btn => (btn.textContent ?? '').includes('点位提醒')) as HTMLButtonElement | undefined
+    expect(alertBtn).toBeTruthy()
+    await act(async () => { alertBtn!.click() })
+    await settle(4)
+    const alertDialog = host.querySelector('[data-testid="mock-price-alert"]')
+    expect(alertDialog).not.toBeNull()
+    expect(alertDialog!.getAttribute('data-symbol')).toBe('600000.SH')
+    expect(alertDialog!.getAttribute('data-name')).toBe('标的甲')
+    expect(alertDialog!.textContent).not.toContain('贵州茅台')
+
+    // 4) 触发 AI 个股分析：startAnalysis 收到新代码与新名称
+    const analyzeBtn = Array.from(host.querySelectorAll('button'))
+      .find(btn => (btn.textContent ?? '').includes('AI 个股分析')) as HTMLButtonElement | undefined
+    expect(analyzeBtn).toBeTruthy()
+    await act(async () => { analyzeBtn!.click() })
+    await settle(6)
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('600000.SH', '标的甲')
+    expect(vi.mocked(startAnalysis).mock.calls.some(args => args.some(arg => String(arg).includes('贵州茅台')))).toBe(false)
+
+    // 5) 再 push 到 000001.SZ，然后后退→600000.SH、前进→000001.SZ：均无旧股名残留
+    await act(async () => { (host.querySelector('[data-testid="nav-push-000001"]') as HTMLButtonElement).click() })
+    await settle(8)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+    await act(async () => { (host.querySelector('[data-testid="nav-back"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(150)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600000.SH')
+    expect(host.textContent).not.toContain('贵州茅台')
+    expect(host.textContent).toContain('标的甲')
+    await act(async () => { (host.querySelector('[data-testid="nav-forward"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(150)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+    expect(host.textContent).not.toContain('贵州茅台')
   })
 })

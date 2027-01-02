@@ -9,7 +9,7 @@
  * - 浮层（抽屉/弹窗/命令面板）打开联动 shortcutSuppressed 静默快捷键；
  * - gateBlocked：两视图均不挂载、0 请求、URL 原样保留（绝不静默修复非法收敛参数）。
  */
-import { act, useCallback, type ReactNode } from 'react'
+import { act, useCallback, useState, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -57,7 +57,9 @@ vi.mock('@/lib/api/core', async (importOriginal) => {
 
 import { Ux1cPageWorkspaceAdapter, type Ux1cPageWorkspaceAdapterProps } from './Ux1cPageWorkspaceAdapter'
 import {
+  DEFAULT_UX4_DECISION_STEPS,
   Ux4CanonicalProvider,
+  useUx4CanonicalCommit,
   useUx4CanonicalContext,
   type Ux4CanonicalContextValue,
 } from '@/lib/ux4CanonicalContext'
@@ -97,6 +99,41 @@ function CanonicalProbe() {
 function NavProbe({ to }: { to: string }) {
   const navigate = useNavigate()
   return <button data-testid="nav-to" onClick={() => navigate(to)}>nav</button>
+}
+
+/** R3 P3：可切换 route / 有效 symbol 的受控宿主。 */
+function DecisionStepsHost() {
+  const [route, setRoute] = useState('/stock-analysis')
+  const [symbol, setSymbol] = useState('600000.SH')
+  const renderClassic = useCallback(() => <div data-testid="classic-stub">经典</div>, [])
+  return (
+    <div>
+      <button type="button" data-testid="steps-switch-symbol" onClick={() => setSymbol('000001.SZ')}>switch-symbol</button>
+      <button type="button" data-testid="steps-switch-route" onClick={() => setRoute('/indices')}>switch-route</button>
+      <Ux1cPageWorkspaceAdapter
+        route={route}
+        symbols={['600000.SH', '000001.SZ']}
+        activeSymbol={symbol}
+        renderClassic={renderClassic}
+      />
+    </div>
+  )
+}
+
+/** R3 P3：外部消费者置位 decisionSteps（模拟决策流程确认）。 */
+function StepsMutator() {
+  const commit = useUx4CanonicalCommit()
+  return (
+    <button
+      type="button"
+      data-testid="steps-set-all"
+      onClick={() => commit({
+        decisionSteps: { step1Confirmed: true, step2Confirmed: true, step3Acknowledged: true },
+      })}
+    >
+      set-steps
+    </button>
+  )
 }
 
 function baseProps(overrides: Partial<Ux1cPageWorkspaceAdapterProps> = {}): Ux1cPageWorkspaceAdapterProps {
@@ -377,6 +414,52 @@ describe('canonical context 单事务同帧同步 + 无 Provider 兜底', () => 
     const asOfInput = host.querySelector('[data-testid="ux1c-asof-input"]') as HTMLInputElement
     expect(asOfInput.value).toBe('2026-06-05')
     expect(host.querySelector('[data-testid="ux1c-adjustment-btn"]')?.textContent).toBe('前复权')
+  })
+
+  it('R3 P3：route/有效 symbol 真变化时 decisionSteps 归零默认；同股同路由重复同步不重置', async () => {
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={[DEFAULT_ENTRY]}>
+          <QueryClientProvider client={client}>
+            <Ux4CanonicalProvider>
+              <DecisionStepsHost />
+              <StepsMutator />
+              <CanonicalProbe />
+              <LocationProbe />
+            </Ux4CanonicalProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      )
+    })
+    await settle()
+    const steps = () => canonicalSeen.at(-1)?.decisionSteps
+    expect(steps()).toEqual(DEFAULT_UX4_DECISION_STEPS)
+
+    await click('steps-set-all')
+    await settle(3)
+    expect(steps()).toEqual({ step1Confirmed: true, step2Confirmed: true, step3Acknowledged: true })
+
+    // 同股同路由重复同步（视图切换触发 props 同步 / URL 规范化）：不重置
+    await click('ux1c-view-classic')
+    await settle(4)
+    await click('ux1c-view-workspace')
+    await settle(4)
+    expect(steps()).toEqual({ step1Confirmed: true, step2Confirmed: true, step3Acknowledged: true })
+
+    // 有效 symbol 真变化：归零默认
+    await click('steps-switch-symbol')
+    await settle(6)
+    expect(canonicalProbe()?.getAttribute('data-symbol')).toBe('000001.SZ')
+    expect(steps()).toEqual(DEFAULT_UX4_DECISION_STEPS)
+
+    // 再置位后 route 真变化：归零默认
+    await click('steps-set-all')
+    await settle(3)
+    expect(steps()).toEqual({ step1Confirmed: true, step2Confirmed: true, step3Acknowledged: true })
+    await click('steps-switch-route')
+    await settle(6)
+    expect(canonicalProbe()?.getAttribute('data-route')).toBe('/indices')
+    expect(steps()).toEqual(DEFAULT_UX4_DECISION_STEPS)
   })
 })
 

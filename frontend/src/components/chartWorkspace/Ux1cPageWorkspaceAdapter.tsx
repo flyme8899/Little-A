@@ -26,6 +26,7 @@ import {
 } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
+  DEFAULT_UX4_DECISION_STEPS,
   Ux4CanonicalProvider,
   useUx4CanonicalCommit,
   type Ux4DataStatus,
@@ -136,6 +137,7 @@ function Ux1cPageWorkspaceAdapterBody({
   const strictPitRef = useRef(strictPit || shareAsofMode === 'strict_pit')
   const shortcutSuppressedRef = useRef(shortcutSuppressed)
   const liveDataStatusRef = useRef<Ux4DataStatus>('unavailable')
+  const lastCommittedRouteSymbolRef = useRef<string | null>(null)
   const onSelectSymbolRef = useRef(onSelectSymbol)
   const onViewChangeRef = useRef(onViewChange)
   locationRef.current = location
@@ -153,6 +155,11 @@ function Ux1cPageWorkspaceAdapterBody({
   const applyContext = useCallback((ctx: AdapterContextInput, syncUrl: boolean) => {
     const loc = locationRef.current
     const nextStrictPit = ctx.strictPit || ctx.shareAsofMode === 'strict_pit'
+    // PR-UX4-4 R3：仅当 route 或有效 symbol 相对上次提交真正变化时，才在同一次提交事务中
+    // 把 decisionSteps 归零到默认；同股同路由的 URL 规范化 / 视图切换重复同步绝不重置用户已确认步骤。
+    const routeSymbolIdentity = `${route}\u0000${ctx.symbol}`
+    const identityChanged = lastCommittedRouteSymbolRef.current !== routeSymbolIdentity
+    lastCommittedRouteSymbolRef.current = routeSymbolIdentity
     commitCanonicalContext({
       route,
       symbol: ctx.symbol ? ctx.symbol : null,
@@ -163,6 +170,7 @@ function Ux1cPageWorkspaceAdapterBody({
       sourceSnapshotHash: ctx.sourceSnapshotHash,
       dataStatus: ctx.dataStatus,
       shortcutSuppressed: shortcutSuppressedRef.current,
+      ...(identityChanged ? { decisionSteps: DEFAULT_UX4_DECISION_STEPS } : {}),
     })
     if (!syncUrl) return
     const nextSearch = buildUx1cPageWorkspaceSearch(loc.search, {

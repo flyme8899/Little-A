@@ -132,7 +132,13 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
     symbol: p.symbol, name: p.name, asset_type: 'index' as const,
   }))
 
-  const selectedSymbol = selected || topRows[0]?.symbol || ''
+  const workspaceMode = workspaceSearch !== null
+  // PR-UX4-4 R3：ON 态以 URL symbol 为唯一渲染键（与 StockAnalysis.tsx 同构），
+  // 外部 URL 切指数 / 浏览器后退前进立即生效，杜绝本地 state 与 URL 回写互相覆盖的 ping-pong；
+  // URL 暂无 symbol 时回落页面本地 state 与首只核心指数。
+  const urlSymbol = symbolParam.trim()
+  const activeSelected = workspaceMode ? (urlSymbol || selected) : selected
+  const selectedSymbol = activeSelected || topRows[0]?.symbol || ''
 
   useEffect(() => {
     if (symbolParam && symbolParam !== selected) setSelected(symbolParam)
@@ -152,7 +158,6 @@ function IndicesPage({ workspaceSearch }: { workspaceSearch: string | null }) {
   }
 
   // ===== UX-1C 模块 E（默认 OFF / ON 才生效）：唯一 parseChartStateV1 解析 + 四维 PIT 收敛 =====
-  const workspaceMode = workspaceSearch !== null
   // 经典图表视图：默认 OFF（物理四零原样）或工作区 ON 后用户点「经典图表」胶囊切回；
   // 工作区视图下经典图表不挂载、经典侧日K/分时查询不注册（0 重复 K 线请求 / 0 空闲缓存键）。
   const classicActive = !workspaceMode || chartView === 'classic'
