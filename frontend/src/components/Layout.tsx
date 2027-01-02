@@ -42,6 +42,7 @@ import {
   PanelLeftOpen,
   Download,
   CircleHelp,
+  Search,
 } from 'lucide-react'
 import {
   IconDashboard,
@@ -164,11 +165,13 @@ function CommandPaletteOverlayBridge({
   onOpenChange,
   localStore,
   onBeforeOpen,
+  analysisMenus,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   localStore: KVStoreLike | null
   onBeforeOpen?: () => void
+  analysisMenus?: Parameters<typeof UxCommandPaletteHost>[0]['analysisMenus']
 }) {
   const overlay = useOverlayRoot()
   return (
@@ -178,6 +181,7 @@ function CommandPaletteOverlayBridge({
       localStore={localStore}
       onBeforeOpen={onBeforeOpen}
       overlayContainer={overlay?.overlayContainer ?? null}
+      analysisMenus={analysisMenus}
     />
   )
 }
@@ -253,7 +257,7 @@ function capSquareCls(c: { id: string; usable: boolean }) {
   return c.usable ? 'bg-accent' : c.id === 'daily' ? 'bg-danger' : 'bg-warning/80'
 }
 
-function DataSourceHealthBadge({ matrix }: { matrix: CapabilityMatrix | undefined }) {
+function DataSourceHealthBadge({ matrix, escapeClose = false, compact = false }: { matrix: CapabilityMatrix | undefined; escapeClose?: boolean; compact?: boolean }) {
   const caps = matrix?.capabilities ?? []
   const loading = caps.length === 0
   const usableCount = caps.filter(c => c.usable).length
@@ -282,6 +286,13 @@ function DataSourceHealthBadge({ matrix }: { matrix: CapabilityMatrix | undefine
     closeTimer.current = window.setTimeout(() => setPopPos(null), 80)
   }
   useEffect(() => () => window.clearTimeout(closeTimer.current), [])
+  // Preview-only: close hover card on Escape even when focus was not placed on the badge (classic OFF keeps 0 document listeners).
+  useEffect(() => {
+    if (!escapeClose || !popPos) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPopPos(null) }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [escapeClose, popPos])
   useLayoutEffect(() => {
     if (!popPos || !popRef.current) return
     const h = popRef.current.offsetHeight
@@ -303,10 +314,10 @@ function DataSourceHealthBadge({ matrix }: { matrix: CapabilityMatrix | undefine
         onFocus={openPop}
         onBlur={closePop}
         onKeyDown={e => { if (e.key === 'Escape') setPopPos(null) }}
-        className="group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70"
+        className={cn('group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70', compact && 'ux5-ds-badge')}
       >
         <span className="pointer-events-none absolute inset-y-1.5 left-0 w-[2px] rounded-full bg-accent/50 transition-colors group-hover:bg-accent" />
-        <DatabaseZap className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-accent transition-colors" />
+        <DatabaseZap className={cn('h-3.5 w-3.5 shrink-0 text-muted group-hover:text-accent transition-colors', compact && 'ux5-ds-icon')} />
         {/* 能力方格 (按注册顺序: 实时/日K/分钟/除权/财务), 与悬浮卡逐格同色对应 */}
         <span className="flex items-center gap-1 shrink-0">
           {loading
@@ -318,7 +329,7 @@ function DataSourceHealthBadge({ matrix }: { matrix: CapabilityMatrix | undefine
               ))}
         </span>
         {!loading && (
-          <span className={`ml-auto text-[10px] font-mono font-bold leading-none shrink-0 ${countCls}`}>
+          <span data-testid={compact ? 'ux5-ds-count' : undefined} className={`ml-auto text-[10px] font-mono font-bold leading-none shrink-0 ${countCls}`}>
             {usableCount}/{caps.length}
           </span>
         )}
@@ -381,15 +392,24 @@ function DataSourceHealthBadge({ matrix }: { matrix: CapabilityMatrix | undefine
   )
 }
 
-function AIConfigBadge({ configured, model }: { configured?: boolean; model?: string }) {
+function AIConfigBadge({ configured, model, compact = false }: { configured?: boolean; model?: string; compact?: boolean }) {
   const descText = configured ? (model || '已接入模型') : '接入策略生成模型'
   return (
     <NavLink
       to="/settings?tab=ai"
-      className="group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70"
+      className={cn('group relative flex items-center gap-2 overflow-hidden rounded-md py-1.5 pl-2.5 pr-2 transition-colors duration-150 hover:bg-elevated/70', compact && 'ux5-ai-badge')}
       title={`AI 配置 — ${descText}`}
     >
       <span className="pointer-events-none absolute inset-y-1.5 left-0 w-[2px] rounded-full bg-purple-400/50 transition-colors group-hover:bg-purple-400" />
+      {compact ? (
+        <>
+          <span data-testid="ux5-ai-label" className="ux5-ai-label shrink-0 whitespace-nowrap text-[10px] font-medium leading-none text-secondary group-hover:text-foreground transition-colors">
+            {configured ? 'AI 就绪' : 'AI 未配'}
+          </span>
+          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${configured ? 'bg-bear' : 'bg-warning'}`} />
+        </>
+      ) : (
+        <>
       <Sparkles className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-purple-400 transition-colors" />
       {configured ? (
         <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-secondary group-hover:text-foreground transition-colors">
@@ -402,6 +422,8 @@ function AIConfigBadge({ configured, model }: { configured?: boolean; model?: st
         </>
       )}
       <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${configured ? 'bg-bear' : 'bg-warning'}`} />
+        </>
+      )}
     </NavLink>
   )
 }
@@ -500,10 +522,17 @@ export function Layout() {
   const newsDerivedEnabled = useUxDerivedSubFlagEnabled('newsHubV2', newsNavFlag.enabled, uiV9LocalStore)
   const showUxSceneTree = masterUxEnabled && s1DerivedEnabled
   const uxSceneTree = useMemo(
-    () => buildUxSceneNavTree({ etfCenter: etfDerivedEnabled, newsHubV2: newsDerivedEnabled }),
-    [etfDerivedEnabled, newsDerivedEnabled],
+    () => buildUxSceneNavTree({
+      etfCenter: etfDerivedEnabled,
+      newsHubV2: newsDerivedEnabled,
+      analysisMenus: analysisMenus?.items,
+    }),
+    [etfDerivedEnabled, newsDerivedEnabled, analysisMenus?.items],
   )
+  // PR-UX5-1 包 A：预览态暂不开放无 Flyout 回路的 56px 窄轨；历史 navState==='rail' 安全派生为 expanded，不改经典存储值。
+  const effectiveNavState: NavState = previewShellOn && navState === 'rail' ? 'expanded' : navState
   const [commandOpen, setCommandOpen] = useState(false)
+  const [quoteExpanded, setQuoteExpanded] = useState(false)
   const [previewControlOpen, setPreviewControlOpen] = useState(false)
   const [inspectorManualOpen, setInspectorManualOpen] = useState<boolean | null>(null)
   const viewportWidth = useUx4ViewportWidth()
@@ -527,8 +556,8 @@ export function Layout() {
     setNavState(s)
     try { localStorage.setItem('tf-nav-state', s) } catch {}
   }
-  // 图标条形态仅桌面 rail 态成立 (移动端抽屉与 overlay 预览恒为完整形态)
-  const railMode = isDesktop && navState === 'rail'
+  // 图标条形态仅桌面 rail 态成立 (移动端抽屉与 overlay 预览恒为完整形态；预览包 A 禁入 rail)
+  const railMode = isDesktop && effectiveNavState === 'rail'
   // 路由跳转/切回桌面时关抽屉; ESC 同样关闭
   useEffect(() => { setDrawerOpen(false) }, [location.pathname, isDesktop])
   useEffect(() => {
@@ -541,7 +570,7 @@ export function Layout() {
   // 分组等权平均涨跌幅 — 复用 watchlist/enriched 查询缓存(与自选页同 key,
   // 盘中随 SSE 刷新)。可见性门控: 子菜单实际可见(桌面展开 + 二级菜单展开, 或
   // 移动端抽屉打开) 时才拉取, 收起/隐藏/抽屉关闭下不为隐藏 UI 发请求。
-  const sidebarFullyVisible = navState === 'expanded' && (isDesktop || drawerOpen)
+  const sidebarFullyVisible = effectiveNavState === 'expanded' && (isDesktop || drawerOpen)
   const navGroupPctVisible = groupsInNav && sidebarFullyVisible && watchlistNavExpanded
   const { data: navWatchlist } = useQuery({
     queryKey: QK.watchlist,
@@ -596,6 +625,10 @@ export function Layout() {
   const miningWarnBackdrop = useDialogBackdrop(() => setMiningQueuedWarning(null))
   // 三态循环切换 (仅桌面): 展开 → 图标条 → 隐藏 → 展开
   const toggleNavCollapsed = () => {
+    if (previewShellOn) {
+      setNavStatePersist(effectiveNavState === 'expanded' ? 'hidden' : 'expanded')
+      return
+    }
     setNavStatePersist(navState === 'expanded' ? 'rail' : navState === 'rail' ? 'hidden' : 'expanded')
   }
   // 指数条: 固定核心四只 (产品契约, 不再可配置), 常驻显示
@@ -635,10 +668,10 @@ export function Layout() {
   const workspaceTitle = useMemo(() => resolveUx4WorkspaceTitle(location.pathname, nav), [location.pathname])
   const shellGridTemplateColumns = (() => {
     if (!isDesktop || overlayPreview) return 'minmax(0, 1fr)'
-    const leftCol = navState === 'expanded'
+    const leftCol = effectiveNavState === 'expanded'
       ? (previewShellOn ? '204px' : '14rem')
-      : navState === 'rail'
-        ? (previewShellOn ? '56px' : '3.5rem')
+      : effectiveNavState === 'rail'
+        ? '3.5rem'
         : '0px'
     return inspectorOpen ? `${leftCol} minmax(0, 1fr) 256px` : `${leftCol} minmax(0, 1fr)`
   })()
@@ -713,6 +746,7 @@ export function Layout() {
     // 通用状态装饰由扩展自带, Layout 只当 ComponentType 渲染, 不感知具体扩展
     accessory: item.accessory,
   }))
+  // UX5-1：通用 props 注入 DSA 可达性装饰组件，UxSceneNavTree 不直接 import 具体扩展实现
 
   const allNav: NavItem[] = [...nav, ...analysisNav, ...extensionNav]
   const savedOrder = migrateNavOrder(prefs?.nav_order ?? [])
@@ -815,7 +849,7 @@ export function Layout() {
         />
       )}
       {/* 移动端汉堡按钮 / 桌面 hidden 态左缘悬浮按钮 (hover 1s overlay 预览, 点击固定展开) */}
-      {(!isDesktop || navState === 'hidden') && !overlayPreview && (
+      {(!isDesktop || effectiveNavState === 'hidden') && !overlayPreview && (
         <button
           onClick={() => {
             window.clearTimeout(overlayTimer.current)
@@ -848,7 +882,7 @@ export function Layout() {
         className={cn(
           'bg-surface flex flex-col min-h-0 overflow-hidden',
           isDesktop
-            ? cn('h-full', navState === 'hidden' && !overlayPreview ? 'border-r-0' : 'border-r border-border')
+            ? cn('h-full', effectiveNavState === 'hidden' && !overlayPreview ? 'border-r-0' : 'border-r border-border')
             : cn(
                 'fixed inset-y-0 left-0 z-50 w-[80vw] max-w-[320px] border-r border-border shadow-2xl',
                 'transition-transform duration-200 ease-smooth',
@@ -858,6 +892,71 @@ export function Layout() {
           previewShellOn && 'la-ux4-rail',
         )}
       >
+        {previewShellOn ? (
+          <>
+            <div data-testid="ux5-brand-header" className="ux5-brand-header shrink-0 border-b border-border px-3">
+              <div className="ux5-brand-top flex items-center gap-2">
+                <Logo
+                  size={22}
+                  label={brand.ariaLabel}
+                  className="shrink-0 drop-shadow-[0_0_8px_rgba(139,92,246,0.4)]"
+                  style={{ color: BRAND }}
+                />
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div
+                    className="font-bold text-[12px] tracking-[0.06em] text-foreground truncate"
+                    style={{ textShadow: `0 0 10px ${BRAND}44` }}
+                    title={brand.zhName ? `${brand.name} · ${brand.zhName}` : brand.name}
+                  >
+                    {brand.name}
+                  </div>
+                </div>
+                {isDesktop ? (
+                  <button
+                    type="button"
+                    onClick={toggleNavCollapsed}
+                    aria-label="收起左侧导航"
+                    className="ux5-icon-btn ml-auto flex shrink-0 items-center rounded-btn text-muted transition-colors"
+                    title="收起菜单"
+                  >
+                    <PanelLeftClose className="h-3.5 w-3.5 shrink-0" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(false)}
+                    aria-label="关闭菜单"
+                    className="ux5-icon-btn ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-btn text-muted transition-colors"
+                    title="关闭菜单"
+                  >
+                    <X className="h-4 w-4 shrink-0" />
+                  </button>
+                )}
+              </div>
+              <div data-testid="ux5-health-row" className="ux5-health-row flex items-center gap-1.5">
+                <DataSourceHealthBadge matrix={matrix} escapeClose compact />
+                <AIConfigBadge
+                  configured={settingsState?.ai_configured ?? settingsState?.has_ai_key}
+                  model={settingsState?.ai_model}
+                  compact
+                />
+              </div>
+            </div>
+            <div className="ux5-nav-search-wrap shrink-0 px-2 pt-0.5">
+              <button
+                type="button"
+                data-testid="ux5-nav-search"
+                aria-label="搜索页面或功能"
+                onClick={() => { setDrawerOpen(false); setCommandOpen(true) }}
+                className="ux5-nav-search ux0-item-hover"
+              >
+                <Search className="ux5-search-icon" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate text-left">搜索页面/功能</span>
+                <kbd className="ux5-kbd">⌘K</kbd>
+              </button>
+            </div>
+          </>
+        ) : (
         <div className={cn('border-b border-border shrink-0', railMode ? 'px-2 pt-3 pb-2' : 'px-4 pt-4 pb-3')}>
           {/* Brand block — 收起时只显 logo 居中 */}
           <div className={cn('flex', railMode ? 'flex-col items-center gap-2' : 'items-center gap-2')}>
@@ -920,14 +1019,16 @@ export function Layout() {
             </div>
           )}
         </div>
+        )}
 
-        <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5">
+        <nav className={previewShellOn ? 'flex-1 min-h-0 overflow-y-auto ux0-scroll-contain ux5-scene-nav px-2 py-0.5' : 'flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-0.5'}>
           {showUxSceneTree ? (
             <UxSceneNavTree
               tree={uxSceneTree}
               collapsed={railMode}
               onNavigate={() => setDrawerOpen(false)}
               onExitToClassic={exitMasterPreview}
+              monitorBadge={active => <MonitorBadge active={active} />}
             />
           ) : uiV9Enabled ? (
             <V9WorkspaceNav
@@ -1075,8 +1176,59 @@ export function Layout() {
           />
         </nav>
 
-        {/* 全局行情开关 — 收起时只显示状态指示点 */}
-        {railMode ? (
+        {/* 全局行情开关 — 收起时只显示状态指示点；预览包 A 默认折叠为 1 行微条 */}
+        {previewShellOn ? (
+          <div data-testid="ux5-quote-bar" className="ux5-quote-bar shrink-0 border-t border-border">
+            <div className="ux5-quote-row flex items-center gap-1.5 px-2">
+              <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${realtimeIndicatorClass}`} />
+              <button
+                type="button"
+                data-testid="ux5-quote-expand"
+                aria-expanded={quoteExpanded}
+                aria-label={quoteExpanded ? '收起四指数卡片' : '展开四指数卡片'}
+                title={`${realtimeStatusLabel} · ${realtimeProviderName || '全市场'}（点击${quoteExpanded ? '收起' : '展开'}四指数）`}
+                onClick={() => setQuoteExpanded(v => !v)}
+                className="ux5-quote-expand ux0-item-hover flex min-w-0 flex-1 items-center gap-1 rounded px-1 text-left tabular-nums"
+              >
+                <span className="shrink-0 font-medium text-foreground">实时行情</span>
+                <span className="shrink-0 text-muted">·</span>
+                <span className="shrink-0 text-secondary">上证</span>
+                <span className={`shrink-0 font-mono text-[10px] ${indexPctClass(sidebarIndexQuotes?.rows?.find(q => q.symbol === sidebarIndexes[0]?.symbol)?.change_pct)}`}>
+                  {fmtIndexPct(sidebarIndexQuotes?.rows?.find(q => q.symbol === sidebarIndexes[0]?.symbol)?.change_pct)}
+                </span>
+                <span className={cn('ux5-quote-chevron ml-auto shrink-0 text-muted transition-transform', quoteExpanded && 'rotate-90')} aria-hidden="true">▸</span>
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={realtimeEnabled}
+                aria-label={realtimeToggleTitle}
+                aria-busy={toggleQuote.isPending}
+                onClick={() => handleToggle(!realtimeEnabled)}
+                disabled={realtimeToggleDisabled}
+                title={realtimeToggleTitle}
+                className={cn(
+                  'ux5-quote-switch relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
+                  realtimeEnabled ? 'border-accent/50 bg-accent' : 'border-border bg-elevated',
+                  realtimeToggleDisabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
+                )}
+              >
+                <span className={cn(
+                  'inline-block h-2.5 w-2.5 rounded-full bg-white shadow-sm transition-transform',
+                  realtimeEnabled ? 'translate-x-[15px]' : 'translate-x-0.5',
+                )} />
+              </button>
+            </div>
+            {quoteExpanded && (
+              <div className="ux5-quote-expanded px-2 pb-1.5">
+                {realtimeEnabled && isPaused && (
+                  <div className="mt-1 text-[10px] text-warning">数据同步运行中，实时行情已临时暂停</div>
+                )}
+                <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
+              </div>
+            )}
+          </div>
+        ) : railMode ? (
           <div className="border-t border-border px-2 py-2.5 shrink-0 flex justify-center">
             <button
               onClick={() => handleToggle(!realtimeEnabled)}
@@ -1177,19 +1329,52 @@ export function Layout() {
         {previewShellOn && (
           <div
             data-testid="ux4-research-anchor"
-            className={cn('ux4-research-anchor', railMode && 'ux4-research-anchor--rail')}
-            title="只读研究上下文：当前 UX 开启模块数与基线标识"
+            className="ux4-research-anchor ux5-research-anchor"
+            title={`只读研究上下文：研究上下文 · UX ${activeUxModuleCount}/5 · v1.1-merged（基线 UX-4）`}
           >
-            {railMode ? (
-              <span className="la-num">{activeUxModuleCount}/5</span>
-            ) : (
-              <>
-                <div>研究上下文 · UX {activeUxModuleCount}/5 开启</div>
-                <div className="ux4-anchor-base">基线 UX-4 · v1.1-merged</div>
-              </>
-            )}
+            <span className="truncate">研究上下文 · UX {activeUxModuleCount}/5 · v1.1-merged</span>
           </div>
         )}
+        {previewShellOn ? (
+          <div data-testid="ux5-footer-tools" className="ux5-footer-tools shrink-0 border-t border-border">
+            <NavLink
+              to="/data"
+              title="数据中心"
+              className={({ isActive }) => cn('ux5-footer-link ux0-item-hover', isActive && 'ux5-footer-link-active')}
+            >
+              <IconData size={14} className="ux5-footer-icon" />
+              <span className="truncate">数据中心</span>
+              {isDataSyncing ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" data-testid="ux5-data-syncing" aria-label="数据同步中" />
+              ) : dataSyncJustDone ? (
+                <CheckCircle2 className="h-3 w-3 shrink-0 text-bear" data-testid="ux5-data-sync-done" aria-label="数据同步完成" />
+              ) : null}
+            </NavLink>
+            <NavLink
+              to="/settings"
+              title={version ? `设置（当前版本 ${version}${hasUpdate && update.info ? `，发现新版本 ${update.info.latest}` : ''}）` : '设置'}
+              className={({ isActive }) => cn('ux5-footer-link ux0-item-hover', isActive && 'ux5-footer-link-active')}
+            >
+              <Settings className="ux5-footer-icon h-3.5 w-3.5" />
+              <span className="truncate">设置</span>
+              {hasUpdate && (
+                <span
+                  data-testid="ux5-update-dot"
+                  className="ux5-update-dot"
+                  title={update.info ? `发现新版本 ${update.info.latest}` : '发现新版本'}
+                />
+              )}
+            </NavLink>
+            <NavLink
+              to="/help"
+              title="使用说明"
+              className={({ isActive }) => cn('ux5-footer-link ux0-item-hover', isActive && 'ux5-footer-link-active')}
+            >
+              <CircleHelp className="ux5-footer-icon h-3.5 w-3.5" />
+              <span className="truncate">说明</span>
+            </NavLink>
+          </div>
+        ) : (
         <div className={cn('border-t border-border py-3 shrink-0', railMode ? 'px-2 flex flex-col items-center gap-1' : 'px-2')}>
           <NavLink
             to="/help"
@@ -1280,6 +1465,7 @@ export function Layout() {
             </NavLink>
           </div>
         </div>
+        )}
       </aside>
 
       <motion.main
@@ -1362,6 +1548,7 @@ export function Layout() {
           onOpenChange={setCommandOpen}
           localStore={uiV9LocalStore}
           onBeforeOpen={() => setDrawerOpen(false)}
+          analysisMenus={analysisMenus?.items}
         />
       )}
       <AiAnalysisHost />

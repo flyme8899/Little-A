@@ -5,7 +5,7 @@ import { CornerDownLeft, Search, X } from 'lucide-react'
 import { useEtfCenterFlag, type KVStoreLike } from '@/lib/uiV9Flags'
 import { useNewsHubV2Flag } from '@/lib/newsHubV2Flag'
 import { useUxDerivedSubFlagEnabled } from '@/lib/uxMasterPreviewFlag'
-import { buildUxCommandAllowlist, buildUxSceneNavTree, type UxCommandCandidate } from '@/lib/uxSceneNavTree'
+import { buildUxCommandAllowlist, buildUxSceneNavTree, type UxAnalysisMenuOption, type UxCommandCandidate } from '@/lib/uxSceneNavTree'
 import { cn } from '@/lib/cn'
 import './ux0Preview.css'
 
@@ -37,6 +37,8 @@ export interface UxCommandPaletteHostProps {
   onBeforeOpen?: () => void
   /** Wave UX-1B 浮层宿主；ON 时命令面板 Portal 挂载入 #la-overlay-root 防串主题。 */
   overlayContainer?: HTMLElement | null
+  /** Layout 既有 `analysisMenus` 查询缓存结果（0 新增请求）；仅安全 slug 且可见项进入命令 allowlist。 */
+  analysisMenus?: readonly UxAnalysisMenuOption[]
 }
 
 /**
@@ -49,6 +51,7 @@ export function UxCommandPaletteHost({
   localStore,
   onBeforeOpen,
   overlayContainer = null,
+  analysisMenus,
 }: UxCommandPaletteHostProps) {
   const navigate = useNavigate()
   const etfFlag = useEtfCenterFlag(localStore)
@@ -57,8 +60,8 @@ export function UxCommandPaletteHost({
   const newsHubEnabled = useUxDerivedSubFlagEnabled('newsHubV2', newsFlag.enabled, localStore)
 
   const allowlist = useMemo(
-    () => buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: etfEnabled, newsHubV2: newsHubEnabled })),
-    [etfEnabled, newsHubEnabled],
+    () => buildUxCommandAllowlist(buildUxSceneNavTree({ etfCenter: etfEnabled, newsHubV2: newsHubEnabled, analysisMenus })),
+    [etfEnabled, newsHubEnabled, analysisMenus],
   )
 
   const [query, setQuery] = useState('')

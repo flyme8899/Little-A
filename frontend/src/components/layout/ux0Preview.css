@@ -32,3 +32,159 @@
     animation: none !important;
   }
 }
+
+/* ===== PR-UX5-1 新左侧导航树（仅在 UxSceneNavTree 挂载时存在，经典 OFF 0 节点 0 影响） ===== */
+.ux5-scene-tree {
+  color: hsl(var(--fg-primary));
+}
+
+.ux5-scene-group-btn,
+.ux5-scene-more-btn {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  min-width: 0;
+  border-radius: 6px;
+  color: hsl(var(--fg-secondary));
+  cursor: pointer;
+}
+
+.ux5-scene-group-btn {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ux5-scene-more-btn {
+  height: 20px;
+  min-height: 20px;
+  padding: 0 8px 0 28px;
+  font-size: 11px;
+  color: hsl(var(--fg-secondary));
+  font-variant-numeric: tabular-nums;
+}
+
+.ux5-scene-group + .ux5-scene-group {
+  margin-top: 6px;
+}
+
+.ux5-chevron {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.ux5-scene-group-items {
+  margin-top: 0;
+}
+
+.ux5-scene-item,
+.ux5-dsa-entry {
+  position: relative;
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: hsl(var(--fg-primary) / 0.86);
+  font-size: 12px;
+  line-height: 1.2;
+  text-decoration: none;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ux5-dsa-wrap {
+  margin-top: 6px;
+  padding-top: 2px;
+  border-top: 1px solid hsl(var(--border) / 0.45);
+}
+
+.ux5-dsa-entry {
+  height: 28px;
+  min-height: 28px;
+  font-weight: 500;
+}
+
+.ux5-item-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: currentColor;
+}
+
+.ux5-item-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ux5-item-slot {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ux5-scene-tree .ux5-is-active,
+.ux5-scene-item.ux5-is-active,
+.ux5-dsa-entry.ux5-is-active {
+  background-color: hsl(var(--accent) / 0.13);
+  color: hsl(var(--accent));
+  font-weight: 600;
+}
+
+.ux5-scene-group-btn:focus-visible,
+.ux5-scene-more-btn:focus-visible,
+.ux5-scene-item:focus-visible,
+.ux5-dsa-entry:focus-visible {
+  outline: 2px solid hsl(var(--accent));
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .ux5-scene-tree .ux5-is-active.ux0-item-hover:hover {
+    background-color: hsl(var(--accent) / 0.18);
+    color: hsl(var(--accent));
+  }
+}
+
+/* 移动抽屉触控靶 >= 44px（桌面主导航/DSA 为 28px 高密度一屏零滚动） */
+@media (max-width: 767px) {
+  .ux5-scene-item,
+  .ux5-dsa-entry {
+    height: 44px;
+    min-height: 44px;
+    font-size: 13px;
+  }
+  .ux5-scene-more-btn {
+    height: 44px;
+    min-height: 44px;
+    font-size: 12px;
+  }
+  .ux5-scene-group-btn {
+    height: 44px;
+    min-height: 44px;
+    font-size: 11px;
+  }
+}
+
+@media (forced-colors: active) {
+  .ux5-scene-item.ux5-is-active,
+  .ux5-dsa-entry.ux5-is-active {
+    background-color: Highlight !important;
+    color: HighlightText !important;
+    outline: 1px solid Highlight;
+  }
+  .ux5-dsa-wrap {
+    border-top-color: CanvasText;
+  }
+}

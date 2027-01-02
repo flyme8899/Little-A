@@ -418,17 +418,17 @@ export function DecisionWorkspace() {
         ) : undefined}
       />
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-3 py-2 md:w-40 md:flex-col md:overflow-y-auto md:border-b-0 md:border-r">
+        <nav aria-label="DSA 功能分区" className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-3 py-2 md:w-40 md:flex-col md:overflow-y-auto md:border-b-0 md:border-r">
           {SECTIONS.map(item => {
             const Icon = item.icon
             const active = item.id === section
             return (
               <button
                 key={item.id}
-                type="button"
+                type="button" aria-current={active ? 'page' : undefined} data-dsa-section={item.id}
                 onClick={() => select(item.id)}
                 className={cn(
-                  'flex shrink-0 items-center gap-2 rounded-btn px-2.5 py-2 text-left text-xs transition-colors',
+                  'flex shrink-0 items-center gap-2 rounded-btn px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
                   active ? 'bg-accent/10 text-accent' : 'text-secondary hover:bg-elevated hover:text-foreground',
                 )}
               >

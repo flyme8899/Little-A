@@ -278,4 +278,55 @@ describe('受控全局命令面板 UxCommandPalette', () => {
     expect(filterUxCommands(items, 'etf')[0].to).toBe('/etf')
     expect(filterUxCommands(items, '没有').length).toBe(0)
   })
+
+  it('P3-5（PR-UX5-1 R2）：接收 analysisMenus 后合法可见动态分析项可搜直达，非法 slug 与隐藏项物理拒收', () => {
+    const store = makeMemStore()
+    const analysisMenus = [
+      { id: 'alpha_lab', label: '阿尔法实验室' },
+      { id: 'ok_2', label: '动态二号' },
+      { id: 'bad slug', label: '非法空格菜单' },
+      { id: '../escape', label: '非法穿越菜单' },
+      { id: 'hidden_menu', label: '隐藏配置菜单', visible: false },
+    ]
+    act(() => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/'] },
+        createElement('div', null,
+          createElement(PathProbe),
+          createElement(UxCommandPaletteHost, { open: true, onOpenChange: () => {}, localStore: store.api, analysisMenus }),
+        ),
+      ))
+    })
+
+    const tos = () => Array.from(host.querySelectorAll('[data-ux-cmd-to]')).map(el => el.getAttribute('data-ux-cmd-to'))
+    expect(tos()).toContain('/analysis/alpha_lab')
+    expect(tos()).toContain('/analysis/ok_2')
+    expect(tos().some(t => t && (t.includes('bad') || t.includes('escape') || t.includes('hidden_menu') || t.includes('%')))).toBe(false)
+
+    // 中文标签搜索并点击直达
+    setQueryValue('阿尔法')
+    expect(tos()).toEqual(['/analysis/alpha_lab'])
+    const opt = host.querySelector('[data-ux-cmd-to="/analysis/alpha_lab"]') as HTMLButtonElement
+    act(() => { opt.click() })
+    expect(host.querySelector('[data-testid="pathname"]')?.textContent).toBe('/analysis/alpha_lab')
+
+    // 重开并验证非法与隐藏项即使搜索其名称/ID 也 0 结果
+    act(() => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/'] },
+        createElement(UxCommandPaletteHost, { open: true, onOpenChange: () => {}, localStore: store.api, analysisMenus }),
+      ))
+    })
+    for (const q of ['bad slug', '非法空格菜单', 'hidden_menu', '隐藏配置菜单', 'escape']) {
+      setQueryValue(q)
+      expect(tos(), `query=${q}`).toEqual([])
+    }
+
+    // 不传 analysisMenus 时动态项不出现
+    act(() => {
+      root.render(createElement(MemoryRouter, { initialEntries: ['/'] },
+        createElement(UxCommandPaletteHost, { open: true, onOpenChange: () => {}, localStore: store.api }),
+      ))
+    })
+    setQueryValue('alpha_lab')
+    expect(tos()).toEqual([])
+  })
 })
