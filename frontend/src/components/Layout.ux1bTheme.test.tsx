@@ -176,10 +176,11 @@ describe('PR-UX1B-visual 独立子开关与 OFF 物理四零', () => {
     expect(resolveUx1bThemeEnabled(true, '?ux_preview=1&ux_theme=1', '0', null)).toBe(true)
     expect(resolveUx1bThemeEnabled(false, '', null, null)).toBe(false)
 
+    // PR-UX4-5：master 预览 ON 时 44px 顶栏仍挂载；ux1bTheme 显式 OFF 则 0 换皮作用域与 0 浮层根
     renderLayout('/?ux_preview=1&tf-ux-1b-theme=0')
     expect(document.querySelector('[data-la-theme]')).toBeNull()
     expect(document.getElementById('la-overlay-root')).toBeNull()
-    expect(host.querySelector('[data-testid="la-top-status-bar"]')).toBeNull()
+    expect(host.querySelectorAll('[data-testid="la-top-status-bar"]').length).toBe(1)
     expect(getRawStorageItem(UX1B_THEME_LOCAL_STORAGE_KEY)).toBeNull()
   })
 

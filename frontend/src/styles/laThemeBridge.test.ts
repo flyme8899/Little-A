@@ -403,4 +403,59 @@ describe('PR-UX4-3 laThemeBridge.css 静态作用域与语义防污染守卫', (
     }
     scope.remove()
   })
+
+  it('Grok PR #367 备忘：普通 table > tbody > tr > td 内嵌 div.tv-lightweight-charts > table > tr > td 时图表内部节点 0 命中桥接', () => {
+    const scope = document.createElement('div')
+    scope.setAttribute('data-la-theme', 'dark')
+    const outerTable = document.createElement('table')
+    const outerBody = document.createElement('tbody')
+    const outerTr = document.createElement('tr')
+    const outerTd = document.createElement('td')
+
+    const tv = document.createElement('div')
+    tv.className = 'tv-lightweight-charts'
+    const innerTable = document.createElement('table')
+    const innerTr = document.createElement('tr')
+    const innerTd = document.createElement('td')
+    const innerBtn = document.createElement('button')
+    innerBtn.type = 'button'
+    innerBtn.textContent = 'chart-internal'
+
+    innerTd.appendChild(innerBtn)
+    innerTr.appendChild(innerTd)
+    innerTable.appendChild(innerTr)
+    tv.appendChild(innerTable)
+    outerTd.appendChild(tv)
+    outerTr.appendChild(outerTd)
+    outerBody.appendChild(outerTr)
+    outerTable.appendChild(outerBody)
+    scope.appendChild(outerTable)
+    document.body.appendChild(scope)
+
+    const individualSelectors: string[] = []
+    walkStyleRules(parsed.nodes, { inLayer: false, inMedia: false }, (sel) => {
+      for (const single of splitSelectors(sel)) individualSelectors.push(single)
+    })
+    const hitBy = (el: Element, sel: string): boolean => {
+      const superset = sel.replace(/:focus-visible|:hover/g, '')
+      if (!el.matches(superset)) return false
+      try {
+        return el.matches(sel)
+      } catch {
+        return true
+      }
+    }
+
+    // 外层普通表格 table 与 tbody > tr > td 仍被桥接覆盖（tbody 标签本身桥接规则本不直接声明属性）
+    for (const outerEl of [outerTable, outerTd]) {
+      expect(individualSelectors.filter(sel => hitBy(outerEl, sel)).length).toBeGreaterThanOrEqual(1)
+    }
+    // 嵌套在普通 td 内的图表内部 table/tr/td/button 对全部桥接选择器严格 0 命中
+    for (const innerEl of [tv, innerTable, innerTr, innerTd, innerBtn]) {
+      for (const sel of individualSelectors) {
+        expect(hitBy(innerEl, sel), `nested chart node ${innerEl.tagName} matched ${sel}`).toBe(false)
+      }
+    }
+    scope.remove()
+  })
 })

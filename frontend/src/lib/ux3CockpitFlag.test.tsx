@@ -110,6 +110,7 @@ describe('UX-3 开关 hook：跨标签同步、0 OFF 写入与存储异常回退
     const b = renderFlag(store, '/?ux_cockpit=0')
     expect(b.enabled).toBe(false)
     expect(setSpy).not.toHaveBeenCalled()
+    expect(storageSet).not.toHaveBeenCalled()
     storageSet.mockRestore()
   })
 
