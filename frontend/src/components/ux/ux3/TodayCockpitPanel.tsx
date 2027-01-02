@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import { normalizeAshareSymbolCode } from '@/components/ux/decisionDrawer/entryAdapters'
 import {
@@ -18,6 +19,29 @@ import { RedlistSourceBadge } from './RedlistSourceBadge'
 import { useLastUx3RedlistFactForSymbol } from './Ux3DecisionDrawerProvider'
 import { useLocalBriefingDaily } from './useLocalBriefingDaily'
 import { formatPoolLabel, formatSeverityLabel, textOrNone, UnexpiredSlots } from './BriefingSharedBlocks'
+
+/** 云端无本机桥接时的诚实只读提示（PR-UX4-2）：绝不补零、绝不伪造任何数字。 */
+const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据'
+const CLOUD_READONLY_LINKS = [
+  { to: '/stock-analysis', label: '个股分析专业图表', testId: 'ux3-cloud-link-stock-analysis' },
+  { to: '/indices', label: '大盘指数', testId: 'ux3-cloud-link-indices' },
+  { to: '/stock-picker', label: '选股器', testId: 'ux3-cloud-link-stock-picker' },
+] as const
+
+function CloudReadonlyBar() {
+  return (
+    <div className="ux3-cloud-readonly" role="status" data-testid="ux3-cloud-readonly-banner">
+      <p className="ux3-cloud-readonly-text">{CLOUD_READONLY_TEXT}</p>
+      <nav className="ux3-cloud-readonly-links" aria-label="云端只读快捷入口">
+        {CLOUD_READONLY_LINKS.map(link => (
+          <Link key={link.to} to={link.to} className="ux3-cloud-link" data-testid={link.testId}>
+            {link.label}
+          </Link>
+        ))}
+      </nav>
+    </div>
+  )
+}
 
 function EtfBlock({ testId, title, code, quote }: { testId: string; title: string; code: string; quote: LocalBriefingEtfQuote | null }) {
   return (
@@ -87,7 +111,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
   const [nowMs, setNowMs] = useState(() => (now ?? new Date()).getTime())
   const [manualPeriod, setManualPeriod] = useState<Ux3MarketPeriod | null>(null)
   const [plansState, setPlansState] = useState<{ status: 'loading' | 'disabled' | 'ready' | 'error'; plans: WatchPlan[] }>({ status: 'loading', plans: [] })
-  const { daily, statusData, available, loading } = useLocalBriefingDaily(null)
+  const { daily, statusData, dailyErrorKind, available, loading } = useLocalBriefingDaily(null)
   const drawer = useDecisionDrawer()
 
   useEffect(() => {
@@ -151,6 +175,28 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
 
   const draftPlans = plansState.plans.filter(p => p.status === 'draft')
   const summaryRows = Array.from({ length: 5 }, (_, i) => daily?.summary_lines?.[i] ?? '暂无')
+
+  // PR-UX4-2：云端 404 / unavailable（无本机 Pro-Lite 桥接）时折叠为大块空洞占位 → 紧凑云端只读提示条
+  const cloudReadonly = !loading && !available
+    && (dailyErrorKind === 'disabled' || dailyErrorKind === 'unavailable')
+
+  if (cloudReadonly) {
+    return (
+      <section
+        data-ux3-scope=""
+        className="ux3-panel"
+        data-testid="ux3-today-cockpit"
+        data-ux3-cloud-readonly="true"
+        aria-label="今日交易驾驶舱"
+      >
+        <div className="ux3-header-row">
+          <h2 className="ux3-title">今日交易驾驶舱（B-06）</h2>
+          <span className="ux3-muted">Asia/Shanghai · {cst.hhmm} · 只读</span>
+        </div>
+        <CloudReadonlyBar />
+      </section>
+    )
+  }
 
   return (
     <section data-ux3-scope="" className="ux3-panel" data-testid="ux3-today-cockpit" aria-label="今日交易驾驶舱">

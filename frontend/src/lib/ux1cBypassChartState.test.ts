@@ -314,7 +314,7 @@ describe('R2 纯函数：渲染期分钟日期门控 + HTTP 错误原文提取',
     expect(resolveUx1cEffectiveMinuteDate(true, null, '2026-05-30')).toBeNull()
   })
 
-  it('extractUx1cHttpErrorDetail：优先原样返回后端 detail / ApiError.message，无有效 detail 返回 null', () => {
+  it('extractUx1cHttpErrorDetail：仅 422 原样返回后端 detail / ApiError.message，无有效 detail 返回 null', () => {
     // 松散错误对象：detail 优先且逐字节原样
     expect(extractUx1cHttpErrorDetail({ status: 422, detail: '后端原文 detail 中文', message: 'other' }))
       .toEqual({ status: 422, detail: '后端原文 detail 中文' })
@@ -331,6 +331,29 @@ describe('R2 纯函数：渲染期分钟日期门控 + HTTP 错误原文提取',
       .toEqual({ status: 422, detail: null })
     expect(extractUx1cHttpErrorDetail(null)).toEqual({ status: null, detail: null })
     expect(extractUx1cHttpErrorDetail('')).toEqual({ status: null, detail: null })
-    expect(extractUx1cHttpErrorDetail('字符串 detail')).toEqual({ status: null, detail: '字符串 detail' })
+    expect(extractUx1cHttpErrorDetail('字符串 detail')).toEqual({ status: null, detail: null })
+  })
+
+  it('PR-UX4-2：非 422（403/404/500/无状态码网络错误）一律不透传原文，detail 恒为 null 由调用方回退中文通用文案', () => {
+    // 浏览器网络 TypeError：绝不透传 Failed to fetch 英文原文
+    expect(extractUx1cHttpErrorDetail(new TypeError('Failed to fetch')))
+      .toEqual({ status: null, detail: null })
+    expect(extractUx1cHttpErrorDetail(new TypeError('Failed to fetch')).detail).toBeNull()
+    expect(String(extractUx1cHttpErrorDetail(new TypeError('Failed to fetch')).detail))
+      .not.toContain('Failed to fetch')
+    // 非 422 后端 detail / ApiError.message 即使非空也必须隐藏
+    expect(extractUx1cHttpErrorDetail({ status: 500, detail: '后端 500 原始 detail', message: 'other' }))
+      .toEqual({ status: 500, detail: null })
+    expect(extractUx1cHttpErrorDetail({ status: 403, message: '无权限' }))
+      .toEqual({ status: 403, detail: null })
+    expect(extractUx1cHttpErrorDetail({ status: 404, data: { detail: '嵌套 detail' } }))
+      .toEqual({ status: 404, detail: null })
+    expect(extractUx1cHttpErrorDetail({ status: 0, message: '网络错误' }))
+      .toEqual({ status: 0, detail: null })
+    expect(extractUx1cHttpErrorDetail(new Error('Load failed')))
+      .toEqual({ status: null, detail: null })
+    // 正对照：422 仍原样展示（证明收紧未误伤 422）
+    expect(extractUx1cHttpErrorDetail({ status: 422, detail: '后端 422 原文' }))
+      .toEqual({ status: 422, detail: '后端 422 原文' })
   })
 })

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useDecisionDrawer } from '@/components/ux/decisionDrawer/DecisionDrawerContext'
 import { normalizeAshareSymbolCode } from '@/components/ux/decisionDrawer/entryAdapters'
 import { todayCstDate } from '@/components/ux/decisionDrawer/contract'
@@ -14,6 +15,29 @@ import {
 import { RedlistSourceBadge } from './RedlistSourceBadge'
 import { formatPoolLabel, textOrNone, UnexpiredSlots } from './BriefingSharedBlocks'
 import { useLocalBriefingDaily } from './useLocalBriefingDaily'
+
+/** 云端无本机桥接时的诚实只读提示（PR-UX4-2）：绝不补零、绝不伪造任何数字。 */
+const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据'
+const CLOUD_READONLY_LINKS = [
+  { to: '/stock-analysis', label: '个股分析专业图表', testId: 'ux3-cloud-link-stock-analysis' },
+  { to: '/indices', label: '大盘指数', testId: 'ux3-cloud-link-indices' },
+  { to: '/stock-picker', label: '选股器', testId: 'ux3-cloud-link-stock-picker' },
+] as const
+
+function CloudReadonlyBar() {
+  return (
+    <div className="ux3-cloud-readonly" role="status" data-testid="ux3-cloud-readonly-banner">
+      <p className="ux3-cloud-readonly-text">{CLOUD_READONLY_TEXT}</p>
+      <nav className="ux3-cloud-readonly-links" aria-label="云端只读快捷入口">
+        {CLOUD_READONLY_LINKS.map(link => (
+          <Link key={link.to} to={link.to} className="ux3-cloud-link" data-testid={link.testId}>
+            {link.label}
+          </Link>
+        ))}
+      </nav>
+    </div>
+  )
+}
 
 export type RiskFilterKey = 'all' | 'announcement_high' | 'regulatory' | 'market_anomaly'
 export type BriefingRiskLayerTag = '监管' | '高危公告' | '公告' | '盘面异动'
@@ -67,7 +91,7 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
   const [riskFilter, setRiskFilter] = useState<RiskFilterKey>('all')
   const [showMarkdown, setShowMarkdown] = useState(false)
   const [copyHint, setCopyHint] = useState<string | null>(null)
-  const { statusData, daily, loading, available } = useLocalBriefingDaily(selectedDate)
+  const { statusData, daily, dailyErrorKind, loading, available } = useLocalBriefingDaily(selectedDate)
   const drawer = useDecisionDrawer()
 
   const activeDate = daily?.date ?? selectedDate ?? statusData?.latest_date ?? null
@@ -102,6 +126,28 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
 
   const compItems = daily?.previous_day_comparison ?? []
   const compHead = compItems[0]
+
+  // PR-UX4-2：云端 404 / unavailable（无本机 Pro-Lite 桥接）时折叠为大块空洞占位 → 紧凑云端只读提示条
+  const cloudReadonly = !loading && !available
+    && (dailyErrorKind === 'disabled' || dailyErrorKind === 'unavailable')
+
+  if (cloudReadonly) {
+    return (
+      <section
+        data-ux3-scope=""
+        className="ux3-panel"
+        data-testid="ux3-review-briefing"
+        data-ux3-cloud-readonly="true"
+        aria-label="交互式盘后复盘卡片"
+      >
+        <div className="ux3-header-row">
+          <h2 className="ux3-title">交互式盘后复盘卡片（B-07）</h2>
+          <span className="ux3-muted">CST {cst.date} {cst.hhmm} · 只读</span>
+        </div>
+        <CloudReadonlyBar />
+      </section>
+    )
+  }
 
   return (
     <section data-ux3-scope="" className="ux3-panel" data-testid="ux3-review-briefing" aria-label="交互式盘后复盘卡片">
@@ -237,7 +283,11 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
               return (
                 <li key={`${layerTag}-${item.symbol ?? ''}-${idx}`} className="ux3-list-item" data-testid={`briefing-risk-item-${idx}`}>
                   <div className="ux3-item-head">
-                    <RedlistSourceBadge kind="info" tone={layerTag === '盘面异动' ? 'warn' : 'risk'} label={layerTag} />
+                    <RedlistSourceBadge
+                      kind="info"
+                      tone={layerTag === '盘面异动' ? 'warn' : layerTag === '公告' ? 'neutral' : 'risk'}
+                      label={layerTag}
+                    />
                     {sym && <span className="ux3-code">{sym}</span>}
                     <strong>{textOrNone(item.name)}</strong>
                     <span className="ux3-muted">{textOrNone(item.event_time)}</span>
@@ -312,7 +362,7 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
         <div style={{ marginTop: 10 }}>
           <button
             type="button"
-            className="ux3-btn"
+            className="ux3-btn ux3-btn-markdown"
             aria-expanded={showMarkdown}
             data-testid="briefing-markdown-toggle"
             onClick={() => setShowMarkdown(v => !v)}
@@ -324,7 +374,7 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
               <div className="ux3-item-head" style={{ marginTop: 8 }}>
                 <button
                   type="button"
-                  className="ux3-btn"
+                  className="ux3-btn ux3-btn-markdown"
                   data-testid="briefing-markdown-copy"
                   disabled={!daily?.markdown}
                   onClick={async () => {

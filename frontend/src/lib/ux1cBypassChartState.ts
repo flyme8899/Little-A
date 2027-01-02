@@ -364,11 +364,14 @@ function looksLikeHttpStatusLine(message: string): boolean {
 }
 
 /**
- * ON 态 HTTP 错误原文提取（R2 P3-2）：
+ * ON 态 HTTP 错误原文提取（R2 P3-2 · PR-UX4-2 收紧）：
+ * - 仅 `status === 422` 才原样返回后端 `detail` 中文原文（422 是后端参数校验失败，原文对用户可操作）；
+ * - 非 422（403/404/5xx/无状态码的网络错误等）一律返回 `detail: null`，由调用方回退各自既有中文
+ *   友好通用提示文案，绝不透传英文网络错误原文（如 `Failed to fetch`）或非 422 后端 detail；
  * - 兼容既有 `ApiError`（`message` 即 core.ts 已解析的后端 `detail`，`status` 为 HTTP 状态码）与
  *   松散错误对象（`detail` / `data.detail` / `message`）；
- * - 优先原样返回后端 `detail` 中文原文（不 trim / 不改写）；无有效 detail（空串、纯状态行等）返回 null，
- *   由调用方回退各自既有通用中文错误文案。
+ * - 422 时优先原样返回后端 `detail` 中文原文（不 trim / 不改写）；无有效 detail（空串、纯状态行等）返回
+ *   null，由调用方回退各自既有通用中文错误文案。
  */
 export function extractUx1cHttpErrorDetail(error: unknown): Ux1cHttpErrorDetail {
   if (error !== null && typeof error === 'object') {
@@ -381,6 +384,8 @@ export function extractUx1cHttpErrorDetail(error: unknown): Ux1cHttpErrorDetail 
     const status = typeof record.status === 'number' && Number.isFinite(record.status)
       ? record.status
       : null
+    // PR-UX4-2：仅 422 允许展示后端原始 detail；其余状态码与无状态码网络错误统一回退中文通用文案
+    if (status !== 422) return { status, detail: null }
     const direct = nonEmptyDetail(record.detail)
     if (direct !== null) return { status, detail: direct }
     if (record.data !== null && typeof record.data === 'object') {
@@ -393,10 +398,7 @@ export function extractUx1cHttpErrorDetail(error: unknown): Ux1cHttpErrorDetail 
     }
     return { status, detail: null }
   }
-  const directString = nonEmptyDetail(error)
-  if (directString !== null && !looksLikeHttpStatusLine(directString)) {
-    return { status: null, detail: directString }
-  }
+  // 非对象错误（含浏览器 `TypeError('Failed to fetch')` 等）无 422 状态码，绝不能透传原文
   return { status: null, detail: null }
 }
 

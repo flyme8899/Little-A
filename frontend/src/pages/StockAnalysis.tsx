@@ -248,7 +248,7 @@ function StockAnalysisBoard({ symbol, workspaceSearch }: { symbol: string; works
         </div>
         {/* [R2 P2-1] 历史 strict_pit / 非法状态：绝不展示当前价，仅中性占位 */}
         <div className="flex items-baseline gap-2 px-1 text-xs text-muted" data-ux1c-price-state="unavailable">
-          <span>当前价</span>
+          <span>价格</span>
           <span className="font-mono text-foreground" data-ux1c-price-source="unavailable">—</span>
         </div>
       </div>
