@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import { useState, useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useQuery, type UseQueryOptions } from '@tanstack/react-query'
 import { Sparkles, LineChart, History as HistoryIcon, Loader2, ExternalLink, Bell, AlertTriangle } from 'lucide-react'
@@ -17,9 +17,10 @@ import { QK } from '@/lib/queryKeys'
 import { toast } from '@/components/Toast'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { useUx1cChartWorkspaceFlag } from '@/lib/ux1cChartWorkspaceFlag'
-import { readUx1cWorkspaceUrlParam } from '@/lib/ux1cChartWorkspace'
 import { getRawStorageItem, trySetRawStorageItem } from '@/lib/storage'
 import type { KVStoreLike } from '@/lib/chartV9Flag'
+import { Ux1cPageWorkspaceAdapter } from '@/components/chartWorkspace/Ux1cPageWorkspaceAdapter'
+import { useUx1cPageWorkspaceEntry } from '@/components/chartWorkspace/ux1cPageWorkspaceEntry'
 import {
   extractUx1cHttpErrorDetail,
   resolveUx1cBypassChartState,
@@ -49,9 +50,10 @@ const chartWorkspaceStore: KVStoreLike = {
  */
 export function StockAnalysis() {
   const location = useLocation()
-  // 默认 OFF 物理四零：无任何 chart 工作区 URL 参数时不挂载开关 hook（0 存储读/写、0 新请求、0 新挂载）
-  const hasWorkspaceParam = readUx1cWorkspaceUrlParam(location.search) !== null
-  if (!hasWorkspaceParam) return <StockAnalysisPage workspaceSearch={null} />
+  // PR-UX4-4 顶层入口门：chart 工作区 URL 参数 / ?ux_preview=1 / 有效存储预览记录任一命中才进入
+  // WorkspaceGate；默认 OFF（无任何入口）不挂载开关 hook（0 chart 键读取、0 存储写入、0 新挂载、0 额外请求）
+  const enterWorkspaceGate = useUx1cPageWorkspaceEntry(location.search)
+  if (!enterWorkspaceGate) return <StockAnalysisPage workspaceSearch={null} />
   return <StockAnalysisWorkspaceGate search={location.search} />
 }
 
@@ -65,7 +67,10 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
   // （StockIntradayChart 的 klineMinuteQueryOptions 旁路）均无法在严格白名单内透传 chartState，
   // 故 ON 态在本页本地停用（fail-closed，0 隐藏旁路请求）；默认 OFF 100% 原样。
   const workspaceMode = workspaceSearch !== null
-  const [symbol, setSymbol] = useState<string>('')
+  // 工作区 ON 时以 URL symbol 为初始标的（适配器会把工作区切票结果写回 URL，刷新/回退可恢复）
+  const [symbol, setSymbol] = useState<string>(() => (
+    workspaceSearch !== null ? (new URLSearchParams(workspaceSearch).get('symbol') ?? '') : ''
+  ))
   const [name, setName] = useState<string>('')
   const [checking, setChecking] = useState(false)
   const [confirmReport, setConfirmReport] = useState<{ id: string; created_at: string; focus: string } | null>(null)
@@ -92,6 +97,14 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 工作区 ON：URL symbol 变化（浏览器前进后退 / 页面外链）同步到页面状态
+  useEffect(() => {
+    if (workspaceSearch === null) return
+    const urlSymbol = new URLSearchParams(workspaceSearch).get('symbol')
+    if (!urlSymbol || urlSymbol === symbol) return
+    setSymbol(urlSymbol)
+  }, [workspaceSearch, symbol])
 
   const onSelect = (sym: string, nm: string) => {
     setSymbol(sym)
@@ -177,13 +190,23 @@ function StockAnalysisPage({ workspaceSearch }: { workspaceSearch: string | null
         <div className="grid grid-cols-[1fr_288px] gap-6 items-start">
           <div className="min-w-0">
             {!symbol ? (
-              <EmptyState
-                icon={LineChart}
-                title="选择一只股票开始分析"
-                hint="搜索代码或名称,查看日 K 与关键价位,并可让 AI 进行技术面 / 基本面 / 财务面 / 消息面四维综合分析。"
-              />
+              workspaceMode ? (
+                // 工作区 ON 且尚无当前标的（新会话无 lastStock）：从自选首只自动恢复，失败才落空态
+                <StockAnalysisWorkspaceSymbolBootstrap onPick={setSymbol} />
+              ) : (
+                <EmptyState
+                  icon={LineChart}
+                  title="选择一只股票开始分析"
+                  hint="搜索代码或名称,查看日 K 与关键价位,并可让 AI 进行技术面 / 基本面 / 财务面 / 消息面四维综合分析。"
+                />
+              )
             ) : (
-              <StockAnalysisBoard symbol={symbol} workspaceSearch={workspaceSearch} />
+              <StockAnalysisBoard
+                symbol={symbol}
+                workspaceSearch={workspaceSearch}
+                recentSymbol={lastStock?.symbol ?? null}
+                onSelectSymbol={(sym) => onSelect(sym, sym === lastStock?.symbol ? lastStock.name : '')}
+              />
             )}
           </div>
           <HistorySidebar />
@@ -229,37 +252,174 @@ interface StockAnalysisDailyData {
   source?: string
 }
 
-function StockAnalysisBoard({ symbol, workspaceSearch }: { symbol: string; workspaceSearch: string | null }) {
-  const resolver = workspaceSearch === null
-    ? null
-    : resolveUx1cBypassChartState({ search: workspaceSearch, symbol, todayCst: ux1cBypassTodayCst() })
+function StockAnalysisBoard({
+  symbol,
+  workspaceSearch,
+  recentSymbol,
+  onSelectSymbol,
+}: {
+  symbol: string
+  workspaceSearch: string | null
+  recentSymbol?: string | null
+  onSelectSymbol?: (symbol: string) => void
+}) {
+  // 默认 OFF（物理四零）：100% 既有渲染与请求路径，不挂载适配器 / 工作区
+  if (workspaceSearch === null) {
+    return <StockAnalysisBoardLive symbol={symbol} resolver={null} />
+  }
+  return (
+    <StockAnalysisWorkspaceBoard
+      symbol={symbol}
+      workspaceSearch={workspaceSearch}
+      recentSymbol={recentSymbol ?? null}
+      onSelectSymbol={onSelectSymbol}
+    />
+  )
+}
+
+/** 工作区 ON 分支：页面层 R2 fail-closed 门控 + 共用挂载适配器（单实例互切）。 */
+function StockAnalysisWorkspaceBoard({
+  symbol,
+  workspaceSearch,
+  recentSymbol,
+  onSelectSymbol,
+}: {
+  symbol: string
+  workspaceSearch: string
+  recentSymbol: string | null
+  onSelectSymbol?: (symbol: string) => void
+}) {
+  const resolver = resolveUx1cBypassChartState({ search: workspaceSearch, symbol, todayCst: ux1cBypassTodayCst() })
+  const symbols = useStockAnalysisWorkspaceSymbols(symbol, recentSymbol, resolver.state === 'ready')
 
   // ON 态非法 chart_state_v1 / strict_pit / 非日 K 周期：本地拦截，0 发 K 线 HTTP，原样中文错态
-  if (resolver !== null && resolver.state !== 'ready') {
+  // （两视图统一 fail-closed；canonical context 仍由适配器单事务同步，便于后续血缘检查器同帧读到真值）
+  if (resolver.state !== 'ready') {
     return (
-      <div className="space-y-4" data-ux1c-bypass="stock-analysis" data-ux1c-bypass-state={resolver.state}>
-        <div
-          role="alert"
-          data-ux1c-chart-state={resolver.state}
-          data-ux1c-chart-state-reason={resolver.reason ?? ''}
-          className="rounded-card border border-border/60 bg-danger/10 px-4 py-6 text-xs leading-5 text-danger"
-        >
-          {resolver.messageZh}
-        </div>
-        {/* [R2 P2-1] 历史 strict_pit / 非法状态：绝不展示当前价，仅中性占位 */}
-        <div className="flex items-baseline gap-2 px-1 text-xs text-muted" data-ux1c-price-state="unavailable">
-          <span>价格</span>
-          <span className="font-mono text-foreground" data-ux1c-price-source="unavailable">—</span>
-        </div>
+      <div data-ux1c-bypass="stock-analysis" data-ux1c-bypass-state={resolver.state}>
+        <Ux1cPageWorkspaceAdapter
+          route="/stock-analysis"
+          symbols={symbols}
+          activeSymbol={symbol}
+          onSelectSymbol={onSelectSymbol}
+          asOf={resolver.asOf}
+          shareAsofMode={resolver.chartState?.share_asof_mode ?? null}
+          adjustment={resolver.chartState?.adjustment ?? 'none'}
+          strictPit={resolver.state === 'strict_pit_blocked'}
+          sourceSnapshotHash={resolver.chartState?.source_snapshot_hash ?? null}
+          gateBlocked
+          gateFallback={<StockAnalysisBlockedState resolver={resolver} />}
+          renderClassic={() => <StockAnalysisBlockedState resolver={resolver} />}
+        />
       </div>
     )
   }
   return (
-    <StockAnalysisBoardLive
-      symbol={symbol}
-      resolver={resolver !== null && resolver.state === 'ready' ? resolver : null}
+    <Ux1cPageWorkspaceAdapter
+      route="/stock-analysis"
+      symbols={symbols}
+      activeSymbol={symbol}
+      onSelectSymbol={onSelectSymbol}
+      asOf={resolver.asOf}
+      shareAsofMode={resolver.chartState?.share_asof_mode ?? null}
+      adjustment={resolver.chartState?.adjustment ?? 'none'}
+      sourceSnapshotHash={resolver.chartState?.source_snapshot_hash ?? null}
+      renderClassic={() => <StockAnalysisBoardLive symbol={symbol} resolver={resolver} />}
     />
   )
+}
+
+/**
+ * 工作区 ON 且无当前标的时的自选首只引导（仅 ON 分支渲染，默认 OFF 0 挂载 / 0 请求 / 0 存储写入）。
+ */
+function StockAnalysisWorkspaceSymbolBootstrap({ onPick }: { onPick: (symbol: string) => void }) {
+  const watchQ = useQuery({
+    queryKey: QK.watchlist,
+    queryFn: () => api.watchlistList(),
+    staleTime: 60_000,
+  })
+  useEffect(() => {
+    const entries = watchQ.data?.symbols
+    if (!Array.isArray(entries) || entries.length === 0) return
+    const first: unknown = entries[0]
+    const symbol = typeof first === 'string'
+      ? first
+      : (first && typeof (first as { symbol?: unknown }).symbol === 'string'
+        ? (first as { symbol: string }).symbol
+        : '')
+    const trimmed = symbol.trim()
+    if (trimmed) onPick(trimmed)
+  }, [watchQ.data, onPick])
+  return (
+    <div className="flex items-center justify-center py-16 text-xs text-muted" data-testid="ux1c-workspace-symbol-bootstrap">
+      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+      正在从自选恢复当前标的…
+    </div>
+  )
+}
+
+/** 工作区 ON 的 R2 本地错态（原样中文提示 + 中性「价格 —」占位，绝不展示当前价）。 */
+function StockAnalysisBlockedState({ resolver }: { resolver: Ux1cBypassResolver }) {
+  return (
+    <div className="space-y-4" data-ux1c-bypass="stock-analysis" data-ux1c-bypass-state={resolver.state}>
+      <div
+        role="alert"
+        data-ux1c-chart-state={resolver.state}
+        data-ux1c-chart-state-reason={resolver.reason ?? ''}
+        className="rounded-card border border-border/60 bg-danger/10 px-4 py-6 text-xs leading-5 text-danger"
+      >
+        {resolver.messageZh}
+      </div>
+      {/* [R2 P2-1] 历史 strict_pit / 非法状态：绝不展示当前价，仅中性占位 */}
+      <div className="flex items-baseline gap-2 px-1 text-xs text-muted" data-ux1c-price-state="unavailable">
+        <span>价格</span>
+        <span className="font-mono text-foreground" data-ux1c-price-source="unavailable">—</span>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 工作区标的列表：当前标的置首 + 已有自选（GET /api/watchlist）+ 最近访问（useLastStock），
+ * 去重且至少含当前标的；仅在 ON 态（ready）启用查询，默认 OFF 0 额外请求。
+ */
+function useStockAnalysisWorkspaceSymbols(
+  activeSymbol: string,
+  recentSymbol: string | null,
+  enabled: boolean,
+): string[] {
+  const watchQ = useQuery({
+    queryKey: QK.watchlist,
+    queryFn: () => api.watchlistList(),
+    enabled,
+    staleTime: 60_000,
+  })
+  // 「当前标的置首」在进入工作区时锚定一次：列表顺序保持稳定，避免切票时重排导致工作区行索引
+  // 指向瞬时错位（单实例行上下文防串票契约）；后续自选/最近标的只追加去重。
+  const leadSymbolRef = useRef<string>(activeSymbol)
+  if (!leadSymbolRef.current && activeSymbol) leadSymbolRef.current = activeSymbol
+  return useMemo(() => {
+    const out: string[] = []
+    const push = (candidate: unknown) => {
+      if (typeof candidate !== 'string') return
+      const sym = candidate.trim()
+      if (!sym || out.includes(sym)) return
+      out.push(sym)
+    }
+    push(leadSymbolRef.current)
+    push(activeSymbol)
+    push(recentSymbol)
+    const entries = watchQ.data?.symbols
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (typeof entry === 'string') push(entry)
+        else if (entry && typeof (entry as { symbol?: unknown }).symbol === 'string') {
+          push((entry as { symbol: string }).symbol)
+        }
+      }
+    }
+    return out
+  }, [activeSymbol, recentSymbol, watchQ.data])
 }
 
 function StockAnalysisBoardLive({ symbol, resolver }: { symbol: string; resolver: Ux1cBypassResolver | null }) {

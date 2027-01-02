@@ -7,7 +7,7 @@
 import { act } from 'react'
 import type { ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -106,6 +106,7 @@ vi.mock('@/components/trade-marks/TradeMarksPanel', () => ({
 
 import { StockAnalysis } from './StockAnalysis'
 import { ApiError } from '@/lib/api/core'
+import { Ux4CanonicalProvider, useUx4CanonicalContext, type Ux4CanonicalContextValue } from '@/lib/ux4CanonicalContext'
 import { clearFocusSymbol, setFocusSymbol, useQuoteStream } from '@/lib/useQuoteStream'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { shouldPersistQuery } from '@/lib/queryPersist'
@@ -179,19 +180,37 @@ async function settle(times = 10) {
   }
 }
 
-async function renderStockAnalysis(entry: string, withQuoteStream = false) {
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location-search" data-search={location.search} />
+}
+
+async function renderStockAnalysis(entry: string, withQuoteStream = false, extra?: ReactNode) {
   await act(async () => {
     const node: ReactNode = (
       <MemoryRouter initialEntries={[entry]}>
         <QueryClientProvider client={client}>
           <StockAnalysis />
           {withQuoteStream ? <QuoteStreamHarness /> : null}
+          {extra}
         </QueryClientProvider>
       </MemoryRouter>
     )
     root.render(node)
   })
   await settle()
+}
+
+/** PR-UX4-4：点击顶部胶囊「经典图表」，原地单实例切回经典图表（卸载工作区，不改写 URL）。 */
+async function clickClassicChart() {
+  const btn = host.querySelector('[data-testid="ux1c-view-classic"]') as HTMLButtonElement | null
+  expect(btn).not.toBeNull()
+  await act(async () => { btn!.click() })
+  await settle(4)
+}
+
+function searchOfHost(): string {
+  return host.querySelector('[data-testid="location-search"]')?.getAttribute('data-search') ?? ''
 }
 
 beforeEach(() => {
@@ -222,6 +241,158 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+describe('(0) PR-UX4-4 顶层入口门：?ux_preview=1 单实例进入 Ux1cChartWorkspace', () => {
+  it('首条：仅 /stock-analysis?ux_preview=1 单实例进入工作区（经典不并存）；切周期/切票同步 URL；胶囊原地切回经典且参数不丢', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/watchlist')) return { symbols: [{ symbol: '000001.SZ', name: '平安银行' }] }
+      return respondDefault(path)
+    }
+    await renderStockAnalysis('/stock-analysis?ux_preview=1', false, <LocationProbe />)
+
+    // 单实例互斥：仅 Ux1cChartWorkspace，经典图 0 挂载
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
+    expect(host.querySelector('[data-ux1c-bypass]')).toBeNull()
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')?.getAttribute('data-ux1c-adapter-view'))
+      .toBe('workspace')
+    // 单实例：仅 1 次工作区日 K 请求，绝不叠加经典 QK.kline 250 日请求
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily')).filter(path => !path.includes('/latest')))
+      .toHaveLength(1)
+    expect(net.calls.filter(path => path.includes('days=250'))).toEqual([])
+    // 入口种子参数保留 + symbol 收敛写入 URL
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe(SYMBOL)
+
+    // 工作区内切周期（周 K）→ URL chart_interval=week + rollup 请求，既有收敛参数不丢
+    const weekBtn = host.querySelector('[data-testid="ux1c-interval-btn"][data-interval="week"]') as HTMLButtonElement
+    expect(weekBtn).not.toBeNull()
+    await act(async () => { weekBtn.click() })
+    await settle(4)
+    expect(new URLSearchParams(searchOfHost()).get('chart_interval')).toBe('week')
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe(SYMBOL)
+    expect(net.calls.some(path => path.includes('/rollup'))).toBe(true)
+
+    // 工作区内切票（自选第二只）→ URL symbol 同步 + 工作区仍单实例
+    const rows = host.querySelectorAll('[data-testid="ux1c-symbol-row"]')
+    expect(rows.length).toBeGreaterThanOrEqual(2)
+    await act(async () => { (rows[1] as HTMLButtonElement).click() })
+    await settle(6)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+
+    // 胶囊「经典图表」：原地单实例切回（工作区卸载、经典挂载），URL 收敛参数完整保留
+    await clickClassicChart()
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).not.toBeNull()
+    expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+    expect(new URLSearchParams(searchOfHost()).get('chart_interval')).toBe('week')
+
+    // 再点「专业图表工作区」秒切回（仍单实例）
+    const wsBtn = host.querySelector('[data-testid="ux1c-view-workspace"]') as HTMLButtonElement
+    expect(wsBtn).not.toBeNull()
+    await act(async () => { wsBtn.click() })
+    await settle(4)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
+  })
+
+  it('叠加 &chart_workspace=0 或 local 显式 0：?ux_preview=1 仍严格回退经典图表、0 工作区挂载', async () => {
+    await renderStockAnalysis('/stock-analysis?ux_preview=1&chart_workspace=0', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-ux1c-bypass]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).not.toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))[0]).toContain('days=250')
+    expect(net.calls.some(path => path.includes('/rollup'))).toBe(false)
+
+    // 换一轮：local 显式 '0' 严格压过 master 预览种子
+    await act(async () => root.unmount())
+    client.clear()
+    host.remove()
+    window.sessionStorage.clear()
+    expect(trySetRawStorageItem('tf-ui-v9-chart-workspace', '0')).toBe(true)
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+    net.calls.length = 0
+    await renderStockAnalysis('/stock-analysis?ux_preview=1', false, <LocationProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).not.toBeNull()
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))[0]).toContain('days=250')
+  })
+
+  it('完全默认无参数无存储：严格 OFF 物理四零（0 工作区 DOM、0 存储写入、0 额外 fetch）', async () => {
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem')
+    await renderStockAnalysis('/stock-analysis')
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(0)
+    expect(host.querySelector('[data-testid="ux1c-page-workspace-adapter"]')).toBeNull()
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).not.toBeNull()
+    // 0 存储写入 & 0 chart 开关键读取（chartV9EntriesOffContract 同口径）
+    expect(setSpy).not.toHaveBeenCalled()
+    expect(getSpy.mock.calls.filter(args => String(args[0]).startsWith('tf-ui-v9-chart-workspace'))).toEqual([])
+    expect(window.sessionStorage.length).toBe(0)
+    // 0 额外 fetch：仅既有 3 类请求（日K 250 / levels / 研报），无 watchlist / monitor-rules / rollup
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))[0]).toContain('days=250')
+    expect(net.calls.filter(path => path.startsWith('/api/watchlist'))).toEqual([])
+    expect(net.calls.filter(path => path.startsWith('/api/monitor-rules'))).toEqual([])
+    expect(net.calls.some(path => path.includes('/rollup'))).toBe(false)
+  })
+
+  it('canonical context 同事务单帧同步：wrap Ux4CanonicalProvider，初始化/切票后 route/symbol/asOf/adjustment/strictPit/dataStatus 全部一致', async () => {
+    const seen: Ux4CanonicalContextValue[] = []
+    function CanonicalProbe() {
+      const ctx = useUx4CanonicalContext()
+      seen.push(ctx)
+      return (
+        <div
+          data-testid="canonical-probe"
+          data-route={ctx.route}
+          data-symbol={ctx.symbol ?? ''}
+          data-asof={ctx.asOf ?? ''}
+          data-adjustment={ctx.adjustment}
+          data-share-asof-mode={ctx.shareAsofMode}
+          data-strict-pit={String(ctx.strictPit)}
+          data-data-status={ctx.dataStatus}
+        />
+      )
+    }
+    net.handler = (path) => {
+      if (path.startsWith('/api/watchlist')) return { symbols: [{ symbol: '000001.SZ', name: '平安银行' }] }
+      return respondDefault(path)
+    }
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/stock-analysis?ux_preview=1']}>
+          <QueryClientProvider client={client}>
+            <Ux4CanonicalProvider>
+              <StockAnalysis />
+              <CanonicalProbe />
+            </Ux4CanonicalProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      )
+    })
+    await settle()
+    const probe = () => host.querySelector('[data-testid="canonical-probe"]')
+    expect(probe()?.getAttribute('data-route')).toBe('/stock-analysis')
+    expect(probe()?.getAttribute('data-symbol')).toBe(SYMBOL)
+    expect(probe()?.getAttribute('data-share-asof-mode')).toBe('display_compat')
+    expect(probe()?.getAttribute('data-strict-pit')).toBe('false')
+    expect(probe()?.getAttribute('data-adjustment')).toBe('none')
+    expect(['fresh', 'reconnecting']).toContain(probe()?.getAttribute('data-data-status'))
+
+    // 工作区内切票：canonical 单事务同步到新 symbol（当前帧即读到）
+    const rows = host.querySelectorAll('[data-testid="ux1c-symbol-row"]')
+    await act(async () => { (rows[1] as HTMLButtonElement).click() })
+    await settle(6)
+    expect(probe()?.getAttribute('data-symbol')).toBe('000001.SZ')
+    expect(seen.at(-1)?.symbol).toBe('000001.SZ')
+  })
+})
+
 describe('(a) 默认 OFF 物理四零零回归：StockAnalysis.tsx', () => {
   it('无开关参数：保持既有 QK.kline(symbol,"","") 查询键与原渲染，0 额外请求、0 chart 开关存储读写', async () => {
     const getSpy = vi.spyOn(Storage.prototype, 'getItem')
@@ -250,15 +421,18 @@ describe('(a) 默认 OFF 物理四零零回归：StockAnalysis.tsx', () => {
     expect(host.querySelector('[data-ux1c-chart-state]')).toBeNull()
   })
 
-  it('?ux_preview=1 与 tf-ux-1b-theme 绝不隐式开启（仍走旧 QK.kline 6 维键）', async () => {
+  it('PR-UX4-4：?ux_preview=1 经单一预览 Store 派生 UX-1C ON → 单实例 Ux1cChartWorkspace（不再走旧 QK.kline 6 维键）', async () => {
     expect(trySetRawStorageItem('tf-ux-1b-theme', '1')).toBe(true)
     await renderStockAnalysis('/stock-analysis?ux_preview=1')
 
+    // UX4 统一 Store 优先级：无显式子开关 OFF 时 ?ux_preview=1 派生 UX-1C = ON
     const klineKeys = client.getQueryCache().getAll()
       .map(query => query.queryKey)
       .filter(key => key[0] === 'kline')
-    expect(klineKeys).toEqual([['kline', SYMBOL, '', '', '', '']])
-    expect(net.calls.filter(path => path.startsWith('/api/kline/daily') && path.includes('as_of='))).toEqual([])
+    expect(klineKeys).toHaveLength(1)
+    expect(klineKeys[0]).not.toEqual(['kline', SYMBOL, '', '', '', ''])
+    expect(host.querySelector('[data-testid="ux1c-chart-workspace"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
     expect(host.querySelector('[data-ux1c-bypass]')).toBeNull()
   })
 
@@ -372,6 +546,7 @@ describe('(d) ON 态历史 display_compat 与 strict_pit', () => {
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const days = host.querySelector('[data-testid="mock-analysis-k"]')?.getAttribute('data-days')
     expect(days).toBe('2026-05-29,2026-06-01')
     expect(days).not.toContain('2026-06-02')
@@ -557,6 +732,7 @@ describe('(f) ON 态子组件真实收敛接入：分钟子图 / 个股详情弹
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const sub = host.querySelector('[data-testid="mock-intraday-sub"]')
     expect(sub).not.toBeNull()
     expect(sub?.getAttribute('data-ux1c-context')).toBe('ready')
@@ -638,6 +814,7 @@ describe('(g) R2 P2-1：ON 态历史视图停用当前关键价位查询，价�
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&as_of=2026-06-01&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
 
     expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toEqual([])
     expect(host.querySelector('[data-testid="mock-analysis-k"]')?.getAttribute('data-days'))
@@ -688,6 +865,7 @@ describe('(g) R2 P2-1：ON 态历史视图停用当前关键价位查询，价�
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     expect(net.calls.filter(path => path.startsWith('/api/stock-analysis/levels'))).toHaveLength(1)
     expect(host.querySelector('[data-ux1c-price-source="levels"]')?.textContent).toBe('12.34')
     expect(host.querySelector('[data-ux1c-price-label="current"]')?.textContent).toBe('当前价')
@@ -695,7 +873,7 @@ describe('(g) R2 P2-1：ON 态历史视图停用当前关键价位查询，价�
 })
 
 describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降级重发）', () => {
-  it('StockAnalysis ON 日 K 422：仅 1 次收敛请求、0 days=250 旧接口降级、role=alert 原样中文 detail', async () => {
+  it('StockAnalysis ON 日 K 422：每视图单实例 1 次收敛请求、0 days=250 旧接口降级、role=alert 原样中文 detail', async () => {
     const BACKEND_DETAIL = '后端 422 明细：日K请求口径与快照不匹配（哨兵-422-stock）'
     net.handler = (path) => {
       if (path.startsWith('/api/kline/daily')) throw new ApiError(BACKEND_DETAIL, 422)
@@ -704,6 +882,9 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    // 工作区视图（默认）：单实例 1 次收敛请求（422 不重试）
+    expect(net.calls.filter(path => path.startsWith('/api/kline/daily'))).toHaveLength(1)
+    await clickClassicChart()
 
     const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
     expect(alert).not.toBeNull()
@@ -711,8 +892,9 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     expect(alert!.getAttribute('data-ux1c-error-status')).toBe('422')
     expect(alert!.textContent).toBe(BACKEND_DETAIL)
     const dailyCalls = net.calls.filter(path => path.startsWith('/api/kline/daily'))
-    expect(dailyCalls).toHaveLength(1)
-    expect(dailyCalls[0]).not.toContain('days=250')
+    // 经典视图切回后再发 1 次收敛请求（共 2 次 = 工作区 1 + 经典 1；绝不 422 降级重发 / 双渲染叠加）
+    expect(dailyCalls).toHaveLength(2)
+    expect(dailyCalls.every(call => !call.includes('days=250'))).toBe(true)
     expect(net.calls.filter(path => path.startsWith('/api/kline/daily') && path.includes('days=250'))).toEqual([])
     expect(host.querySelector('[data-testid="mock-analysis-k"]')).toBeNull()
   })
@@ -725,6 +907,7 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
     expect(alert).not.toBeNull()
     expect(alert!.textContent).toBe('日 K 数据加载失败')
@@ -739,6 +922,7 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
     expect(alert).not.toBeNull()
     expect(alert!.textContent).toBe('日 K 数据加载失败')
@@ -754,6 +938,7 @@ describe('(h) R2 P3-2：ON 态 HTTP 422 原样展示后端中文 detail（不降
     await renderStockAnalysis(
       '/stock-analysis?chart_workspace=1&interval=day&share_asof_mode=display_compat&adjustment=none',
     )
+    await clickClassicChart()
     const alert = host.querySelector('[data-ux1c-kline-error="stock-analysis-daily"]')
     expect(alert).not.toBeNull()
     expect(alert!.getAttribute('data-ux1c-error-status')).toBe('500')

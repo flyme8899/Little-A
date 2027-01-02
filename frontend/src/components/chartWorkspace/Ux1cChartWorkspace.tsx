@@ -46,6 +46,7 @@ import { ux1cDailyQueryOptions, ux1cMinuteQueryOptions, ux1cRollupQueryOptions }
 import { LaCrosshairBar, type Ux1cCrosshairBarDatum } from './LaCrosshairBar'
 import { Ux1cCandleChart, type Ux1cCandleDatum, type Ux1cEventMarkerDatum, type Ux1cOverlayLineDatum } from './Ux1cCandleChart'
 import { Ux1cFoldPanel } from './Ux1cFoldPanel'
+import type { Ux1cChartThemeOptions } from './ux1cChartThemeOptions'
 
 // ===== 叠加层只读数据源契约（依赖注入；fail-closed 降级由组件内部实现） =====
 
@@ -76,6 +77,34 @@ export interface Ux1cChartWorkspaceProps {
   readonly shortcutSuppressed?: boolean
   /** 叠加层只读数据源（缺省：预警线接真实接口，计划位/事件锚点诚实降级） */
   readonly overlaySources?: Ux1cOverlaySources
+  /**
+   * 页面态受控同步（PR-UX4-4 共用挂载适配器注入；缺省不传 → 既有行为 100% 不变）：
+   * 外部 URL / 页面状态变化时同步选中行 / as_of / 复权口径 / 周期 / share_asof_mode。
+   */
+  readonly activeSymbol?: string | null
+  readonly activeAsOf?: string | null
+  readonly activeAdjustment?: 'none' | 'forward' | null
+  readonly activeShareAsofMode?: 'display_compat' | 'strict_pit' | null
+  readonly activeInterval?: Ux1cWorkspaceInterval | null
+  /** 选股来源快照哈希（收敛参数；缺省 null 保持既有 chart_state_v1 契约） */
+  readonly sourceSnapshotHash?: string | null
+  /** 上下文单帧同步回调（symbol/interval/as_of/adjustment/share_asof_mode/data_status） */
+  readonly onContextChange?: (snapshot: Ux1cWorkspaceContextSnapshot) => void
+  /** theme/options adapter 注入的图表主题（缺省 null → 既有默认外观零回归） */
+  readonly themeOptions?: Ux1cChartThemeOptions | null
+}
+
+/** 工作区当前可观测量快照（供宿主单事务同步 canonical context 与 URL 收敛参数）。 */
+export type Ux1cWorkspaceDataStatus = 'fresh' | 'stale' | 'reconnecting' | 'unavailable' | 'backfill'
+
+export interface Ux1cWorkspaceContextSnapshot {
+  readonly symbol: string
+  readonly interval: Ux1cWorkspaceInterval
+  readonly asOf: string | null
+  readonly shareAsofMode: 'display_compat' | 'strict_pit' | null
+  readonly adjustment: 'none' | 'forward'
+  readonly sourceSnapshotHash: string | null
+  readonly dataStatus: Ux1cWorkspaceDataStatus
 }
 
 interface Ux1cLayerState {
@@ -191,11 +220,25 @@ export function Ux1cChartWorkspace({
   initialShareAsofMode = null,
   shortcutSuppressed = false,
   overlaySources = DEFAULT_OVERLAY_SOURCES,
+  activeSymbol = null,
+  activeAsOf,
+  activeAdjustment = null,
+  activeShareAsofMode,
+  activeInterval = null,
+  sourceSnapshotHash = null,
+  onContextChange,
+  themeOptions = null,
 }: Ux1cChartWorkspaceProps) {
   const [symbolIndex, setSymbolIndex] = useState(Math.min(Math.max(initialSymbolIndex, 0), Math.max(symbols.length - 1, 0)))
-  const [interval, setIntervalState] = useState<Ux1cWorkspaceInterval>('day')
-  const [adjustment, setAdjustment] = useState<'none' | 'forward'>('none')
-  const [asOf, setAsOf] = useState<string | null>(initialAsOf)
+  const [interval, setIntervalState] = useState<Ux1cWorkspaceInterval>(activeInterval ?? 'day')
+  const [adjustment, setAdjustment] = useState<'none' | 'forward'>(activeAdjustment ?? 'none')
+  const [asOf, setAsOf] = useState<string | null>(activeAsOf !== undefined ? activeAsOf : initialAsOf)
+  // PR-UX4-4 页面受控同步：props 变化在渲染期同帧对齐内部状态（避免 effect 迟到一帧导致旧值回写）。
+  const [prevActiveSymbol, setPrevActiveSymbol] = useState<string | null>(activeSymbol ?? null)
+  const [prevSymbolsProp, setPrevSymbolsProp] = useState<readonly string[]>(symbols)
+  const [prevActiveAsOf, setPrevActiveAsOf] = useState<string | null | undefined>(activeAsOf)
+  const [prevActiveAdjustment, setPrevActiveAdjustment] = useState<'none' | 'forward' | null>(activeAdjustment ?? null)
+  const [prevActiveInterval, setPrevActiveInterval] = useState<Ux1cWorkspaceInterval | null>(activeInterval ?? null)
   const [excludeProvisional, setExcludeProvisional] = useState(false)
   const [overlaysVisible, setOverlaysVisible] = useState(true)
   const [crosshairLocked, setCrosshairLocked] = useState(false)
@@ -214,8 +257,37 @@ export function Ux1cChartWorkspace({
 
   const symbol = symbolIndex >= 0 && symbolIndex < symbols.length ? symbols[symbolIndex]! : ''
 
+  // ===== PR-UX4-4 受控 props 渲染期对齐（缺省不传 → 0 行为变化） =====
+  const activeSymbolNorm = activeSymbol ?? null
+  if (activeSymbolNorm !== prevActiveSymbol || symbols !== prevSymbolsProp) {
+    const activeChanged = activeSymbolNorm !== prevActiveSymbol
+    setPrevActiveSymbol(activeSymbolNorm)
+    setPrevSymbolsProp(symbols)
+    // activeSymbol 显式变化优先；否则保持当前 symbol（列表重排时跟随其新行索引）
+    const desired = activeChanged && activeSymbolNorm !== null ? activeSymbolNorm : symbol
+    if (desired) {
+      const idx = symbols.indexOf(desired)
+      if (idx >= 0 && idx !== symbolIndex) {
+        setSymbolIndex(idx)
+        setCrosshairIndex(null)
+      }
+    }
+  }
+  if (activeAsOf !== undefined && activeAsOf !== prevActiveAsOf) {
+    setPrevActiveAsOf(activeAsOf)
+    setAsOf(activeAsOf)
+  }
+  if (activeAdjustment != null && activeAdjustment !== prevActiveAdjustment) {
+    setPrevActiveAdjustment(activeAdjustment)
+    setAdjustment(activeAdjustment)
+  }
+  if ((activeInterval ?? null) !== prevActiveInterval) {
+    setPrevActiveInterval(activeInterval ?? null)
+    setIntervalState(activeInterval ?? 'day')
+  }
+
   // ===== 模块 B：chart_state 唯一解析器（非法 as_of 等一律 fail-closed 显式错态，绝不静默修正） =====
-  const shareAsofMode: 'display_compat' | 'strict_pit' | null = initialShareAsofMode ?? (asOf !== null ? 'display_compat' : null)
+  const shareAsofMode: 'display_compat' | 'strict_pit' | null = activeShareAsofMode ?? initialShareAsofMode ?? (asOf !== null ? 'display_compat' : null)
   const chartStateResult = useMemo(() => parseChartStateV1({
     schema_version: 'chart_state_v1',
     symbol: symbol || '000000',
@@ -225,16 +297,16 @@ export function Ux1cChartWorkspace({
     as_of: asOf,
     share_asof_mode: shareAsofMode,
     adjustment,
-    source_snapshot_hash: null,
+    source_snapshot_hash: sourceSnapshotHash,
     source_page: 'ux1c_chart_workspace',
     latest_bar_time: null,
-  }), [symbol, interval, asOf, adjustment, shareAsofMode])
+  }), [symbol, interval, asOf, adjustment, shareAsofMode, sourceSnapshotHash])
 
   const capability = ux1cIntervalCapability(interval)
   const endpoint = ux1cSupportedEndpoint(interval)
   const pitContext: Partial<KlinePitRequestContext> | null = shareAsofMode !== null
-    ? { as_of: asOf, share_asof_mode: shareAsofMode, adjustment, source_snapshot_hash: null }
-    : { adjustment, source_snapshot_hash: null }
+    ? { as_of: asOf, share_asof_mode: shareAsofMode, adjustment, source_snapshot_hash: sourceSnapshotHash }
+    : { adjustment, source_snapshot_hash: sourceSnapshotHash }
   const minutePermitted = isUx1cMinuteRequestPermitted(adjustment, asOf, shareAsofMode)
   // chart_state 解析失败（如非法 as_of）时不携带 PIT 上下文构造查询键，杜绝渲染期抛错；查询已被 enabled 门禁拦下 0 发 HTTP
   const effectivePitContext = chartStateResult.ok ? pitContext : null
@@ -355,11 +427,17 @@ export function Ux1cChartWorkspace({
   /** P2-3：叠加层可见数据所属唯一行上下文 owner（渲染前校验，杜绝外部替换 symbols 残留）。 */
   const overlayOwnerRef = useRef<{ rowIndex: number; symbol: string; interval: Ux1cWorkspaceInterval; asOf: string | null; shareAsofMode: 'display_compat' | 'strict_pit' | null } | null>({ rowIndex: symbolIndex, symbol, interval, asOf, shareAsofMode })
 
-  const selectSymbolRow = useCallback((nextIndex: number) => {
+  /**
+   * 切票统一入口：`focus=true` 为键盘/点击用户切票（焦点精准归还新行）；
+   * `focus=false` 为页面受控同步（activeSymbol / symbols 对齐），不抢焦点。
+   */
+  const applySymbolRow = useCallback((nextIndex: number, focus: boolean) => {
     if (nextIndex < 0 || nextIndex >= symbols.length) return
     // P3-1：再点已选行仅恢复焦点即返回，不清空叠加层、不重发请求
     if (nextIndex === symbolIndex) {
-      document.querySelector<HTMLElement>(`[data-testid="ux1c-symbol-row"][data-row-index="${nextIndex}"]`)?.focus()
+      if (focus) {
+        document.querySelector<HTMLElement>(`[data-testid="ux1c-symbol-row"][data-row-index="${nextIndex}"]`)?.focus()
+      }
       return
     }
     // 每次切票：先 abort 全部在途叠加层请求（主图请求由 react-query key 切换隔离并携带 abort signal）
@@ -376,8 +454,12 @@ export function Ux1cChartWorkspace({
     setPlanLines([])
     setEventMarkers([])
     setEventAnchorNotice('')
-    pendingFocusRowRef.current = nextIndex
+    if (focus) pendingFocusRowRef.current = nextIndex
   }, [symbols, symbolIndex])
+
+  const selectSymbolRow = useCallback((nextIndex: number) => {
+    applySymbolRow(nextIndex, true)
+  }, [applySymbolRow])
 
   // 切票后同步归还焦点到新选中行按钮（仅切票触发；初始挂载不抢焦点）
   useEffect(() => {
@@ -622,6 +704,32 @@ export function Ux1cChartWorkspace({
     ? shownEventMarkers.filter(marker => ux1cMarkerBarIndex(bars, marker.time, interval) < 0).length
     : 0
 
+  // ===== PR-UX4-4 上下文单帧回调（供宿主单事务同步 canonical context + URL 收敛参数） =====
+  const workspaceDataStatus: Ux1cWorkspaceDataStatus = chartLoadState.kind === 'ready'
+    ? 'fresh'
+    : chartLoadState.kind === 'stale'
+      ? 'stale'
+      : chartLoadState.kind === 'loading'
+        ? 'reconnecting'
+        : 'unavailable'
+  const contextSnapshot = useMemo<Ux1cWorkspaceContextSnapshot>(() => Object.freeze({
+    symbol,
+    interval,
+    asOf,
+    shareAsofMode,
+    adjustment,
+    sourceSnapshotHash: sourceSnapshotHash ?? null,
+    dataStatus: workspaceDataStatus,
+  }), [symbol, interval, asOf, shareAsofMode, adjustment, sourceSnapshotHash, workspaceDataStatus])
+  const lastEmittedContextRef = useRef<string>('')
+  useEffect(() => {
+    if (!enabled) return
+    const key = JSON.stringify(contextSnapshot)
+    if (lastEmittedContextRef.current === key) return
+    lastEmittedContextRef.current = key
+    onContextChange?.(contextSnapshot)
+  }, [enabled, contextSnapshot, onContextChange])
+
   if (!enabled) return null
 
   const unavailableReasonZh = chartLoadState.kind === 'unavailable'
@@ -639,7 +747,12 @@ export function Ux1cChartWorkspace({
   }
 
   return (
-    <div data-testid="ux1c-chart-workspace" className="ux1c-chart-workspace flex flex-col md:flex-row" style={CONTAINER_STYLE}>
+    <div
+      data-testid="ux1c-chart-workspace"
+      data-ux1c-chart-theme={themeOptions === null ? undefined : themeOptions.mode}
+      className="ux1c-chart-workspace flex flex-col md:flex-row"
+      style={CONTAINER_STYLE}
+    >
       {/* 列表：<768px 全宽单列（无 48px 并排栏）；>=768px 左侧列表 */}
       <nav aria-label="标的列表" data-testid="ux1c-symbol-list" className="flex md:flex-col flex-row overflow-x-auto md:overflow-x-hidden md:w-56 md:shrink-0" style={{ minWidth: 0, maxWidth: '100%' }}>
         {symbols.map((sym, i) => (
@@ -719,6 +832,7 @@ export function Ux1cChartWorkspace({
             overlayLines={overlayLineData}
             eventMarkers={visibleEventMarkers}
             crosshairIndex={crosshairIndex}
+            theme={themeOptions}
             onCrosshairChange={(idx) => {
               // Space 锁定期间 pointerdown/move/up 一律不改写十字星（仅 pointercancel 或解锁后生效）
               if (crosshairLocked) return
