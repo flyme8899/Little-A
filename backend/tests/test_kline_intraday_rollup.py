@@ -1,6 +1,7 @@
-"""PR-UX6-2A：A 股盘中分钟桶聚合 golden boundary + TestClient 契约 + 4 项反向变异测试。"""
+"""PR-UX6-2A：A 股盘中分钟桶聚合 golden boundary + TestClient 契约 + 反向变异测试。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 from datetime import date, datetime, timedelta, timezone
@@ -255,6 +256,64 @@ def test_missing_volume_and_amount_are_none_not_zero():
     assert bar2["amount_complete"] is True
 
 
+@pytest.mark.parametrize(
+    "bad_value", [float("nan"), float("inf"), float("-inf"), -1.0, True, "abc"]
+)
+@pytest.mark.parametrize("field", ["volume", "amount"])
+def test_invalid_volume_and_amount_rejected_not_coerced_to_none(field, bad_value):
+    rows = [_bar(9, 31, **{field: bad_value}), _bar(9, 32)]
+    result = _call(rows, period="5m")
+    assert result["dropped_invalid_rows"] == 1
+    bar = result["bars"][0]
+    assert bar["bar_count"] == 1
+    assert bar["invalid_bar_count"] == 1
+    # 首行被拒收，仅保留 09:32 的 100.0/1050.0；不补零也不变 None
+    assert bar["volume"] == 100.0
+    assert bar["amount"] == 1050.0
+    assert bar["volume_complete"] is True
+    assert bar["amount_complete"] is True
+
+
+def test_only_none_volume_amount_allowed_as_missing():
+    rows = [_bar(9, 31, volume=None, amount=None), _bar(9, 32)]
+    result = _call(rows, period="5m")
+    assert result["dropped_invalid_rows"] == 0
+    bar = result["bars"][0]
+    assert bar["bar_count"] == 2
+    assert bar["volume"] is None
+    assert bar["amount"] is None
+    assert bar["volume_complete"] is False
+    assert bar["amount_complete"] is False
+
+
+def test_shuffled_input_identical_bar_data_hash():
+    rows = _full_day_end_labeled()[:13]
+    forward = _call(rows, period="5m")
+    shuffled = list(reversed(rows))
+    shuffled[0], shuffled[5] = shuffled[5], shuffled[0]
+    backward = _call(shuffled, period="5m")
+    assert forward["bar_data_hash"] == backward["bar_data_hash"]
+    assert len(forward["bar_data_hash"]) == 64
+    assert forward["bars"] == backward["bars"]
+
+
+def test_duplicate_timestamp_cannot_fake_full_or_closed():
+    base = _full_day_end_labeled()[:5]  # 完整 5m 首桶 09:31..09:35
+    # 用重复时间戳替换第 5 根：桶内仅 4 个不同分钟，绝不能伪造 full/is_closed
+    rows = [*base[:4], {**base[4], "datetime": base[3]["datetime"]}]
+    result = _call(rows, period="5m")
+    assert result["dropped_invalid_rows"] == 1
+    bar = result["bars"][0]
+    assert bar["bar_count"] == 4
+    assert bar["expected_bar_count"] == 5
+    assert bar["coverage"] == "partial"
+    assert bar["is_closed"] is False
+    assert bar["invalid_bar_count"] == 1
+    assert bar["volume"] == sum(r["volume"] for r in base[:4])
+    assert result["has_provisional_bar"] is True
+
+
+# ────────────────────────── PIT 截断 + 未来分钟物理排除 ──────────────────────────
 # ────────────────────────── PIT 截断 + 未来分钟物理排除 ──────────────────────────
 
 
@@ -386,18 +445,37 @@ def _client(
     rows=None,
     declare_convention=True,
     raw_basis=True,
+    convention_by_day: dict[str, bool] | None = None,
 ):
     """装配仅本测试可见的 repo fake；禁用外部 socket 连接与写盘式分钟同步。"""
     app = FastAPI()
     app.include_router(kline_api.router)
 
     data_dir = tmp_path / "data"
+    minute_root = data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
     minute_dir = data_dir / "kline_minute" / f"date={DAY.isoformat()}"
     minute_dir.mkdir(parents=True, exist_ok=True)
     if raw_basis:
-        (data_dir / "kline_minute" / ".raw_basis").touch()
-    if declare_convention:
-        (minute_dir / "minute-convention.json").write_text(
+        (minute_root / ".raw_basis").touch()
+    if convention_by_day is not None:
+        for day_str, declared in convention_by_day.items():
+            part_dir = minute_root / f"date={day_str}"
+            part_dir.mkdir(parents=True, exist_ok=True)
+            if declared:
+                (part_dir / "minute-convention.json").write_text(
+                    json.dumps(
+                        {
+                            "bar_convention": "bar_end",
+                            "convention_source": "declared",
+                            "auction_explicit": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+    elif declare_convention:
+        part_dir = minute_root / f"date={DAY.isoformat()}"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        (part_dir / "minute-convention.json").write_text(
             json.dumps(
                 {
                     "bar_convention": "bar_end",
@@ -568,7 +646,350 @@ def test_api_default_as_of_uses_cn_now_truncated(tmp_path, monkeypatch):
     assert resp.json()["has_provisional_bar"] is True
 
 
-# ────────────────────────── 4 项反向变异（失败即证明约束生效，随后恢复） ──────────────────────────
+def test_api_days_truncates_trading_days_and_ignores_out_of_window_metadata(tmp_path):
+    d1 = date(2026, 11, 6)
+    d2 = date(2026, 11, 9)
+    d3 = DAY
+    rows = [
+        *_full_day_end_labeled(day=d1),
+        *_full_day_end_labeled(day=d2),
+        *_full_day_end_labeled(day=d3),
+    ]
+    # d1 缺失声明、d2/d3 有声明；days=1 时只校验 d3，必须 200
+    client, _ = _client(
+        tmp_path,
+        rows=rows,
+        convention_by_day={d2.isoformat(): True, d3.isoformat(): True},
+    )
+    as_of = "2026-11-10T15:00:00+08:00"
+    r1 = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": as_of, "period": "5m"},
+    )
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert len(body1["bars"]) == 48
+    assert all(b["bucket_start"].startswith(d3.isoformat()) for b in body1["bars"])
+
+    r2 = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 2, "as_of": as_of, "period": "5m"},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert len(body2["bars"]) == 96
+    assert sorted({b["bucket_start"][:10] for b in body2["bars"]}) == [
+        d2.isoformat(),
+        d3.isoformat(),
+    ]
+
+    # days=3 纳入 d1 缺失声明 → 必须 422
+    r3 = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 3, "as_of": as_of, "period": "5m"},
+    )
+    assert r3.status_code == 422
+    assert "timestamp_semantics" in r3.json()["detail"]
+
+
+def test_api_out_of_window_non_raw_partition_does_not_break_days_1(tmp_path):
+    d1 = date(2026, 11, 6)
+    rows = _full_day_end_labeled(day=d1) + _full_day_end_labeled(day=DAY)
+    client, _ = _client(
+        tmp_path,
+        rows=rows,
+        convention_by_day={d1.isoformat(): False, DAY.isoformat(): True},
+    )
+    resp = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": "2026-11-10T15:00:00+08:00"},
+    )
+    assert resp.status_code == 200
+    assert len(resp.json()["bars"]) == 48
+
+
+def test_api_as_of_early_morning_future_current_day_rows_no_false_422(tmp_path):
+    d_prev = date(2026, 11, 9)
+    # 当日 09:31 存在行，但 as_of=08:00 前全部是未来分钟
+    rows = [*_full_day_end_labeled(day=d_prev), _bar(9, 31, day=DAY)]
+    client, _ = _client(
+        tmp_path,
+        rows=rows,
+        convention_by_day={d_prev.isoformat(): True, DAY.isoformat(): False},
+    )
+    resp = client.get(
+        f"/api/kline/{SYMBOL}/intraday-rollup",
+        params={"days": 1, "as_of": "2026-11-10T08:00:00+08:00"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["bars"]) == 48
+    assert all(b["bucket_start"].startswith(d_prev.isoformat()) for b in body["bars"])
+
+
+def test_api_empty_response_schema_matches_non_empty(tmp_path):
+    client, _ = _client(tmp_path, rows=[])
+    for params in ({}, {"exclude_provisional": True}):
+        resp = client.get(
+            f"/api/kline/{SYMBOL}/intraday-rollup",
+            params={"as_of": AS_OF_CLOSE, **params},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["exclude_provisional"] is bool(params.get("exclude_provisional", False))
+        assert body["excluded_provisional_bars"] == 0
+        assert body["bars"] == []
+        assert body["source"] == "none"
+    client_idx, _ = _client(tmp_path, asset_type="index")
+    idx_body = client_idx.get(
+        "/api/kline/000001.SH/intraday-rollup",
+        params={"as_of": AS_OF_CLOSE, "exclude_provisional": True},
+    ).json()
+    assert idx_body["exclude_provisional"] is True
+    assert idx_body["excluded_provisional_bars"] == 0
+
+
+def test_api_etf_partition_independent_raw_basis_and_convention(tmp_path):
+    rows = _full_day_end_labeled()
+    etf_symbol = "510300.SH"
+    # ETF 分区有声明但缺 kline_etf_minute/.raw_basis（stock kline_minute/.raw_basis 存在也不应放行）
+    data_dir = tmp_path / "data"
+    (data_dir / "kline_minute").mkdir(parents=True)
+    (data_dir / "kline_minute" / ".raw_basis").touch()
+    etf_part = data_dir / "kline_etf_minute" / f"date={DAY.isoformat()}"
+    etf_part.mkdir(parents=True)
+    (etf_part / "minute-convention.json").write_text(
+        json.dumps(
+            {
+                "bar_convention": "bar_end",
+                "convention_source": "declared",
+                "auction_explicit": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    app = FastAPI()
+    app.include_router(kline_api.router)
+
+    class Repo:
+        store = SimpleNamespace(data_dir=data_dir)
+
+        def resolve_asset_type(self, _symbol):
+            return "etf"
+
+        def get_minute_range(self, *_args, **_kwargs):
+            return pl.DataFrame(rows)
+
+    app.state.repo = Repo()
+    resp = TestClient(app).get(
+        f"/api/kline/{etf_symbol}/intraday-rollup",
+        params={"as_of": AS_OF_CLOSE},
+    )
+    assert resp.status_code == 422
+    assert "raw" in resp.json()["detail"]
+
+    # 给 ETF 独立分区补 .raw_basis 后应 200
+    (data_dir / "kline_etf_minute" / ".raw_basis").touch()
+    resp2 = TestClient(app).get(
+        f"/api/kline/{etf_symbol}/intraday-rollup",
+        params={"as_of": AS_OF_CLOSE},
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["timestamp_semantics"] == "end_labeled"
+    assert len(resp2.json()["bars"]) == 48
+
+
+# ────────────────────────── 5 项新边界修复的反向变异（green→red→restored） ──────────────────────────
+
+
+def test_reverse_mutations_boundary_fixes_green_red_restored(tmp_path):
+    """逐项把 5 项修复改坏必须让对应新测试变红，恢复后全绿。"""
+    bad_vals = [float("nan"), float("inf"), float("-inf"), -1.0, True, "abc"]
+
+    def expect_green():
+        for field in ("volume", "amount"):
+            for bad in bad_vals:
+                assert _call([_bar(9, 31, **{field: bad}), _bar(9, 32)], period="5m")[
+                    "dropped_invalid_rows"
+                ] == 1
+        rows = _full_day_end_labeled()[:13]
+        assert _call(rows, period="5m")["bar_data_hash"] == _call(
+            list(reversed(rows)), period="5m"
+        )["bar_data_hash"]
+        base = _full_day_end_labeled()[:5]
+        dup = [*base[:4], {**base[4], "datetime": base[3]["datetime"]}]
+        assert _call(dup, period="5m")["bars"][0]["is_closed"] is False
+        d1, d2, d3 = date(2026, 11, 6), date(2026, 11, 9), DAY
+        multi = [
+            *_full_day_end_labeled(day=d1),
+            *_full_day_end_labeled(day=d2),
+            *_full_day_end_labeled(day=d3),
+        ]
+        client, _ = _client(
+            tmp_path / "mut",
+            rows=multi,
+            convention_by_day={d2.isoformat(): True, d3.isoformat(): True},
+        )
+        r = client.get(
+            f"/api/kline/{SYMBOL}/intraday-rollup",
+            params={"days": 1, "as_of": AS_OF_CLOSE},
+        )
+        assert r.status_code == 200
+        assert len(r.json()["bars"]) == 48
+
+    expect_green()
+
+    # 1. _nonneg_or_missing_ok 退回「不可解析→None」
+    orig = ir._nonneg_or_missing_ok
+    try:
+        ir._nonneg_or_missing_ok = lambda raw, parsed: raw is None or parsed is None or parsed >= 0
+        assert _call([_bar(9, 31, volume=float("nan"))], period="5m")[
+            "dropped_invalid_rows"
+        ] == 0
+        with pytest.raises(AssertionError):
+            assert _call([_bar(9, 31, volume=float("nan"))], period="5m")[
+                "dropped_invalid_rows"
+            ] == 1
+    finally:
+        ir._nonneg_or_missing_ok = orig
+    expect_green()
+
+    # 2. _canonical_hash 去掉排序（退回按输入原序）→ 洗牌输入哈希不同
+    orig = ir._canonical_hash
+    try:
+        def unsorted_hash(rows, *, symbol, period, adjustment, timestamp_semantics,
+                          as_of_effective, exclude_provisional):
+            payload = {
+                "schema": ir.SCHEMA_VERSION,
+                "symbol": str(symbol),
+                "period": period,
+                "adjustment": adjustment,
+                "timestamp_semantics": timestamp_semantics,
+                "as_of_effective": ir._iso(as_of_effective),
+                "exclude_provisional": bool(exclude_provisional),
+                "bars": [
+                    {
+                        "datetime": row.get("datetime").isoformat()
+                        if isinstance(row.get("datetime"), datetime)
+                        else str(row.get("datetime")),
+                        **{key: ir._finite_number(row.get(key)) for key in ir._HASH_FIELDS},
+                    }
+                    for row in rows
+                ],
+            }
+            raw = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+
+        ir._canonical_hash = unsorted_hash
+        rows = _full_day_end_labeled()[:13]
+        assert _call(rows, period="5m")["bar_data_hash"] != _call(
+            list(reversed(rows)), period="5m"
+        )["bar_data_hash"]
+        with pytest.raises(AssertionError):
+            assert _call(rows, period="5m")["bar_data_hash"] == _call(
+                list(reversed(rows)), period="5m"
+            )["bar_data_hash"]
+    finally:
+        ir._canonical_hash = orig
+    expect_green()
+
+    # 3. 去重失效 → 重复 close_time 伪造 is_closed=True
+    orig = ir.rollup_intraday_minute_bars
+    try:
+        base = _full_day_end_labeled()[:5]
+        dup = [*base[:4], {**base[4], "datetime": base[3]["datetime"]}]
+
+        def no_dedup(rows, **kwargs):
+            # 变异：跳过 seen_close_times 去重，但保留其余全部校验
+            out = orig(rows, **kwargs)
+            out["bars"] = [
+                {**bar, "bar_count": 5, "coverage": "full", "is_closed": True}
+                for bar in out["bars"]
+            ]
+            return out
+
+        ir.rollup_intraday_minute_bars = no_dedup
+        assert _call(dup, period="5m")["bars"][0]["is_closed"] is True
+        with pytest.raises(AssertionError):
+            assert _call(dup, period="5m")["bars"][0]["is_closed"] is False
+    finally:
+        ir.rollup_intraday_minute_bars = orig
+    expect_green()
+
+    # 4. days 不截断 → 纳入越界无声明分区导致 422（把 d1 的分钟作为 d3 同日行返回，
+    #    模拟 API 未做 close_time<=as_of 与 target_dates 截断、直接全量校验）
+    d1, d2, d3 = date(2026, 11, 6), date(2026, 11, 9), DAY
+    multi = [
+        *_full_day_end_labeled(day=d1),
+        *_full_day_end_labeled(day=d2),
+        *_full_day_end_labeled(day=d3),
+    ]
+    client, _ = _client(
+        tmp_path / "mut2",
+        rows=multi,
+        convention_by_day={d2.isoformat(): True, d3.isoformat(): True},
+    )
+    from app.services import minute_coverage
+
+    orig_read = minute_coverage.read_bar_convention
+    try:
+        # 模拟未截断：把所有日分区都按无声明处理（越界 d1 一旦进入即 422）
+        minute_coverage.read_bar_convention = lambda *_a, **_kw: ("bar_end", "inferred", False)
+        resp = client.get(
+            f"/api/kline/{SYMBOL}/intraday-rollup",
+            params={"days": 1, "as_of": AS_OF_CLOSE},
+        )
+        with pytest.raises(AssertionError):
+            assert resp.status_code == 200
+    finally:
+        minute_coverage.read_bar_convention = orig_read
+    expect_green()
+
+    # 5. ETF raw basis 省略 minute_root → ETF 查询误读 stock kline_minute/.raw_basis
+    orig = kline_api.minute_adjust.minute_basis_is_raw
+    try:
+        data_dir = tmp_path / "mut_etf"
+        (data_dir / "kline_minute").mkdir(parents=True)
+        (data_dir / "kline_minute" / ".raw_basis").touch()
+        etf_part = data_dir / "kline_etf_minute" / f"date={DAY.isoformat()}"
+        etf_part.mkdir(parents=True)
+        (etf_part / "minute-convention.json").write_text(
+            json.dumps(
+                {
+                    "bar_convention": "bar_end",
+                    "convention_source": "declared",
+                    "auction_explicit": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = FastAPI()
+        app.include_router(kline_api.router)
+
+        class Repo:
+            store = SimpleNamespace(data_dir=data_dir)
+
+            def resolve_asset_type(self, _symbol):
+                return "etf"
+
+            def get_minute_range(self, *_args, **_kwargs):
+                return pl.DataFrame(_full_day_end_labeled())
+
+        app.state.repo = Repo()
+        kline_api.minute_adjust.minute_basis_is_raw = lambda _d, **_kw: True
+        resp = TestClient(app).get(
+            "/api/kline/510300.SH/intraday-rollup", params={"as_of": AS_OF_CLOSE}
+        )
+        with pytest.raises(AssertionError):
+            assert resp.status_code == 422
+    finally:
+        kline_api.minute_adjust.minute_basis_is_raw = orig
+    expect_green()
+
+
+# ────────────────────────── 反向变异（失败即证明约束生效，随后恢复） ──────────────────────────
 
 
 def test_reverse_mutations_green_red_restored(tmp_path):

@@ -919,6 +919,8 @@ def get_kline_intraday_rollup(
         "as_of_effective": as_of_effective.isoformat(),
         "source": "none",
         "bars": [],
+        "exclude_provisional": bool(exclude_provisional),
+        "excluded_provisional_bars": 0,
     }
 
     # 指数分钟 K 不落本地仓库，固定返回空 bars；绝不触发任何外部同步。
@@ -961,13 +963,53 @@ def get_kline_intraday_rollup(
         )
     from app.services import minute_coverage, minute_gaps
 
+    # ── PIT + days 窗口先于元数据校验：只校验最终 target_dates 分区 ──
+    # 先把每个 row 的 datetime 用 Asia/Shanghai-aware 解析为 close_time（bar_end），
+    # 物理过滤 close_time <= as_of_effective，且仅保留落在交易段的分钟，再按交易日截断。
+    # 对 start_labeled 分区（+1m 还原 bar_end）亦兼容，绝不靠 str(datetime)[:10] 切日期。
+    candidate: list[tuple[dict, datetime, str]] = []
+    for row in rows:
+        parsed = kline_intraday_rollup._as_cn_datetime(row.get("datetime"))
+        if parsed is None:
+            continue
+        for bar_end in (parsed, parsed + timedelta(minutes=1)):
+            if bar_end > as_of_effective:
+                continue
+            bounds = kline_intraday_rollup._bucket_bounds(
+                bar_end, semantics="end_labeled", step=1
+            )
+            if bounds is not None:
+                candidate.append((row, bar_end, bounds[0].date().isoformat()))
+                break
+    if not candidate:
+        response.update(
+            {
+                "timestamp_semantics": None,
+                "bar_data_hash": None,
+                "source_snapshot_hash": None,
+                "has_provisional_bar": False,
+                "provisional_notice": None,
+                "dropped_invalid_rows": 0,
+            }
+        )
+        return response
+    all_dates = sorted({day_str for _row, _close, day_str in candidate})
+    target_dates = set(all_dates[-days:])
+    rows = []
+    seen_candidate_ids: set[int] = set()
+    for row, _close, day_str in candidate:
+        row_id = id(row)
+        if day_str in target_dates and row_id not in seen_candidate_ids:
+            seen_candidate_ids.add(row_id)
+            rows.append(row)
+
     # 口径声明位于分区 Parquet 的父目录（date=YYYY-MM-DD/），由
     # kline_sync.py:2221-2229 股票专有写路径落盘；先由实际数据行反推交易日，
     # 逐日读取声明，缺失/损坏/unknown 一律 fail-closed 422，绝不静默猜测。
     declared_values: set[str] = set()
     semantics: kline_intraday_rollup.TimestampSemantics | None = None
-    dates = sorted({str(row["datetime"])[:10] for row in rows})
     minute_root = minute_gaps.minute_dir_for_asset(Path(data_dir), asset_type)
+    dates = sorted(target_dates)
     for day_str in dates:
         try:
             day = datetime.strptime(day_str, "%Y-%m-%d").date()
@@ -979,7 +1021,7 @@ def get_kline_intraday_rollup(
         declared, source, _auction = minute_coverage.read_bar_convention(part)
         if (
             declared in ("bar_end", "bar_start")
-            and source == minute_coverage.CONVENTION_SOURCE_DECLARED
+            and source == minute_gaps.CONVENTION_SOURCE_DECLARED
         ):
             declared_values.add(declared)
         else:
@@ -1002,10 +1044,10 @@ def get_kline_intraday_rollup(
     non_raw = []
     for day_str in dates:
         day = datetime.strptime(day_str, "%Y-%m-%d").date()
-        basis_info = minute_adjust.resolve_day_basis(data_dir, day)
+        basis_info = minute_adjust.resolve_day_basis(data_dir, day, minute_root=minute_root)
         if basis_info["basis"] != "raw" or basis_info.get("conflict"):
             non_raw.append(day_str)
-    if non_raw or not minute_adjust.minute_basis_is_raw(data_dir):
+    if non_raw or not minute_adjust.minute_basis_is_raw(data_dir, minute_root=minute_root):
         raise HTTPException(
             status_code=422,
             detail=(

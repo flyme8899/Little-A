@@ -241,11 +241,10 @@ def _iso(dt: datetime) -> str:
 
 
 def _nonneg_or_missing_ok(raw_value: Any, parsed: float | None) -> bool:
-    """volume/amount 允许缺失(None)或不可解析→None，但 NaN/Inf/负数行必须拒收。"""
+    """volume/amount 只允许缺失(None)或严格有限非负；NaN/Inf/bool/负数/字符串一律拒收。"""
     if raw_value is None:
         return True
-    number = _finite_number(raw_value)
-    return number is None or number >= 0
+    return _finite_nonneg(raw_value) is not None
 
 
 def _canonical_hash(
@@ -260,7 +259,20 @@ def _canonical_hash(
 ) -> str:
     """规范化 SHA-256：仅覆盖 PIT 过滤后的输入行 + 请求参数，确定性 allow_nan=False。"""
     canonical_rows: list[dict[str, Any]] = []
-    for row in rows:
+    # 稳定排序消除输入行顺序敏感性：同 close_time 的行按 bucket_start 决胜。
+    def _row_sort_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
+        dt = _row_close_time(row, timestamp_semantics)
+        if dt is None:
+            return ("", "", str(row.get("datetime")))
+        close_time = dt + timedelta(minutes=1) if timestamp_semantics == "start_labeled" else dt
+        bounds = _bucket_bounds(close_time, semantics="end_labeled", step=PERIOD_MINUTES[period])
+        return (
+            close_time.isoformat(),
+            bounds[0].isoformat() if bounds is not None else "",
+            str(row.get("datetime")),
+        )
+
+    for row in sorted(rows, key=_row_sort_key):
         canonical_rows.append(
             {
                 "datetime": row.get("datetime").isoformat()
@@ -311,6 +323,7 @@ def rollup_intraday_minute_bars(
     dropped_invalid_rows = 0
     groups: dict[tuple[date, int], list[dict[str, Any]]] = {}
     invalid_by_bucket: dict[tuple[date, int], int] = {}
+    seen_close_times: set[datetime] = set()
 
     for row in rows or ():
         if not isinstance(row, Mapping):
@@ -333,6 +346,12 @@ def rollup_intraday_minute_bars(
             # 盘前 / 午休 / 盘后时间戳直接丢弃，不混入交易段
             continue
         bucket_start, bucket_end = bounds
+        key = (bucket_start.date(), bucket_start.hour * 60 + bucket_start.minute)
+        if close_time in seen_close_times:
+            # 同一分钟内重复 1m bar 绝不重复计入 OHLCV / 覆盖度，fail-closed 丢弃并计数。
+            invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
+            dropped_invalid_rows += 1
+            continue
         open_value = finite_positive(row.get("open"))
         high_value = finite_positive(row.get("high"))
         low_value = finite_positive(row.get("low"))
@@ -344,28 +363,21 @@ def rollup_intraday_minute_bars(
             or close_value is None
             or not _ohlc_geometry_ok(open_value, high_value, low_value, close_value)
         ):
-            key = (bucket_start.date(), bucket_start.hour * 60 + bucket_start.minute)
             invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
             dropped_invalid_rows += 1
             continue
         volume = _finite_nonneg(row.get("volume"))
         amount = _finite_nonneg(row.get("amount"))
-        if volume is None and row.get("volume") is not None and not _nonneg_or_missing_ok(
-            row.get("volume"), volume
-        ):
-            key = (bucket_start.date(), bucket_start.hour * 60 + bucket_start.minute)
+        if not _nonneg_or_missing_ok(row.get("volume"), volume):
             invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
             dropped_invalid_rows += 1
             continue
-        if amount is None and row.get("amount") is not None and not _nonneg_or_missing_ok(
-            row.get("amount"), amount
-        ):
-            key = (bucket_start.date(), bucket_start.hour * 60 + bucket_start.minute)
+        if not _nonneg_or_missing_ok(row.get("amount"), amount):
             invalid_by_bucket[key] = invalid_by_bucket.get(key, 0) + 1
             dropped_invalid_rows += 1
             continue
+        seen_close_times.add(close_time)
         pit_rows.append(row)
-        key = (bucket_start.date(), bucket_start.hour * 60 + bucket_start.minute)
         groups.setdefault(key, []).append(
             {
                 "bucket_start": bucket_start,
