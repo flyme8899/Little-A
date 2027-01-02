@@ -138,6 +138,8 @@ const ALLOWED_PROPERTIES = new Set([
   'transition-delay',
 ])
 const SCOPE_RE = /^:where\(\[data-la-theme(?:="(?:dark|light)")?\]\)(?:$|\s|:where\()/
+const CHART_EXCLUSION = ':not(.tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *)'
+const FORM_EXCLUSION = ':not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], .tv-lightweight-charts, .tv-lightweight-charts *, .echarts-for-react, .echarts-for-react *)'
 const SELECTOR_BAN_RE = /(?:\*|\bbody\b|\bhtml\b|canvas|svg|\.echarts|\.tv-lightweight-charts)/i
 const DENYLIST_SUBSTRINGS = [
   ':root',
@@ -199,7 +201,9 @@ describe('PR-UX4-3 laThemeBridge.css 静态作用域与语义防污染守卫', (
     walkStyleRules(parsed.nodes, { inLayer: false, inMedia: false }, (sel) => {
       seenSelectors.push(sel)
       expect(sel).toMatch(SCOPE_RE)
-      expect(sel).not.toMatch(SELECTOR_BAN_RE)
+      // 仅剔除精确豁免串；若别处残留 * 或图表选择器则仍被 SELECTOR_BAN_RE 拦截
+      const withoutExclusions = sel.split(FORM_EXCLUSION).join('').split(CHART_EXCLUSION).join('')
+      expect(withoutExclusions).not.toMatch(SELECTOR_BAN_RE)
     })
     expect(seenSelectors.length).toBeGreaterThanOrEqual(18)
     // 默认 OFF（无 data-la-theme）时三种根作用域均匹配不到任何节点
@@ -290,9 +294,10 @@ describe('PR-UX4-3 laThemeBridge.css 静态作用域与语义防污染守卫', (
     expect(mediaPreludes.some(m => m.includes('forced-colors: active'))).toBe(true)
     expect(cleanCss).toContain('#la-overlay-root')
     expect(cleanCss).toContain('font-size: max(1rem, 16px) !important')
-    expect(cleanCss).toContain('tbody tr:nth-child(even)')
-    expect(cleanCss).toContain('table tbody tr:hover')
-    expect(cleanCss).toContain('table thead th')
+    expect(cleanCss).toContain('tbody tr:not(')
+    expect(cleanCss).toContain(':nth-child(even)')
+    expect(cleanCss).toContain(':hover')
+    expect(cleanCss).toContain('th:not(')
     expect(cleanCss).toContain('var(--la-focus-ring)')
     expect(cleanCss).toContain('tabular-nums')
 
@@ -302,5 +307,100 @@ describe('PR-UX4-3 laThemeBridge.css 静态作用域与语义防污染守卫', (
 
     const tokensCss = readFileSync(tokensPath, 'utf8')
     expect(tokensCss).toContain('@layer la-ux-tokens, la-ux-primitives, la-ux-bridge;')
+  })
+
+  it('R2 P3 回归：全部桥接选择器对 .tv-lightweight-charts 内部无 tbody 表（appendChild 构造）/canvas 与 .echarts-for-react 子树 0 命中，且普通页面控件仍正常命中', () => {
+    const scope = document.createElement('div')
+    scope.setAttribute('data-la-theme', 'dark')
+
+    // lightweight-charts 4.x 内部 createElement('table') > tr > td 直接挂接，不经 HTML 解析器补 <tbody>
+    const tv = document.createElement('div')
+    tv.className = 'tv-lightweight-charts'
+    const tvTable = document.createElement('table')
+    const tvTr = document.createElement('tr')
+    const tvTd = document.createElement('td')
+    const tvLink = document.createElement('a')
+    tvLink.setAttribute('href', 'https://www.tradingview.com/')
+    tvLink.textContent = 'attribution'
+    const tvCanvas = document.createElement('canvas')
+    tv.appendChild(tvTable)
+    tvTable.appendChild(tvTr)
+    tvTr.appendChild(tvTd)
+    tvTd.appendChild(tvLink)
+    tv.appendChild(tvCanvas)
+    const tvBtn = document.createElement('button')
+    tvBtn.type = 'button'
+    tv.appendChild(tvBtn)
+
+    // ECharts 容器 div > div > canvas
+    const ec = document.createElement('div')
+    ec.className = 'echarts-for-react'
+    const ecInner = document.createElement('div')
+    const ecCanvas = document.createElement('canvas')
+    ec.appendChild(ecInner)
+    ecInner.appendChild(ecCanvas)
+
+    scope.appendChild(tv)
+    scope.appendChild(ec)
+
+    // 正向对照：普通页面表格（含 tbody）与交互控件仍应命中桥接规则
+    const uiTable = document.createElement('table')
+    const uiThead = document.createElement('thead')
+    const uiHeadTr = document.createElement('tr')
+    const uiTh = document.createElement('th')
+    uiHeadTr.appendChild(uiTh)
+    uiThead.appendChild(uiHeadTr)
+    const uiTbody = document.createElement('tbody')
+    const uiTr = document.createElement('tr')
+    const uiTd = document.createElement('td')
+    uiTr.appendChild(uiTd)
+    uiTbody.appendChild(uiTr)
+    uiTable.appendChild(uiThead)
+    uiTable.appendChild(uiTbody)
+    const uiInput = document.createElement('input')
+    const uiBtn = document.createElement('button')
+    uiBtn.type = 'button'
+    const uiLink = document.createElement('a')
+    uiLink.setAttribute('href', '#/review')
+    scope.appendChild(uiTable)
+    scope.appendChild(uiInput)
+    scope.appendChild(uiBtn)
+    scope.appendChild(uiLink)
+    document.body.appendChild(scope)
+
+    expect(tv.querySelector('tbody')).toBeNull()
+    expect(tvTable.parentElement).toBe(tv)
+    expect(tvTr.parentElement).toBe(tvTable)
+
+    const individualSelectors: string[] = []
+    walkStyleRules(parsed.nodes, { inLayer: false, inMedia: false }, (sel) => {
+      for (const single of splitSelectors(sel)) individualSelectors.push(single)
+    })
+    expect(individualSelectors.length).toBeGreaterThanOrEqual(18)
+
+    const chartNodes = [tv, tvTable, tvTr, tvTd, tvLink, tvCanvas, tvBtn, ec, ecInner, ecCanvas]
+    const hitBy = (el: Element, sel: string): boolean => {
+      // 去掉 :hover/:focus-visible 交集条件得到匹配超集：超集 0 命中即证明原选择器必 0 命中
+      const superset = sel.replace(/:focus-visible|:hover/g, '')
+      if (!el.matches(superset)) return false
+      try {
+        return el.matches(sel)
+      } catch {
+        return true
+      }
+    }
+
+    for (const node of chartNodes) {
+      for (const sel of individualSelectors) {
+        expect(hitBy(node, sel), `chart node ${node.tagName} matched ${sel}`).toBe(false)
+      }
+    }
+
+    // 正向断言：普通表格各部位、输入框、按钮、链接均至少被 1 条桥接规则覆盖
+    for (const el of [uiTable, uiTh, uiTd, uiTr, uiInput, uiBtn, uiLink]) {
+      const hits = individualSelectors.filter(sel => hitBy(el, sel))
+      expect(hits.length, `normal UI node ${el.tagName} should still be bridged`).toBeGreaterThanOrEqual(1)
+    }
+    scope.remove()
   })
 })
