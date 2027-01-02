@@ -37,7 +37,10 @@ vi.mock('@/lib/api/core', async (importOriginal) => {
 vi.mock('@/lib/useLastStock', () => ({
   useLastStock: () => ({
     last: ui.lastStock,
-    remember: vi.fn(),
+    // 与真实 useLastStock.ts:23-27 一致：remember 立即改写 lastStock 状态
+    remember: vi.fn((symbol: string, name: string) => {
+      ui.lastStock = { symbol, name }
+    }),
     clear: vi.fn(),
   }),
 }))
@@ -1195,13 +1198,15 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
     expect(new URLSearchParams(searchOfHost()).get('ux_preview')).toBe('1')
     expect(host.textContent).toContain('贵州茅台')
 
-    // 2) 外部路由跳转到 600000.SH（lastStock 名称「标的甲」）：绝不残留「贵州茅台」
+    // 2) 外部路由跳转到 600000.SH：remember 已把 lastStock 改写为 600519.SH（贵州茅台），
+    //    名称按 symbol 严格校验后回落空，绝不残留「贵州茅台」或旧初始值「标的甲」
     await act(async () => { (host.querySelector('[data-testid="nav-push-600000"]') as HTMLButtonElement).click() })
     await settle(10)
     await waitForPingPong(200)
     expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600000.SH')
     expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
-    expect(host.textContent).toContain('标的甲')
+    expect(host.querySelector('button[title="查看个股日 K 详情"]')?.textContent ?? '').not.toContain('贵州茅台')
+    expect(host.textContent).not.toContain('标的甲')
     expect(host.textContent).not.toContain('贵州茅台')
 
     // 3) 打开「点位提醒」弹窗：name 按当前 symbol 绑定
@@ -1213,7 +1218,7 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
     const alertDialog = host.querySelector('[data-testid="mock-price-alert"]')
     expect(alertDialog).not.toBeNull()
     expect(alertDialog!.getAttribute('data-symbol')).toBe('600000.SH')
-    expect(alertDialog!.getAttribute('data-name')).toBe('标的甲')
+    expect(alertDialog!.getAttribute('data-name')).toBe('')
     expect(alertDialog!.textContent).not.toContain('贵州茅台')
 
     // 4) 触发 AI 个股分析：startAnalysis 收到新代码与新名称
@@ -1222,7 +1227,7 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
     expect(analyzeBtn).toBeTruthy()
     await act(async () => { analyzeBtn!.click() })
     await settle(6)
-    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('600000.SH', '标的甲')
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('600000.SH', '')
     expect(vi.mocked(startAnalysis).mock.calls.some(args => args.some(arg => String(arg).includes('贵州茅台')))).toBe(false)
 
     // 5) 再 push 到 000001.SZ，然后后退→600000.SH、前进→000001.SZ：均无旧股名残留
@@ -1234,11 +1239,105 @@ describe('(0b) PR-UX4-4 R2 回归清零（P1 死循环 / P3-1 空态与非法 UR
     await waitForPingPong(150)
     expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600000.SH')
     expect(host.textContent).not.toContain('贵州茅台')
-    expect(host.textContent).toContain('标的甲')
+    expect(alertDialog!.getAttribute('data-name')).toBe('')
     await act(async () => { (host.querySelector('[data-testid="nav-forward"]') as HTMLButtonElement).click() })
     await settle(10)
     await waitForPingPong(150)
     expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
     expect(host.textContent).not.toContain('贵州茅台')
+  })
+
+  it('P2-1b lastStock 已被搜索改写后：外部 URL 换股 + 后退/前进，标题/点位提醒/startAnalysis 均按当前 symbol 取值', async () => {
+    net.handler = (path) => {
+      if (path.startsWith('/api/watchlist')) return { symbols: [{ symbol: '000001.SZ', name: '平安银行' }] }
+      return respondDefault(path)
+    }
+    vi.mocked(startAnalysis).mockClear()
+    // 初始 lastStock = { 600000.SH, 标的甲 }（beforeEach），当前 URL 为 000001.SZ，二者 symbol 不一致
+    await renderStockAnalysis('/stock-analysis?ux_preview=1&symbol=000001.SZ', false, <NavProbe />)
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+
+    const titleBtn = () => host.querySelector('button[title="查看个股日 K 详情"]') as HTMLButtonElement | null
+    const titleText = () => (titleBtn()?.textContent ?? '').replace(/\s+/g, '')
+    const alertDialog = () => host.querySelector('[data-testid="mock-price-alert"]')
+    const openPriceAlert = async () => {
+      const btn = Array.from(host.querySelectorAll('button'))
+        .find(candidate => (candidate.textContent ?? '').includes('点位提醒')) as HTMLButtonElement | undefined
+      expect(btn).toBeTruthy()
+      await act(async () => { btn!.click() })
+      await settle(4)
+      expect(alertDialog()).not.toBeNull()
+    }
+    const runAiAnalyze = async () => {
+      vi.mocked(startAnalysis).mockClear()
+      const btn = Array.from(host.querySelectorAll('button'))
+        .find(candidate => (candidate.textContent ?? '').includes('AI 个股分析')) as HTMLButtonElement | undefined
+      expect(btn).toBeTruthy()
+      await act(async () => { btn!.click() })
+      await settle(8)
+    }
+    const expectTitleOnlySymbol = (symbol: string) => {
+      // 名称未知时必须精确只渲染代码（名称 + 代码两个 span 都只能是代码），绝不出现其他标的名称
+      expect(titleText().replaceAll(symbol, '')).toBe('')
+      expect(titleText()).not.toContain('贵州茅台')
+      expect(titleText()).not.toContain('标的甲')
+    }
+
+    // 1) 顶部搜索 600519.SH（贵州茅台）：remember 把 lastStock 改写为 { 600519.SH, 贵州茅台 }
+    const searchBtn = host.querySelector('[data-testid="mock-top-search"]') as HTMLButtonElement | null
+    expect(searchBtn).not.toBeNull()
+    await act(async () => { searchBtn!.click() })
+    await settle(8)
+    await waitForPingPong(200)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600519.SH')
+    expect(ui.lastStock).toEqual({ symbol: '600519.SH', name: '贵州茅台' })
+    expect(titleText()).toContain('贵州茅台')
+    expect(titleText()).toContain('600519.SH')
+    await openPriceAlert()
+    expect(alertDialog()!.getAttribute('data-symbol')).toBe('600519.SH')
+    expect(alertDialog()!.getAttribute('data-name')).toBe('贵州茅台')
+    await runAiAnalyze()
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('600519.SH', '贵州茅台')
+
+    // 2) 外部跳转 000001.SZ：此时 lastStock 仍是 600519.SH（symbol 不一致），不得借用其名称
+    await act(async () => { (host.querySelector('[data-testid="nav-push-000001"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(200)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expectTitleOnlySymbol('000001.SZ')
+    await openPriceAlert()
+    expect(alertDialog()!.getAttribute('data-symbol')).toBe('000001.SZ')
+    expect(alertDialog()!.getAttribute('data-name')).toBe('')
+    expect(alertDialog()!.textContent).not.toContain('贵州茅台')
+    await runAiAnalyze()
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('000001.SZ', '')
+
+    // 3) 后退 → 600519.SH：名称恢复为贵州茅台
+    await act(async () => { (host.querySelector('[data-testid="nav-back"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(150)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('600519.SH')
+    expect(titleText()).toContain('贵州茅台')
+    expect(titleText()).toContain('600519.SH')
+    await openPriceAlert()
+    expect(alertDialog()!.getAttribute('data-symbol')).toBe('600519.SH')
+    expect(alertDialog()!.getAttribute('data-name')).toBe('贵州茅台')
+    await runAiAnalyze()
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('600519.SH', '贵州茅台')
+
+    // 4) 前进 → 000001.SZ：再次回落纯代码，lastStock 的贵州茅台不得回流
+    await act(async () => { (host.querySelector('[data-testid="nav-forward"]') as HTMLButtonElement).click() })
+    await settle(10)
+    await waitForPingPong(150)
+    expect(new URLSearchParams(searchOfHost()).get('symbol')).toBe('000001.SZ')
+    expect(host.querySelectorAll('[data-testid="ux1c-chart-workspace"]')).toHaveLength(1)
+    expectTitleOnlySymbol('000001.SZ')
+    await openPriceAlert()
+    expect(alertDialog()!.getAttribute('data-symbol')).toBe('000001.SZ')
+    expect(alertDialog()!.getAttribute('data-name')).toBe('')
+    expect(alertDialog()!.textContent).not.toContain('贵州茅台')
+    await runAiAnalyze()
+    expect(vi.mocked(startAnalysis)).toHaveBeenCalledWith('000001.SZ', '')
   })
 })

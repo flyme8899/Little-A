@@ -149,9 +149,12 @@ function NavProbe({ to }: { to: string }) {
   return <button data-testid="nav-to" onClick={() => navigate(to)}>nav</button>
 }
 
-function ContextCommitProbe({ seen }: { seen: Ux4CanonicalContextValue[] }) {
+function ContextCommitProbe({ seen, maxDistinct }: { seen: Ux4CanonicalContextValue[]; maxDistinct?: number }) {
   const ctx = useUx4CanonicalContext()
   seen.push(ctx)
+  if (maxDistinct !== undefined && new Set(seen).size > maxDistinct) {
+    throw new Error('indices switch loop detected')
+  }
   return (
     <div
       data-testid="canonical-probe"
@@ -1095,6 +1098,11 @@ describe('(0b) PR-UX4-4 R2 回归清零（P2 interval_blocked / P3-2 非核心�
 
   it('P2-2 ON 态同页 URL 换指数：URL 为唯一渲染键，外部导航/后退/前进稳定无循环，提交与请求有界', async () => {
     const seen: Ux4CanonicalContextValue[] = []
+    // 循环回归护栏：异常回归时在最多次请求/提交处直接失败，避免渲染死循环拖死测试进程
+    net.handler = (path) => {
+      if (net.calls.length > 20) throw new Error('indices switch loop detected')
+      return respondDefault(path)
+    }
     const entry = '/indices?symbol=000001.SH&as_of=2026-12-30&ux_preview=1'
       + '&share_asof_mode=display_compat&adjustment=none'
     await act(async () => {
@@ -1103,7 +1111,7 @@ describe('(0b) PR-UX4-4 R2 回归清零（P2 interval_blocked / P3-2 非核心�
           <QueryClientProvider client={client}>
             <Ux4CanonicalProvider>
               <Indices />
-              <ContextCommitProbe seen={seen} />
+              <ContextCommitProbe seen={seen} maxDistinct={20} />
               <HistoryNavProbe />
               <LocationProbe />
             </Ux4CanonicalProvider>
