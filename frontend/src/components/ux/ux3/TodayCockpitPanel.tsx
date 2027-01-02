@@ -20,8 +20,8 @@ import { useLastUx3RedlistFactForSymbol } from './Ux3DecisionDrawerProvider'
 import { useLocalBriefingDaily } from './useLocalBriefingDaily'
 import { formatPoolLabel, formatSeverityLabel, textOrNone, UnexpiredSlots } from './BriefingSharedBlocks'
 
-/** 云端无本机桥接时的诚实只读提示（PR-UX4-2）：绝不补零、绝不伪造任何数字。 */
-const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据'
+/** 云端无本机桥接时的诚实只读提示（PR-UX4-2 R2）：绝不补零、绝不伪造任何数字。 */
+const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据'
 const CLOUD_READONLY_LINKS = [
   { to: '/stock-analysis', label: '个股分析专业图表', testId: 'ux3-cloud-link-stock-analysis' },
   { to: '/indices', label: '大盘指数', testId: 'ux3-cloud-link-indices' },
@@ -111,7 +111,7 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
   const [nowMs, setNowMs] = useState(() => (now ?? new Date()).getTime())
   const [manualPeriod, setManualPeriod] = useState<Ux3MarketPeriod | null>(null)
   const [plansState, setPlansState] = useState<{ status: 'loading' | 'disabled' | 'ready' | 'error'; plans: WatchPlan[] }>({ status: 'loading', plans: [] })
-  const { daily, statusData, dailyErrorKind, available, loading } = useLocalBriefingDaily(null)
+  const { daily, statusData, statusErrorKind, dailyErrorKind, available, loading } = useLocalBriefingDaily(null)
   const drawer = useDecisionDrawer()
 
   useEffect(() => {
@@ -176,30 +176,19 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
   const draftPlans = plansState.plans.filter(p => p.status === 'draft')
   const summaryRows = Array.from({ length: 5 }, (_, i) => daily?.summary_lines?.[i] ?? '暂无')
 
-  // PR-UX4-2：云端 404 / unavailable（无本机 Pro-Lite 桥接）时折叠为大块空洞占位 → 紧凑云端只读提示条
+  // PR-UX4-2 R2：云端折叠严格只认 404（disabled）；本机 200 unavailable 不误报云端；
+  // 不整卡 early return，独立接口驱动的 v9FlowApi 观察计划区照常渲染
   const cloudReadonly = !loading && !available
-    && (dailyErrorKind === 'disabled' || dailyErrorKind === 'unavailable')
-
-  if (cloudReadonly) {
-    return (
-      <section
-        data-ux3-scope=""
-        className="ux3-panel"
-        data-testid="ux3-today-cockpit"
-        data-ux3-cloud-readonly="true"
-        aria-label="今日交易驾驶舱"
-      >
-        <div className="ux3-header-row">
-          <h2 className="ux3-title">今日交易驾驶舱（B-06）</h2>
-          <span className="ux3-muted">Asia/Shanghai · {cst.hhmm} · 只读</span>
-        </div>
-        <CloudReadonlyBar />
-      </section>
-    )
-  }
+    && (statusErrorKind === 'disabled' || dailyErrorKind === 'disabled')
 
   return (
-    <section data-ux3-scope="" className="ux3-panel" data-testid="ux3-today-cockpit" aria-label="今日交易驾驶舱">
+    <section
+      data-ux3-scope=""
+      className="ux3-panel"
+      data-testid="ux3-today-cockpit"
+      data-ux3-cloud-readonly={cloudReadonly ? 'true' : undefined}
+      aria-label="今日交易驾驶舱"
+    >
       <div className="ux3-header-row">
         <h2 className="ux3-title">今日交易驾驶舱（B-06）</h2>
         <span className="ux3-muted">Asia/Shanghai · {cst.hhmm} · 只读</span>
@@ -228,77 +217,91 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
       <div className="ux3-meta-strip" data-testid="ux3-cockpit-context-strip">
         <span>当前视角：<strong data-testid="cockpit-active-period">{UX3_PERIOD_LABELS[activePeriod]}</strong>{manualPeriod !== null ? '（手动切换视角）' : '（自动时段）'}</span>
         <span>实际当前时段：<strong data-testid="cockpit-actual-period">{UX3_PERIOD_LABELS[actualPeriod]}</strong></span>
-        <span>数据 as_of：<strong className="ux3-num" style={{ marginLeft: 4 }} data-testid="cockpit-data-as-of">{daily?.as_of ?? '暂无'}</strong></span>
-        <span>gap_days：<strong className="ux3-num" style={{ marginLeft: 4 }} data-testid="cockpit-gap-days">{daily?.gap_days ?? '暂无'}</strong></span>
+        {!cloudReadonly && (
+          <>
+            <span>数据 as_of：<strong className="ux3-num" style={{ marginLeft: 4 }} data-testid="cockpit-data-as-of">{daily?.as_of ?? '暂无'}</strong></span>
+            <span>gap_days：<strong className="ux3-num" style={{ marginLeft: 4 }} data-testid="cockpit-gap-days">{daily?.gap_days ?? '暂无'}</strong></span>
+          </>
+        )}
       </div>
 
-      {!available && !loading && (
-        <div className="ux3-degraded" role="status" data-testid="ux3-cockpit-degraded">
-          {LOCAL_BRIEFING_DEGRADED_TEXT}
-        </div>
-      )}
-      {statusData && statusData.status === 'unavailable' && available && (
-        <div className="ux3-subtle" style={{ marginBottom: 8 }}>状态快照暂不可用，以下为最近可用盘后复盘只读内容。</div>
-      )}
+      {cloudReadonly ? (
+        <CloudReadonlyBar />
+      ) : (
+        <>
+          {!available && !loading && (
+            <div className="ux3-degraded" role="status" data-testid="ux3-cockpit-degraded">
+              {LOCAL_BRIEFING_DEGRADED_TEXT}
+            </div>
+          )}
+          {statusData && statusData.status === 'unavailable' && available && (
+            <div className="ux3-subtle" style={{ marginBottom: 8 }}>状态快照暂不可用，以下为最近可用盘后复盘只读内容。</div>
+          )}
 
-      <div className="ux3-card" style={{ marginBottom: 10 }} data-testid="ux3-cockpit-five-lines">
-        <h3 className="ux3-card-title">核心速览（5 行{isHistoricalView ? ` · 数据日 ${targetDate} 非今日` : ''}）</h3>
-        <ul className="ux3-summary-list">
-          {summaryRows.map((line, idx) => (
-            <li key={idx} className="ux3-summary-row" data-testid={`cockpit-summary-line-${idx}`}>
-              <span className="ux3-muted">{idx + 1}.</span>
-              <span>{textOrNone(line)}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
+          <div className="ux3-card" style={{ marginBottom: 10 }} data-testid="ux3-cockpit-five-lines">
+            <h3 className="ux3-card-title">核心速览（5 行{isHistoricalView ? ` · 数据日 ${targetDate} 非今日` : ''}）</h3>
+            <ul className="ux3-summary-list">
+              {summaryRows.map((line, idx) => (
+                <li key={idx} className="ux3-summary-row" data-testid={`cockpit-summary-line-${idx}`}>
+                  <span className="ux3-muted">{idx + 1}.</span>
+                  <span>{textOrNone(line)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </>
+      )}
 
       <div className="ux3-card-grid">
-        <div className="ux3-card" data-testid="ux3-card-temperature">
-          <h3 className="ux3-card-title">市场温度计与三股力量雷达</h3>
-          <div className="ux3-card-grid">
-            <EtfBlock testId="etf-510300-card" title="沪深300ETF 主锚" code="510300.SH" quote={daily?.etf_510300 ?? null} />
-            <EtfBlock testId="etf-510310-card" title="沪深300ETF 次锚" code="510310.SH" quote={daily?.etf_510310 ?? null} />
-          </div>
-        </div>
+        {!cloudReadonly && (
+          <>
+            <div className="ux3-card" data-testid="ux3-card-temperature">
+              <h3 className="ux3-card-title">市场温度计与三股力量雷达</h3>
+              <div className="ux3-card-grid">
+                <EtfBlock testId="etf-510300-card" title="沪深300ETF 主锚" code="510300.SH" quote={daily?.etf_510300 ?? null} />
+                <EtfBlock testId="etf-510310-card" title="沪深300ETF 次锚" code="510310.SH" quote={daily?.etf_510310 ?? null} />
+              </div>
+            </div>
 
-        <div className="ux3-card" data-testid="ux3-card-risk">
-          <h3 className="ux3-card-title">观察池排雷红绿灯（双层独立）</h3>
-          <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ann-count">公告监管层（{daily ? String(daily.risk_announcement_regulatory.length) : '暂无'}）</div>
-          {daily && daily.risk_announcement_regulatory.length > 0 ? (
-            <ul className="ux3-list" style={{ marginBottom: 8 }}>
-              {daily.risk_announcement_regulatory.map((item, idx) => (
-                <RiskRow
-                  key={`ar-${item.symbol ?? ''}-${idx}`}
-                  item={item}
-                  layerLabel="公告监管"
-                  tone="risk"
-                  drawerEnabled={drawer.enabled}
-                  onOpen={(sym, name, el) => openSymbol(sym, name, el)}
-                />
-              ))}
-            </ul>
-          ) : (
-            <div className="ux3-muted" style={{ marginBottom: 8 }}>公告监管层暂无记录</div>
-          )}
-          <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ano-count">盘面异动层（{daily ? String(daily.risk_market_anomaly.length) : '暂无'}）</div>
-          {daily && daily.risk_market_anomaly.length > 0 ? (
-            <ul className="ux3-list">
-              {daily.risk_market_anomaly.map((item, idx) => (
-                <RiskRow
-                  key={`an-${item.symbol ?? ''}-${idx}`}
-                  item={item}
-                  layerLabel="盘面异动"
-                  tone="warn"
-                  drawerEnabled={drawer.enabled}
-                  onOpen={(sym, name, el) => openSymbol(sym, name, el)}
-                />
-              ))}
-            </ul>
-          ) : (
-            <div className="ux3-muted">盘面异动层暂无记录</div>
-          )}
-        </div>
+            <div className="ux3-card" data-testid="ux3-card-risk">
+              <h3 className="ux3-card-title">观察池排雷红绿灯（双层独立）</h3>
+              <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ann-count">公告监管层（{daily ? String(daily.risk_announcement_regulatory.length) : '暂无'}）</div>
+              {daily && daily.risk_announcement_regulatory.length > 0 ? (
+                <ul className="ux3-list" style={{ marginBottom: 8 }}>
+                  {daily.risk_announcement_regulatory.map((item, idx) => (
+                    <RiskRow
+                      key={`ar-${item.symbol ?? ''}-${idx}`}
+                      item={item}
+                      layerLabel="公告监管"
+                      tone="risk"
+                      drawerEnabled={drawer.enabled}
+                      onOpen={(sym, name, el) => openSymbol(sym, name, el)}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <div className="ux3-muted" style={{ marginBottom: 8 }}>公告监管层暂无记录</div>
+              )}
+              <div className="ux3-subtle" style={{ marginBottom: 4 }} data-testid="cockpit-risk-ano-count">盘面异动层（{daily ? String(daily.risk_market_anomaly.length) : '暂无'}）</div>
+              {daily && daily.risk_market_anomaly.length > 0 ? (
+                <ul className="ux3-list">
+                  {daily.risk_market_anomaly.map((item, idx) => (
+                    <RiskRow
+                      key={`an-${item.symbol ?? ''}-${idx}`}
+                      item={item}
+                      layerLabel="盘面异动"
+                      tone="warn"
+                      drawerEnabled={drawer.enabled}
+                      onOpen={(sym, name, el) => openSymbol(sym, name, el)}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <div className="ux3-muted">盘面异动层暂无记录</div>
+              )}
+            </div>
+          </>
+        )}
 
         <div className="ux3-card" data-testid="ux3-card-watch-plans">
           <h3 className="ux3-card-title">观察计划待确认卡（只读）</h3>
@@ -329,54 +332,58 @@ export function TodayCockpitPanel({ now }: TodayCockpitPanelProps) {
           )}
         </div>
 
-        <div className="ux3-card" data-testid="ux3-card-selection">
-          <h3 className="ux3-card-title">盘后精选与外盘速览</h3>
-          {daily && daily.selected_candidates.length > 0 ? (
-            <ul className="ux3-list" style={{ marginBottom: 8 }}>
-              {daily.selected_candidates.slice(0, 8).map(c => {
-                const sym = normalizeAshareSymbolCode(c.symbol)
-                const poolLabel = formatPoolLabel(c.pool)
-                return (
-                  <li key={c.symbol} className="ux3-list-item">
-                    <div className="ux3-item-head">
-                      <span className="ux3-code">{c.symbol}</span>
-                      <strong>{textOrNone(c.name)}</strong>
-                      <span className="ux3-num">{formatNullableMetric(c.pct_chg, 2, '%')}</span>
-                    </div>
-                    <div className="ux3-badge-row" style={{ marginBottom: 4 }}>
-                      {poolLabel && <RedlistSourceBadge kind="theme" tone="info" label={poolLabel} />}
-                    </div>
-                    <div className="ux3-subtle">{c.line1 ? textOrNone(c.line1) : textOrNone(c.line2)}</div>
-                    {sym && (
-                      <button
-                        type="button"
-                        className="ux3-btn"
-                        style={{ marginTop: 6 }}
-                        data-testid={`cockpit-candidate-open-${sym}`}
-                        disabled={!drawer.enabled}
-                        title={!drawer.enabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
-                        onClick={e => openSymbol(sym, c.name, e.currentTarget, c.evidence_refs)}
-                      >
-                        决策
-                      </button>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          ) : (
-            <div className="ux3-muted" style={{ marginBottom: 8 }}>盘后精选暂无记录</div>
-          )}
-          <div className="ux3-kv-row" data-testid="cockpit-overseas-brief">
-            <span className="ux3-subtle">外盘速览</span>
-            <span className="ux3-muted">暂无（本机桥接未提供公开外盘字段）</span>
+        {!cloudReadonly && (
+          <div className="ux3-card" data-testid="ux3-card-selection">
+            <h3 className="ux3-card-title">盘后精选与外盘速览</h3>
+            {daily && daily.selected_candidates.length > 0 ? (
+              <ul className="ux3-list" style={{ marginBottom: 8 }}>
+                {daily.selected_candidates.slice(0, 8).map(c => {
+                  const sym = normalizeAshareSymbolCode(c.symbol)
+                  const poolLabel = formatPoolLabel(c.pool)
+                  return (
+                    <li key={c.symbol} className="ux3-list-item">
+                      <div className="ux3-item-head">
+                        <span className="ux3-code">{c.symbol}</span>
+                        <strong>{textOrNone(c.name)}</strong>
+                        <span className="ux3-num">{formatNullableMetric(c.pct_chg, 2, '%')}</span>
+                      </div>
+                      <div className="ux3-badge-row" style={{ marginBottom: 4 }}>
+                        {poolLabel && <RedlistSourceBadge kind="theme" tone="info" label={poolLabel} />}
+                      </div>
+                      <div className="ux3-subtle">{c.line1 ? textOrNone(c.line1) : textOrNone(c.line2)}</div>
+                      {sym && (
+                        <button
+                          type="button"
+                          className="ux3-btn"
+                          style={{ marginTop: 6 }}
+                          data-testid={`cockpit-candidate-open-${sym}`}
+                          disabled={!drawer.enabled}
+                          title={!drawer.enabled ? '决策抽屉开关未开启（默认 OFF）' : undefined}
+                          onClick={e => openSymbol(sym, c.name, e.currentTarget, c.evidence_refs)}
+                        >
+                          决策
+                        </button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            ) : (
+              <div className="ux3-muted" style={{ marginBottom: 8 }}>盘后精选暂无记录</div>
+            )}
+            <div className="ux3-kv-row" data-testid="cockpit-overseas-brief">
+              <span className="ux3-subtle">外盘速览</span>
+              <span className="ux3-muted">暂无（本机桥接未提供公开外盘字段）</span>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
-      <div style={{ marginTop: 10 }}>
-        <UnexpiredSlots />
-      </div>
+      {!cloudReadonly && (
+        <div style={{ marginTop: 10 }}>
+          <UnexpiredSlots />
+        </div>
+      )}
     </section>
   )
 }

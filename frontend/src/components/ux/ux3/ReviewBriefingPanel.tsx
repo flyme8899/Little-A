@@ -16,8 +16,8 @@ import { RedlistSourceBadge } from './RedlistSourceBadge'
 import { formatPoolLabel, textOrNone, UnexpiredSlots } from './BriefingSharedBlocks'
 import { useLocalBriefingDaily } from './useLocalBriefingDaily'
 
-/** 云端无本机桥接时的诚实只读提示（PR-UX4-2）：绝不补零、绝不伪造任何数字。 */
-const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据'
+/** 云端无本机桥接时的诚实只读提示（PR-UX4-2 R2）：绝不补零、绝不伪造任何数字。 */
+const CLOUD_READONLY_TEXT = '当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据'
 const CLOUD_READONLY_LINKS = [
   { to: '/stock-analysis', label: '个股分析专业图表', testId: 'ux3-cloud-link-stock-analysis' },
   { to: '/indices', label: '大盘指数', testId: 'ux3-cloud-link-indices' },
@@ -91,7 +91,7 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
   const [riskFilter, setRiskFilter] = useState<RiskFilterKey>('all')
   const [showMarkdown, setShowMarkdown] = useState(false)
   const [copyHint, setCopyHint] = useState<string | null>(null)
-  const { statusData, daily, dailyErrorKind, loading, available } = useLocalBriefingDaily(selectedDate)
+  const { statusData, daily, statusErrorKind, dailyErrorKind, loading, available } = useLocalBriefingDaily(selectedDate)
   const drawer = useDecisionDrawer()
 
   const activeDate = daily?.date ?? selectedDate ?? statusData?.latest_date ?? null
@@ -127,9 +127,9 @@ export function ReviewBriefingPanel({ now }: ReviewBriefingPanelProps) {
   const compItems = daily?.previous_day_comparison ?? []
   const compHead = compItems[0]
 
-  // PR-UX4-2：云端 404 / unavailable（无本机 Pro-Lite 桥接）时折叠为大块空洞占位 → 紧凑云端只读提示条
+  // PR-UX4-2 R2：云端折叠严格只认 404（disabled）；本机 200 unavailable 保持原诚实降级卡与切日控件
   const cloudReadonly = !loading && !available
-    && (dailyErrorKind === 'disabled' || dailyErrorKind === 'unavailable')
+    && (statusErrorKind === 'disabled' || dailyErrorKind === 'disabled')
 
   if (cloudReadonly) {
     return (

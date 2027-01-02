@@ -367,50 +367,98 @@ describe('B-07 交互式盘后复盘卡片页', () => {
     expect(document.activeElement).toBe(btn)
   })
 
-  it('PR-UX4-2 桥接 404 / unavailable：折叠为紧凑云端只读提示条，零伪造数字 + 三条快捷链接', async () => {
-    const behaviors: Array<() => Promise<unknown>> = [
-      () => Promise.reject(new ApiError('Not Found', 404)),
-      () => Promise.resolve({
-        ...makeDaily(),
-        status: 'unavailable',
-        reason_code: 'file_missing',
-        summary_lines: [],
-      } as LocalBriefingDailyResponse),
-    ]
-    for (const behavior of behaviors) {
-      requestMock.mockImplementation(async (url: string) => {
-        if (url.startsWith('/api/local-briefing/status')) return makeStatus()
-        if (url.startsWith('/api/local-briefing/daily')) return behavior()
-        return {}
-      })
-      renderReviewPanel()
-      await flush(8)
-      const banner = byId('ux3-cloud-readonly-banner')
-      expect(banner.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据')
-      expect(banner.textContent).not.toMatch(/\d/) // 折叠分支绝无任何伪造数字/补零
-      expect(docById('briefing-degraded-card')).toBeNull()
-      expect(byId('ux3-review-briefing').getAttribute('data-ux3-cloud-readonly')).toBe('true')
-      // 大块空洞占位全部折叠
-      expect(docById('briefing-summary-section')).toBeNull()
-      expect(docById('briefing-comparison-section')).toBeNull()
-      expect(docById('briefing-risk-section')).toBeNull()
-      expect(docById('briefing-candidates-section')).toBeNull()
-      expect(byId('ux3-review-briefing').querySelectorAll('.ux3-num')).toHaveLength(0)
-      const links = [
-        ['ux3-cloud-link-stock-analysis', '/stock-analysis', '个股分析专业图表'],
-        ['ux3-cloud-link-indices', '/indices', '大盘指数'],
-        ['ux3-cloud-link-stock-picker', '/stock-picker', '选股器'],
-      ] as const
-      for (const [id, href, label] of links) {
-        const link = docById(id) as HTMLAnchorElement | null
-        expect(link).not.toBeNull()
-        expect(link!.getAttribute('href')).toBe(href)
-        expect(link!.textContent).toBe(label)
-      }
-      expect(byId('classic-review-sibling').textContent).toBe('经典复盘内容保留')
-      expect(byId('ux3-review-briefing').textContent).not.toContain('fresh')
-      resetRoot()
+  it('PR-UX4-2 R2 桥接 404：折叠为紧凑云端只读提示条，零伪造数字 + 三条快捷链接', async () => {
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/local-briefing/status')) return makeStatus()
+      if (url.startsWith('/api/local-briefing/daily')) throw new ApiError('Not Found', 404)
+      return {}
+    })
+    renderReviewPanel()
+    await flush(8)
+    const banner = byId('ux3-cloud-readonly-banner')
+    expect(banner.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据')
+    expect(banner.textContent).not.toMatch(/\d/) // 折叠分支绝无任何伪造数字/补零
+    expect(docById('briefing-degraded-card')).toBeNull()
+    expect(byId('ux3-review-briefing').getAttribute('data-ux3-cloud-readonly')).toBe('true')
+    // 大块空洞占位全部折叠
+    expect(docById('briefing-summary-section')).toBeNull()
+    expect(docById('briefing-comparison-section')).toBeNull()
+    expect(docById('briefing-risk-section')).toBeNull()
+    expect(docById('briefing-candidates-section')).toBeNull()
+    expect(byId('ux3-review-briefing').querySelectorAll('.ux3-num')).toHaveLength(0)
+    const links = [
+      ['ux3-cloud-link-stock-analysis', '/stock-analysis', '个股分析专业图表'],
+      ['ux3-cloud-link-indices', '/indices', '大盘指数'],
+      ['ux3-cloud-link-stock-picker', '/stock-picker', '选股器'],
+    ] as const
+    for (const [id, href, label] of links) {
+      const link = docById(id) as HTMLAnchorElement | null
+      expect(link).not.toBeNull()
+      expect(link!.getAttribute('href')).toBe(href)
+      expect(link!.textContent).toBe(label)
     }
+    expect(byId('classic-review-sibling').textContent).toBe('经典复盘内容保留')
+    expect(byId('ux3-review-briefing').textContent).not.toContain('fresh')
+  })
+
+  it('PR-UX4-2 R2 本机 200 unavailable（某日 file_missing）：不误报云端条，保留降级卡与日期切换并可切回正常日', async () => {
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/local-briefing/status')) return makeStatus()
+      if (url.startsWith('/api/local-briefing/daily')) {
+        const date = new URL(`http://x${url}`).searchParams.get('date')
+        if (date === '2026-12-31') {
+          return {
+            ...makeDaily('2026-12-31'),
+            status: 'unavailable',
+            reason_code: 'file_missing',
+            summary_lines: [],
+          } as LocalBriefingDailyResponse
+        }
+        return makeDaily(date ?? '2027-01-04')
+      }
+      return {}
+    })
+    renderReviewPanel()
+    await flush(8)
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(byId('briefing-summary-0').textContent).toContain('速览2027-01-04-1')
+
+    // 切到本机缺文件的 2026-12-31：保持原诚实降级卡，不被误判为云端折叠
+    click(byId('briefing-date-btn-2026-12-31'))
+    await flush(8)
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(byId('ux3-review-briefing').getAttribute('data-ux3-cloud-readonly')).toBeNull()
+    expect(byId('briefing-degraded-card').textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
+    // 日期输入框 / 最新复盘按钮完好保留，可切回正常日期
+    expect(byId('briefing-date-input')).not.toBeNull()
+    expect(byId('briefing-latest-date-btn')).not.toBeNull()
+    click(byId('briefing-latest-date-btn'))
+    await flush(8)
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(docById('briefing-degraded-card')).toBeNull()
+    expect(byId('briefing-summary-0').textContent).toContain('速览2027-01-04-1')
+  })
+
+  it('PR-UX4-2 R2 本机 200 unavailable 为最新日：保留日期输入框/最新按钮与降级卡，不折叠为云端条', async () => {
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/local-briefing/status')) return makeStatus()
+      if (url.startsWith('/api/local-briefing/daily')) {
+        return {
+          ...makeDaily(),
+          status: 'unavailable',
+          reason_code: 'file_missing',
+          summary_lines: [],
+        } as LocalBriefingDailyResponse
+      }
+      return {}
+    })
+    renderReviewPanel()
+    await flush(8)
+    expect(docById('ux3-cloud-readonly-banner')).toBeNull()
+    expect(byId('ux3-review-briefing').getAttribute('data-ux3-cloud-readonly')).toBeNull()
+    expect(byId('briefing-degraded-card').textContent).toBe('本机盘后复盘桥接未启用或当前环境无本地复盘文件')
+    expect(docById('briefing-date-input')).not.toBeNull()
+    expect(docById('briefing-latest-date-btn')).not.toBeNull()
   })
 
   it('PR-UX4-2 桥接 401 / 断网：保留原诚实降级卡（不冒充云端环境，零回归）', async () => {
@@ -846,9 +894,11 @@ describe('PR-UX4-2 页面级：Dashboard / Review 云端 404 诚实折叠与默�
     await flush(8)
     const banner = docById('ux3-cloud-readonly-banner')
     expect(banner).not.toBeNull()
-    expect(banner!.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据')
+    expect(banner!.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据')
     expect(banner!.textContent).not.toMatch(/\d/)
     expect(byId('classic-dashboard-grid').textContent).toContain('经典看板网格')
+    // R2：404 云端折叠态下 v9FlowApi 观察计划区照常渲染
+    expect(docById('ux3-card-watch-plans')).not.toBeNull()
     expect(docById('ux3-cockpit-five-lines')).toBeNull()
     expect(byId('ux3-today-cockpit').querySelectorAll('.ux3-num')).toHaveLength(0)
     expect(docById('ux3-cloud-link-stock-analysis')!.getAttribute('href')).toBe('/stock-analysis')
@@ -863,7 +913,7 @@ describe('PR-UX4-2 页面级：Dashboard / Review 云端 404 诚实折叠与默�
     await flush(8)
     const banner = docById('ux3-cloud-readonly-banner')
     expect(banner).not.toBeNull()
-    expect(banner!.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；以下展示云端数据')
+    expect(banner!.textContent).toContain('当前为云端环境，本机 Pro-Lite 复盘桥接仅本机运行；可前往以下页面查看云端数据')
     expect(banner!.textContent).not.toMatch(/\d/)
     expect(host.textContent).toContain('AI 复盘')
     expect(docById('briefing-summary-section')).toBeNull()
