@@ -41,6 +41,25 @@ function parseExplicitUrlPatch(search: string): Ux4CanonicalContextPatch {
   }
 }
 
+interface Ux4UrlParamPresence {
+  readonly hasSymbol: boolean
+  readonly hasAsOf: boolean
+  readonly hasShareAsofMode: boolean
+  readonly hasAdjustment: boolean
+  readonly hasStrictPit: boolean
+}
+
+function readUrlParamPresence(search: string): Ux4UrlParamPresence {
+  const params = new URLSearchParams(search)
+  return {
+    hasSymbol: params.has('symbol'),
+    hasAsOf: params.has('as_of') || params.has('asOf'),
+    hasShareAsofMode: params.has('share_asof_mode'),
+    hasAdjustment: params.has('adjustment'),
+    hasStrictPit: params.has('strict_pit') || params.has('share_asof_mode'),
+  }
+}
+
 export function Ux4CanonicalSync({ enabled, commandOpen, previewControlOpen, drawerOpen }: Ux4CanonicalSyncProps) {
   const commit = useUx4CanonicalCommit()
   // 通过 selector 在 store 同步通知期间（早于 React 被动 effect 刷新）捕获最新 store.getState() 快照，
@@ -54,6 +73,8 @@ export function Ux4CanonicalSync({ enabled, commandOpen, previewControlOpen, dra
   const location = useLocation()
   const { pathname, search } = location
   const lastUrlSyncRef = useRef<{ pathname: string; search: string; urlSymbol: string | null } | null>(null)
+  const prevUrlParamsRef = useRef<Ux4UrlParamPresence | null>(null)
+  const lastCommittedScopeRef = useRef<{ route: string; symbol: string | null } | null>(null)
 
   // P3-1：shortcutSuppressed 独立事务同步，开关浮层绝不重放 URL 字段或覆写页面血缘。
   const shortcutSuppressed = enabled && (commandOpen || previewControlOpen || drawerOpen)
@@ -66,14 +87,34 @@ export function Ux4CanonicalSync({ enabled, commandOpen, previewControlOpen, dra
   // 若子组件 useLayoutEffect 已先于本 effect 提交当前新路由/目标 symbol 的血缘，则保留不覆写。
   useEffect(() => {
     const prev = lastUrlSyncRef.current
+    const prevParams = prevUrlParamsRef.current
     const fullUrl = enabled ? parseUx4CanonicalFromSearch(search) : null
     const nextUrlSymbol = fullUrl?.symbol ?? null
     lastUrlSyncRef.current = { pathname, search, urlSymbol: nextUrlSymbol }
+    prevUrlParamsRef.current = enabled ? readUrlParamPresence(search) : null
 
     if (!enabled || !fullUrl) {
+      lastCommittedScopeRef.current = { route: pathname, symbol: null }
       commit({ route: pathname })
       return
     }
+
+    // P3-3：仅当 (route, URL symbol) 作用域真正变化时重置 decisionSteps（重复规范化不重置）。
+    const scopeChanged = lastCommittedScopeRef.current === null
+      || lastCommittedScopeRef.current.route !== pathname
+      || lastCommittedScopeRef.current.symbol !== nextUrlSymbol
+    lastCommittedScopeRef.current = { route: pathname, symbol: nextUrlSymbol }
+
+    // P3-2：同路由上某 URL 参数从上次存在变为本次删除时，同事务精确恢复默认值。
+    const curParams = readUrlParamPresence(search)
+    const removedDefaults: Ux4CanonicalContextPatch = prevParams
+      ? {
+          ...(prevParams.hasAsOf && !curParams.hasAsOf ? { asOf: fullUrl.asOf ?? null } : {}),
+          ...(prevParams.hasShareAsofMode && !curParams.hasShareAsofMode ? { shareAsofMode: fullUrl.shareAsofMode } : {}),
+          ...(prevParams.hasAdjustment && !curParams.hasAdjustment ? { adjustment: fullUrl.adjustment } : {}),
+          ...(prevParams.hasStrictPit && !curParams.hasStrictPit ? { strictPit: fullUrl.strictPit } : {}),
+        }
+      : {}
 
     const current = liveStateRef.current
     if (!current) {
@@ -94,10 +135,12 @@ export function Ux4CanonicalSync({ enabled, commandOpen, previewControlOpen, dra
       return
     }
 
-    // 子组件已在同一导航帧 useLayoutEffect 提交新路由血缘（或仅预览开关切换）：只补显式 URL 参数。
+    // 子组件已在同一导航帧 useLayoutEffect 提交新路由血缘（或仅预览开关切换）：只补显式/已删回默认 URL 参数。
     commit({
       route: pathname,
       ...parseExplicitUrlPatch(search),
+      ...removedDefaults,
+      ...(scopeChanged ? { decisionSteps: DEFAULT_UX4_DECISION_STEPS } : {}),
     })
   }, [commit, enabled, pathname, search])
 

@@ -17,14 +17,13 @@ import {
   type Ux4SwitchKey,
   type Ux4ThemeMode,
 } from '@/lib/ux4PreviewStore'
-const FOCUSABLE_SELECTOR = 'button, a[href], input, select, textarea, summary, [tabindex], [contenteditable="true"]'
+const FOCUSABLE_SELECTOR = 'button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]'
 
 function isFocusableOutsideTarget(target: EventTarget | null): boolean {
-  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
-  const el = target.closest<HTMLElement>(FOCUSABLE_SELECTOR)
+  if (typeof Element === 'undefined' || !(target instanceof Element)) return false
+  const el = target.closest(FOCUSABLE_SELECTOR)
   if (!el) return false
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false
-  if (el.getAttribute('tabindex') === '-1' && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(el.tagName)) return false
+  if ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false
   return true
 }
 

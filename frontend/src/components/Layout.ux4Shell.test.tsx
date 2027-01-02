@@ -91,6 +91,8 @@ function ProbePage({ label }: { label: string }) {
   const shareMode = useUx4CanonicalSelector(s => s.shareAsofMode)
   const strictPit = useUx4CanonicalSelector(s => s.strictPit)
   const step1 = useUx4CanonicalSelector(s => s.decisionSteps.step1Confirmed)
+  const asOf = useUx4CanonicalSelector(s => s.asOf)
+  const adjustment = useUx4CanonicalSelector(s => s.adjustment)
   const simulateChild = loc.pathname === '/stock-analysis' && new URLSearchParams(loc.search).get('child_sim') === '1'
   return (
     <div data-testid="probe-page" data-label={label}>
@@ -102,6 +104,8 @@ function ProbePage({ label }: { label: string }) {
       <span data-testid="ctx-share-mode">{shareMode}</span>
       <span data-testid="ctx-strict-pit">{String(strictPit)}</span>
       <span data-testid="ctx-step1">{String(step1)}</span>
+      <span data-testid="ctx-as-of">{asOf ?? 'NULL'}</span>
+      <span data-testid="ctx-adjustment">{adjustment}</span>
       {simulateChild && <ChildWorkspaceSimulator />}
       <button
         type="button"
@@ -138,6 +142,11 @@ function ProbePage({ label }: { label: string }) {
       <button type="button" data-testid="go-symbol-2" onClick={() => navigate('/stock-analysis?ux_preview=1&symbol=000002.SZ')}>切标的2</button>
       <button type="button" data-testid="go-stock-child" onClick={() => navigate('/stock-analysis?ux_preview=1&child_sim=1')}>去图表子提交</button>
       <button type="button" data-testid="go-stock-child-urlsym" onClick={() => navigate('/stock-analysis?ux_preview=1&child_sim=1&symbol=600519.SH')}>去图表子提交带URL标的</button>
+      <button type="button" data-testid="go-help-full" onClick={() => navigate('/help?ux_preview=1&symbol=600000.SH&as_of=2026-12-30&share_asof_mode=strict_pit&adjustment=forward')}>去完整help参数</button>
+      <button type="button" data-testid="go-help-short" onClick={() => navigate('/help?ux_preview=1&symbol=600000.SH')}>去精简help参数</button>
+      <button type="button" data-testid="nav-back" onClick={() => navigate(-1)}>后退</button>
+      <button type="button" data-testid="nav-fwd" onClick={() => navigate(1)}>前进</button>
+      <button type="button" data-testid="set-step1-only" onClick={() => commitCanonicalContext({ decisionSteps: { step1Confirmed: true } })}>仅置第一步true</button>
     </div>
   )
 }
@@ -601,6 +610,86 @@ describe('PR-UX4-5 v1.1-merged 三栏新壳与物理四零', () => {
       blank.remove()
       outsideBtn.remove()
     }
+  })
+
+  it('R3 P3-1 点击外部按钮内 SVG/path 图标子节点时不抢焦点，焦点留在外部按钮而非控制台触发器', async () => {
+    renderLayout('/?ux_preview=1')
+    const extBtn = document.createElement('button')
+    extBtn.type = 'button'
+    extBtn.setAttribute('aria-label', '外部SVG图标按钮')
+    extBtn.innerHTML = '<svg viewBox="0 0 16 16"><path d="M2 2h12v12H2z" /></svg>'
+    document.body.appendChild(extBtn)
+    const svgEl = extBtn.querySelector('svg')!
+    const pathEl = extBtn.querySelector('path')!
+
+    try {
+      for (const target of [svgEl, pathEl]) {
+        act(() => btnByAria('体验控制台').click())
+        expect(byTestId('ux-preview-control-popover')).not.toBeNull()
+        await act(async () => {
+          target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+          extBtn.focus()
+          target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+          target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+          await new Promise(resolvePromise => setTimeout(resolvePromise, 80))
+        })
+        expect(byTestId('ux-preview-control-popover')).toBeNull()
+        expect(document.activeElement).toBe(extBtn)
+        expect(document.activeElement).not.toBe(btnByAria('体验控制台'))
+      }
+    } finally {
+      extBtn.remove()
+    }
+  })
+
+  it('R3 P3-2 同路由删除非 symbol URL 参数时精确恢复默认，后退/前进亦正确回放（含 symbol 不变）', () => {
+    renderLayout('/help?ux_preview=1')
+    act(() => (byTestId('go-help-full') as HTMLButtonElement).click())
+    expect(byTestId('ctx-symbol')?.textContent).toBe('600000.SH')
+    expect(byTestId('ctx-as-of')?.textContent).toBe('2026-12-30')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('strict_pit')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+    expect(byTestId('ctx-adjustment')?.textContent).toBe('forward')
+
+    act(() => (byTestId('go-help-short') as HTMLButtonElement).click())
+    expect(byTestId('probe-page')?.textContent).toContain('/help')
+    expect(byTestId('ctx-symbol')?.textContent).toBe('600000.SH')
+    expect(byTestId('ctx-as-of')?.textContent).toBe('NULL')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('display_compat')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('false')
+    expect(byTestId('ctx-adjustment')?.textContent).toBe('none')
+
+    act(() => (byTestId('nav-back') as HTMLButtonElement).click())
+    expect(byTestId('ctx-as-of')?.textContent).toBe('2026-12-30')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('strict_pit')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('true')
+    expect(byTestId('ctx-adjustment')?.textContent).toBe('forward')
+
+    act(() => (byTestId('nav-fwd') as HTMLButtonElement).click())
+    expect(byTestId('ctx-as-of')?.textContent).toBe('NULL')
+    expect(byTestId('ctx-share-mode')?.textContent).toBe('display_compat')
+    expect(byTestId('ctx-strict-pit')?.textContent).toBe('false')
+    expect(byTestId('ctx-adjustment')?.textContent).toBe('none')
+  })
+
+  it('R3 P3-3 跨路由 scope 变化即使子组件 useLayoutEffect 先提交新血缘也重置 decisionSteps，同 scope 重提交不重置', () => {
+    renderLayout('/help?ux_preview=1')
+    act(() => (byTestId('set-step1-only') as HTMLButtonElement).click())
+    expect(byTestId('ctx-step1')?.textContent).toBe('true')
+
+    act(() => (byTestId('go-stock-child') as HTMLButtonElement).click())
+    // 子组件 useLayoutEffect 提交了 dataStatus/hash/symbol/route，父同步保留这些但重置 decisionSteps
+    expect(byTestId('ctx-symbol')?.textContent).toBe('600519.SH')
+    expect(byTestId('ctx-data-status')?.textContent).toBe('fresh')
+    expect(byTestId('ctx-hash')?.textContent).toBe('child-hash-fresh')
+    expect(byTestId('ctx-step1')?.textContent).toBe('false')
+
+    // 同一 (route, symbol) 内重新提交 step1 并开关浮层（或重渲染），不应被反复清掉
+    act(() => (byTestId('set-step1-only') as HTMLButtonElement).click())
+    act(() => btnByAria('体验控制台').click())
+    expect(byTestId('ctx-step1')?.textContent).toBe('true')
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(byTestId('ctx-step1')?.textContent).toBe('true')
   })
 })
 
